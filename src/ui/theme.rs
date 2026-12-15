@@ -103,6 +103,7 @@ pub fn apply_studio_theme(ctx: &egui::Context, font_scale: f32) {
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
         style.spacing.interact_size = Vec2::new(36.0, 26.0 * scale);
         style.spacing.slider_rail_height = 6.0;
+        style.interaction.selectable_labels = false;
     });
 }
 

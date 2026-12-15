@@ -60,7 +60,7 @@ jobs:
           Aplicativo de DJ leve em **Rust** otimizado para notebooks (Core i3 / 8 GB RAM), com suporte nativo a **ASIO** + fallback automático para a placa de som interna, vídeo em janela flutuante (**mpv**) e instalador Windows com atalho na Área de Trabalho.
 
           ### Como instalar (Recomendado)
-          1. Baixe o instalador **`RustDJ-Setup-v0.3.0.exe`** em **Assets** abaixo e execute.
+          1. Baixe o instalador **`RustDJ-Setup-v0.3.1.exe`** em **Assets** abaixo e execute.
           2. Ele instala o **RustDJ** + player de vídeo **`mpv`** leve (GPU), cria o **atalho na Área de Trabalho** e configura a pasta de **cache rápido** (`%LOCALAPPDATA%\RustDJ\cache`).
           3. *(Opcional)* Se preferir a versão portátil sem instalar, baixe **`rustdj.exe`** ou **`rustdj-windows-x64-asio.zip`**.
 

@@ -70,3 +70,63 @@ jobs:
         with:
           name: rustdj-windows-x64-asio
           path: target/release/rustdj.exe
+
+      - name: Baixar mpv portatil (player leve para janela flutuante de video)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist_mpv | Out-Null
+          try {
+            $headers = @{ "User-Agent" = "RustDJ-CI" }
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+            $asset = $release.assets | Where-Object { $_.name -match '^mpv-x86_64-\d{8}-git-.*\.7z$' } | Select-Object -First 1
+            if (-not $asset) {
+              $asset = $release.assets | Where-Object { $_.name -like 'mpv-x86_64-*.7z' -and $_.name -notlike '*v3*' } | Select-Object -First 1
+            }
+            if ($asset) {
+              Write-Host "Baixando $($asset.name)..."
+              $archive = Join-Path $env:RUNNER_TEMP "mpv.7z"
+              $extractDir = Join-Path $env:RUNNER_TEMP "mpv_extract"
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+              New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+              curl.exe -fsSL $asset.browser_download_url -o $archive
+              7z x $archive "-o$extractDir" -y | Out-Null
+              $mpvExe = Get-ChildItem -Path $extractDir -Filter "mpv.exe" -Recurse | Select-Object -First 1
+              if ($mpvExe) {
+                Copy-Item $mpvExe.FullName -Destination "dist_mpv\mpv.exe" -Force
+                Get-ChildItem -Path $mpvExe.DirectoryName -Filter "*.dll" | ForEach-Object {
+                  Copy-Item $_.FullName -Destination "dist_mpv\" -Force
+                }
+                Write-Host "mpv.exe empacotado com sucesso!"
+                Get-ChildItem dist_mpv
+              } else {
+                Write-Warning "mpv.exe nao encontrado no arquivo extraido."
+              }
+            } else {
+              Write-Warning "Asset mpv-x86_64-*.7z nao encontrado na release."
+            }
+          } catch {
+            Write-Warning "Falha ao baixar mpv portatil (continuando sem empacotar mpv): $_"
+          }
+
+      - name: Compilar Instalador Windows (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $found = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($found) { $iscc = $found.Source } else { throw "ISCC.exe nao encontrado!" }
+          }
+          New-Item -ItemType Directory -Force -Path dist_installer | Out-Null
+          & $iscc "/DMyAppVersion=0.3.0" "installer\rustdj.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar instalador Inno Setup" }
+          Get-ChildItem dist_installer
+
+      - name: Publicar Instalador RustDJ-Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdj-windows-installer
+          path: dist_installer/*.exe
+

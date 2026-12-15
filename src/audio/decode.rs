@@ -21,16 +21,15 @@ pub struct TrackAudio {
     pub waveform_peaks: Vec<u8>,
 }
 
-#[inline]
-fn sanitize_sample(x: f32) -> f32 {
-    if x.is_finite() {
-        x.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    }
+#[derive(Clone, Debug)]
+pub struct FastAnalysisData {
+    pub mono_window: Vec<f32>,
+    pub sample_rate: u32,
+    pub waveform_peaks: Vec<u8>,
+    pub duration_secs: f64,
 }
 
-fn linear_resample_stereo(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+fn linear_resample_stereo_i16(input: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
     let src_frames = input.len() / 2;
     if src_frames == 0 || src_rate == dst_rate {
         return input.to_vec();
@@ -45,12 +44,12 @@ fn linear_resample_stereo(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f3
         let idx0 = (pos.floor() as usize).min(src_frames - 1);
         let idx1 = (idx0 + 1).min(src_frames - 1);
         let frac = (pos - idx0 as f64) as f32;
-        let l0 = input[idx0 * 2];
-        let r0 = input[idx0 * 2 + 1];
-        let l1 = input[idx1 * 2];
-        let r1 = input[idx1 * 2 + 1];
-        out.push(l0 + (l1 - l0) * frac);
-        out.push(r0 + (r1 - r0) * frac);
+        let l0 = input[idx0 * 2] as f32;
+        let r0 = input[idx0 * 2 + 1] as f32;
+        let l1 = input[idx1 * 2] as f32;
+        let r1 = input[idx1 * 2 + 1] as f32;
+        out.push((l0 + (l1 - l0) * frac).clamp(-32768.0, 32767.0) as i16);
+        out.push((r0 + (r1 - r0) * frac).clamp(-32768.0, 32767.0) as i16);
     }
     out
 }
@@ -63,15 +62,21 @@ pub fn compute_waveform_peaks(pcm_i16: &[i16], buckets: usize) -> Vec<u8> {
     let mut peaks = Vec::with_capacity(buckets);
     for b in 0..buckets {
         let start = (b * total_frames) / buckets;
-        let end = (((b + 1) * total_frames) / buckets).max(start + 1).min(total_frames);
+        let end = (((b + 1) * total_frames) / buckets)
+            .max(start + 1)
+            .min(total_frames);
         let mut max_abs: i32 = 0;
-        for frame in start..end {
+        // Stride by 2 frames on very long tracks for instant waveform calculation
+        let stride = if end - start > 2048 { 2 } else { 1 };
+        let mut frame = start;
+        while frame < end {
             let l = (pcm_i16[frame * 2] as i32).abs();
             let r = (pcm_i16[frame * 2 + 1] as i32).abs();
             let m = l.max(r);
             if m > max_abs {
                 max_abs = m;
             }
+            frame += stride;
         }
         let byte = ((max_abs.min(32767) * 255) / 32767) as u8;
         peaks.push(byte);
@@ -79,7 +84,9 @@ pub fn compute_waveform_peaks(pcm_i16: &[i16], buckets: usize) -> Vec<u8> {
     peaks
 }
 
-pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
+/// Fast single-allocation decode directly into interleaved stereo i16 PCM.
+/// Pass `cached_peaks` if already stored in SQLite to skip recomputing waveform.
+pub fn decode_audio_file_fast(path: &Path, cached_peaks: Option<&[u8]>) -> Result<TrackAudio> {
     let file = File::open(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -101,26 +108,33 @@ pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
     let track = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.channels.is_some())
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
         .context("Nenhuma faixa de áudio encontrada")?;
 
     let track_id = track.id;
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let est_samples = track
+        .codec_params
+        .n_frames
+        .map(|n| (n as usize).saturating_mul(2).min(48_000 * 60 * 15 * 2))
+        .unwrap_or(44_100 * 240 * 2);
+
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .context("Codec de áudio não suportado")?;
 
-    let mut stereo_f32: Vec<f32> = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut pcm_i16: Vec<i16> = Vec::with_capacity(est_samples);
+    let mut sample_buf: Option<SampleBuffer<i16>> = None;
 
     loop {
         let packet = match format.next_packet() {
             Ok(pkt) => pkt,
-            Err(SymphoniaError::IoError(err))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
             Err(SymphoniaError::IoError(_)) => break,
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
@@ -155,59 +169,55 @@ pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
         }
 
         let buf = sample_buf.get_or_insert_with(|| {
-            SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+            SampleBuffer::<i16>::new(decoded.capacity() as u64, spec)
         });
         if buf.capacity() < frames * ch {
-            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            *buf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
         }
         buf.copy_interleaved_ref(decoded);
         let samples = buf.samples();
 
-        stereo_f32.reserve(frames * 2);
         match ch {
-            1 => {
-                for &s in samples {
-                    let v = sanitize_sample(s);
-                    stereo_f32.push(v);
-                    stereo_f32.push(v);
-                }
-            }
             2 => {
-                for pair in samples.as_chunks::<2>().0 {
-                    stereo_f32.push(sanitize_sample(pair[0]));
-                    stereo_f32.push(sanitize_sample(pair[1]));
+                pcm_i16.extend_from_slice(samples);
+            }
+            1 => {
+                pcm_i16.reserve(frames * 2);
+                for &s in samples {
+                    pcm_i16.push(s);
+                    pcm_i16.push(s);
                 }
             }
             _ => {
+                pcm_i16.reserve(frames * 2);
                 for frame in samples.chunks_exact(ch) {
-                    let l = sanitize_sample(frame[0]);
-                    let r = sanitize_sample(frame[1]);
-                    stereo_f32.push(l);
-                    stereo_f32.push(r);
+                    pcm_i16.push(frame[0]);
+                    pcm_i16.push(frame[1]);
                 }
             }
         }
     }
 
-    anyhow::ensure!(!stereo_f32.is_empty(), "Arquivo sem amostras de áudio decodificáveis");
+    anyhow::ensure!(
+        !pcm_i16.is_empty(),
+        "Arquivo sem amostras de áudio decodificáveis"
+    );
 
     // timestretch exige taxa entre 32 kHz e 192 kHz
     if sample_rate < 32_000 {
-        stereo_f32 = linear_resample_stereo(&stereo_f32, sample_rate, 44_100);
+        pcm_i16 = linear_resample_stereo_i16(&pcm_i16, sample_rate, 44_100);
         sample_rate = 44_100;
     } else if sample_rate > 192_000 {
-        stereo_f32 = linear_resample_stereo(&stereo_f32, sample_rate, 48_000);
+        pcm_i16 = linear_resample_stereo_i16(&pcm_i16, sample_rate, 48_000);
         sample_rate = 48_000;
     }
 
-    let pcm_i16: Vec<i16> = stereo_f32
-        .into_iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-        .collect();
-
     let total_frames = (pcm_i16.len() / 2) as u64;
     let duration_secs = total_frames as f64 / sample_rate as f64;
-    let waveform_peaks = compute_waveform_peaks(&pcm_i16, WAVEFORM_BUCKETS);
+    let waveform_peaks = match cached_peaks {
+        Some(existing) if !existing.is_empty() => existing.to_vec(),
+        _ => compute_waveform_peaks(&pcm_i16, WAVEFORM_BUCKETS),
+    };
 
     Ok(TrackAudio {
         pcm_i16,
@@ -218,13 +228,197 @@ pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
     })
 }
 
+#[allow(dead_code)]
+pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
+    decode_audio_file_fast(path, None)
+}
+
+/// Ultra-lightweight streaming decode for background BPM & waveform analysis:
+/// Does NOT allocate a full 40 MB PCM buffer; streams packets directly into
+/// a compact 400-bucket waveform peak array and a 32-second mono BPM window.
+pub fn decode_for_fast_analysis(path: &Path) -> Result<FastAnalysisData> {
+    let file = File::open(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .with_context(|| format!("Formato não suportado para {:?}", path))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.channels.is_some())
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
+        .context("Nenhuma faixa de áudio encontrada")?;
+
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let est_total_frames = track
+        .codec_params
+        .n_frames
+        .unwrap_or(sample_rate as u64 * 210);
+
+    // 32-second BPM window starting at ~25% of track (skips quiet intro)
+    let window_frames = (sample_rate as u64 * 32).min(est_total_frames);
+    let window_start = if est_total_frames > window_frames * 2 {
+        est_total_frames / 4
+    } else {
+        0
+    };
+    let window_end = window_start + window_frames;
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .context("Codec de áudio não suportado")?;
+
+    let mut mono_window: Vec<f32> = Vec::with_capacity(window_frames as usize);
+    let mut bucket_peaks: Vec<i32> = Vec::with_capacity(WAVEFORM_BUCKETS + 32);
+    let frames_per_chunk = (est_total_frames / WAVEFORM_BUCKETS as u64).max(256);
+    let mut chunk_max: i32 = 0;
+    let mut chunk_count: u64 = 0;
+    let mut total_frames: u64 = 0;
+    let mut sample_buf: Option<SampleBuffer<i16>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let spec = *decoded.spec();
+        if spec.rate > 0 {
+            sample_rate = spec.rate;
+        }
+        let ch = spec.channels.count().max(1);
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+
+        let buf = sample_buf.get_or_insert_with(|| {
+            SampleBuffer::<i16>::new(decoded.capacity() as u64, spec)
+        });
+        if buf.capacity() < frames * ch {
+            *buf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        let samples = buf.samples();
+
+        let inv_1ch = 1.0 / 32768.0;
+        let inv_2ch = 0.5 / 32768.0;
+
+        for f in 0..frames {
+            let global_f = total_frames + f as u64;
+            let (l, r) = if ch == 1 {
+                let s = samples[f];
+                (s, s)
+            } else {
+                (samples[f * ch], samples[f * ch + 1])
+            };
+
+            let peak = (l as i32).abs().max((r as i32).abs());
+            if peak > chunk_max {
+                chunk_max = peak;
+            }
+            chunk_count += 1;
+            if chunk_count >= frames_per_chunk {
+                bucket_peaks.push(chunk_max);
+                chunk_max = 0;
+                chunk_count = 0;
+            }
+
+            if global_f >= window_start
+                && global_f < window_end
+                && mono_window.len() < (sample_rate as usize * 35)
+            {
+                let m = if ch == 1 {
+                    l as f32 * inv_1ch
+                } else {
+                    (l as f32 + r as f32) * inv_2ch
+                };
+                mono_window.push(m);
+            }
+        }
+
+        total_frames += frames as u64;
+    }
+
+    if chunk_count > 0 {
+        bucket_peaks.push(chunk_max);
+    }
+
+    anyhow::ensure!(
+        total_frames > 0,
+        "Arquivo sem amostras de áudio decodificáveis"
+    );
+
+    // Resample chunk peaks cleanly to WAVEFORM_BUCKETS
+    let waveform_peaks = if bucket_peaks.is_empty() {
+        vec![0u8; WAVEFORM_BUCKETS]
+    } else {
+        let mut out = Vec::with_capacity(WAVEFORM_BUCKETS);
+        for b in 0..WAVEFORM_BUCKETS {
+            let idx = (b * bucket_peaks.len()) / WAVEFORM_BUCKETS;
+            let val = bucket_peaks[idx.min(bucket_peaks.len() - 1)];
+            out.push(((val.min(32767) * 255) / 32767) as u8);
+        }
+        out
+    };
+
+    let duration_secs = total_frames as f64 / sample_rate.max(1) as f64;
+    Ok(FastAnalysisData {
+        mono_window,
+        sample_rate,
+        waveform_peaks,
+        duration_secs,
+    })
+}
+
 pub fn extract_mono_window_for_bpm(audio: &TrackAudio, max_secs: f64) -> (Vec<f32>, u32) {
     let total = audio.total_frames as usize;
     if total == 0 || audio.sample_rate == 0 {
         return (Vec::new(), 44_100);
     }
     let window_frames = ((max_secs * audio.sample_rate as f64).round() as usize).min(total);
-    let start_frame = if total > window_frames {
+    let start_frame = if total > window_frames * 2 {
+        total / 4
+    } else if total > window_frames {
         (total - window_frames) / 2
     } else {
         0
@@ -291,6 +485,7 @@ mod tests {
         write_test_wav(&wav_path, sr, &stereo).unwrap();
 
         let decoded = decode_audio_file(&wav_path).unwrap();
+        let fast = decode_for_fast_analysis(&wav_path).unwrap();
         let _ = std::fs::remove_file(&wav_path);
 
         assert_eq!(decoded.sample_rate, sr);
@@ -298,6 +493,8 @@ mod tests {
         assert!((decoded.duration_secs - 1.0).abs() < 0.01);
         assert_eq!(decoded.waveform_peaks.len(), WAVEFORM_BUCKETS);
         assert!(decoded.waveform_peaks[0] > 150);
+        assert_eq!(fast.waveform_peaks.len(), WAVEFORM_BUCKETS);
+        assert!((fast.duration_secs - 1.0).abs() < 0.02);
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod automix;
 mod config;
 mod library;
 mod ui;
+mod video;
 
 use eframe::egui;
 

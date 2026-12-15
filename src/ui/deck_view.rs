@@ -37,6 +37,7 @@ impl Default for DeckUiState {
 pub enum DeckUiAction {
     UpdateTrackBpm { track_id: i64, new_bpm: f64 },
     SyncToOtherDeck,
+    Seeked(f64),
 }
 
 pub fn draw_deck_panel(
@@ -375,6 +376,7 @@ pub fn draw_deck_panel(
             {
                 let target = (seek_frac as f64 * total_frames as f64).round() as u64;
                 deck.seek(target);
+                action = Some(DeckUiAction::Seeked(seek_frac as f64 * dur_secs));
             }
 
             ui.add_space(4.0);
@@ -383,11 +385,7 @@ pub fn draw_deck_panel(
             let btn_h = scaled(29.0, font_scale);
             ui.horizontal(|ui| {
                 let play_label = if is_playing { "⏸ PAUSA" } else { "▶ PLAY" };
-                let play_fill = if is_playing {
-                    accent
-                } else {
-                    Color32::from_rgb(35, 45, 62)
-                };
+                let play_fill = if is_playing { accent } else { BG_ELEVATED };
                 let play_text_col = if is_playing {
                     DARK_TEXT_ON_ACCENT
                 } else {
@@ -421,6 +419,12 @@ pub fn draw_deck_panel(
                     .clicked()
                 {
                     deck.jump_to_cue_and_pause();
+                    let cue_secs = if total_frames > 0 {
+                        (cue_frame as f64 / total_frames as f64) * dur_secs
+                    } else {
+                        0.0
+                    };
+                    action = Some(DeckUiAction::Seeked(cue_secs));
                 }
 
                 if ui

@@ -7,13 +7,15 @@ pub mod theme;
 use crate::analysis::{AnalysisResult, AnalysisWorker};
 use crate::audio::AudioEngine;
 use crate::audio::deck::DeckId;
-use crate::audio::decode::{TrackAudio, decode_audio_file};
+use crate::audio::decode::{TrackAudio, decode_audio_file_fast};
 use crate::audio::dsp::equal_power_crossfade;
 use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
-use crate::config::{AppConfig, db_path};
+use crate::config::{AppConfig, db_path_for};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
 use crate::library::fs_browser::HdBrowserState;
-use crate::library::{ScanProgress, display_path_string, index_single_file, scan_folders_bg};
+use crate::library::{
+    ScanProgress, display_path_string, index_single_file, is_supported_video_ext, scan_folders_bg,
+};
 use crate::ui::audio_settings::AudioSettingsModal;
 use crate::ui::browser_view::{BrowserAction, BrowserSelection, BrowserUiState, draw_browser_panel};
 use crate::ui::deck_view::{DeckUiAction, DeckUiState, draw_deck_panel};
@@ -23,6 +25,7 @@ use crate::ui::theme::{
     DECK_A, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED, apply_studio_theme, draw_pill,
     draw_vu_meter_horizontal, scaled,
 };
+use crate::video::FloatingVideoPlayer;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, Vec2};
 use std::path::Path;
@@ -36,17 +39,50 @@ struct LoadedTrackMsg {
     audio: Result<Arc<TrackAudio>, String>,
 }
 
+/// Pure decision function for smart double-click loading:
+/// 1. Prefers an empty deck (A then B)
+/// 2. Otherwise prefers a deck that is NOT currently playing (alternating if both paused)
+/// 3. Never interrupts when both decks are actively playing (`None`)
+pub fn choose_deck_for_double_click(
+    a_has_track: bool,
+    a_playing: bool,
+    b_has_track: bool,
+    b_playing: bool,
+    last_loaded: Option<DeckId>,
+) -> Option<DeckId> {
+    if !a_has_track {
+        return Some(DeckId::A);
+    }
+    if !b_has_track {
+        return Some(DeckId::B);
+    }
+    match (a_playing, b_playing) {
+        (false, true) => Some(DeckId::A),
+        (true, false) => Some(DeckId::B),
+        (false, false) => match last_loaded {
+            Some(DeckId::A) => Some(DeckId::B),
+            _ => Some(DeckId::A),
+        },
+        (true, true) => None,
+    }
+}
+
 pub struct RustDjApp {
     config: AppConfig,
     db: LibraryDb,
     audio: AudioEngine,
     analyzer: AnalysisWorker,
     automix: AutomixController,
+    video_player: FloatingVideoPlayer,
 
     deck_a_ui: DeckUiState,
     deck_b_ui: DeckUiState,
+    deck_a_is_video: bool,
+    deck_b_is_video: bool,
     pending_autoplay_a: bool,
     pending_autoplay_b: bool,
+    last_loaded_deck: Option<DeckId>,
+    audio_ram_cache: Vec<(String, Arc<TrackAudio>)>,
 
     browser_ui: BrowserUiState,
     hd_browser: HdBrowserState,
@@ -71,7 +107,7 @@ impl RustDjApp {
         let config = AppConfig::load();
         apply_studio_theme(&cc.egui_ctx, config.ui_font_scale);
 
-        let database_path = db_path();
+        let database_path = db_path_for(&config);
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
         let audio = AudioEngine::start(&config.audio);
         let analyzer = AnalysisWorker::start(database_path.clone());
@@ -99,10 +135,15 @@ impl RustDjApp {
             audio,
             analyzer,
             automix: AutomixController::new(),
+            video_player: FloatingVideoPlayer::new(),
             deck_a_ui: DeckUiState::default(),
             deck_b_ui: DeckUiState::default(),
+            deck_a_is_video: false,
+            deck_b_is_video: false,
             pending_autoplay_a: false,
             pending_autoplay_b: false,
+            last_loaded_deck: None,
+            audio_ram_cache: Vec::new(),
             browser_ui: BrowserUiState::default(),
             hd_browser,
             search_filter: SearchFilter::default(),
@@ -118,6 +159,14 @@ impl RustDjApp {
             status_banner: None,
             last_frame_at: Instant::now(),
         };
+
+        if app.audio.status.fallback_used {
+            let dev = app.audio.status.device_name.clone();
+            app.set_banner(
+                format!("Placa externa indisponível — usando placa interna: {dev}"),
+                false,
+            );
+        }
 
         app.refresh_all_views();
         app.enqueue_pending_analysis(120);
@@ -198,17 +247,106 @@ impl RustDjApp {
         let (tx, rx) = unbounded();
         self.scan_rx = Some(rx);
         self.browser_ui.scan_status = Some("Escaneando pastas...".to_string());
-        scan_folders_bg(db_path(), folders, tx);
+        scan_folders_bg(db_path_for(&self.config), folders, tx);
+    }
+
+    fn load_track_auto_deck(&mut self, track: TrackRecord) {
+        let a_has = self.audio.deck_a.shared.has_track.load(Ordering::Acquire)
+            || self.deck_a_ui.loading;
+        let a_playing = self.audio.deck_a.shared.playing.load(Ordering::Acquire);
+        let b_has = self.audio.deck_b.shared.has_track.load(Ordering::Acquire)
+            || self.deck_b_ui.loading;
+        let b_playing = self.audio.deck_b.shared.playing.load(Ordering::Acquire);
+
+        if let Some(target) = choose_deck_for_double_click(
+            a_has,
+            a_playing,
+            b_has,
+            b_playing,
+            self.last_loaded_deck,
+        ) {
+            self.load_track_to_deck(target, track, false);
+        } else {
+            self.set_banner(
+                "Os dois decks estão tocando — pause um deck ou clique em A / B.",
+                false,
+            );
+        }
+    }
+
+    fn cache_audio_in_ram(&mut self, path: &str, audio: Arc<TrackAudio>) {
+        if let Some(pos) = self.audio_ram_cache.iter().position(|(p, _)| p == path) {
+            self.audio_ram_cache.remove(pos);
+        }
+        self.audio_ram_cache.push((path.to_string(), audio));
+        const MAX_RAM_CACHED_TRACKS: usize = 4;
+        if self.audio_ram_cache.len() > MAX_RAM_CACHED_TRACKS {
+            self.audio_ram_cache.remove(0);
+        }
+    }
+
+    fn finish_deck_load(
+        &mut self,
+        deck: DeckId,
+        track: TrackRecord,
+        audio: Arc<TrackAudio>,
+        autoplay: bool,
+    ) {
+        let out_sr = self.audio.status.sample_rate;
+        let is_video = is_supported_video_ext(Path::new(&track.path));
+        let ui_state = match deck {
+            DeckId::A => &mut self.deck_a_ui,
+            DeckId::B => &mut self.deck_b_ui,
+        };
+        ui_state.loading = false;
+        ui_state.waveform_peaks = audio.waveform_peaks.clone();
+
+        if track.waveform_peaks.is_empty() {
+            let _ = self.db.update_track_analysis(
+                track.id,
+                None,
+                &audio.waveform_peaks,
+                Some(audio.duration_secs),
+            );
+        }
+        if track.bpm.is_none() {
+            self.analyzer
+                .enqueue_with_audio(track.id, track.path.clone(), Arc::clone(&audio));
+        }
+
+        let deck_handle = self.audio.deck(deck);
+        deck_handle.load_track(audio, out_sr);
+        if autoplay {
+            deck_handle.play();
+        }
+
+        if is_video {
+            if let Err(err) = self.video_player.open_for_deck(
+                deck,
+                Path::new(&track.path),
+                true,
+                !autoplay,
+            ) {
+                self.set_banner(err, true);
+            }
+        } else if self.video_player.active_deck() == Some(deck) {
+            self.video_player.close();
+        }
     }
 
     fn load_track_to_deck(&mut self, deck: DeckId, track: TrackRecord, autoplay: bool) {
+        self.last_loaded_deck = Some(deck);
+        let is_video = is_supported_video_ext(Path::new(&track.path));
+
         let ui_state = match deck {
             DeckId::A => {
                 self.pending_autoplay_a = autoplay;
+                self.deck_a_is_video = is_video;
                 &mut self.deck_a_ui
             }
             DeckId::B => {
                 self.pending_autoplay_b = autoplay;
+                self.deck_b_is_video = is_video;
                 &mut self.deck_b_ui
             }
         };
@@ -218,11 +356,29 @@ impl RustDjApp {
         ui_state.on_air_secs = 0.0;
         ui_state.marked_played_this_load = false;
 
+        // Instant 0ms load if this track is already in the small RAM LRU cache
+        if let Some(pos) = self.audio_ram_cache.iter().position(|(p, _)| p == &track.path) {
+            let (_, cached_audio) = self.audio_ram_cache.remove(pos);
+            self.audio_ram_cache
+                .push((track.path.clone(), Arc::clone(&cached_audio)));
+            match deck {
+                DeckId::A => self.pending_autoplay_a = false,
+                DeckId::B => self.pending_autoplay_b = false,
+            }
+            self.finish_deck_load(deck, track, cached_audio, autoplay);
+            return;
+        }
+
+        let cached_peaks = if track.waveform_peaks.is_empty() {
+            None
+        } else {
+            Some(track.waveform_peaks.clone())
+        };
         let tx = self.load_tx.clone();
         std::thread::Builder::new()
             .name(format!("rustdj-load-{}", deck.label()))
             .spawn(move || {
-                let res = decode_audio_file(Path::new(&track.path))
+                let res = decode_audio_file_fast(Path::new(&track.path), cached_peaks.as_deref())
                     .map(Arc::new)
                     .map_err(|e| e.to_string());
                 let _ = tx.send(LoadedTrackMsg {
@@ -237,46 +393,58 @@ impl RustDjApp {
     fn poll_background_events(&mut self) {
         // Track load completions
         while let Ok(msg) = self.load_rx.try_recv() {
-            let out_sr = self.audio.status.sample_rate;
-            let deck_handle = self.audio.deck(msg.deck);
-            let (ui_state, autoplay) = match msg.deck {
+            let autoplay = match msg.deck {
                 DeckId::A => {
                     let ap = self.pending_autoplay_a;
                     self.pending_autoplay_a = false;
-                    (&mut self.deck_a_ui, ap)
+                    ap
                 }
                 DeckId::B => {
                     let ap = self.pending_autoplay_b;
                     self.pending_autoplay_b = false;
-                    (&mut self.deck_b_ui, ap)
+                    ap
                 }
             };
-            ui_state.loading = false;
 
             match msg.audio {
                 Ok(audio) => {
-                    ui_state.waveform_peaks = audio.waveform_peaks.clone();
-                    if msg.track.waveform_peaks.is_empty() {
-                        let _ = self.db.update_track_analysis(
-                            msg.track.id,
-                            None,
-                            &audio.waveform_peaks,
-                            Some(audio.duration_secs),
-                        );
-                    }
-                    if msg.track.bpm.is_none() {
-                        self.analyzer.enqueue(msg.track.id, msg.track.path.clone(), false);
-                    }
-                    deck_handle.load_track(audio, out_sr);
-                    if autoplay {
-                        deck_handle.play();
-                    }
+                    self.cache_audio_in_ram(&msg.track.path, Arc::clone(&audio));
+                    self.finish_deck_load(msg.deck, msg.track, audio, autoplay);
                 }
                 Err(err) => {
-                    self.set_banner(
-                        format!("Erro ao carregar '{}': {err}", msg.track.title),
-                        true,
-                    );
+                    let ui_state = match msg.deck {
+                        DeckId::A => &mut self.deck_a_ui,
+                        DeckId::B => &mut self.deck_b_ui,
+                    };
+                    ui_state.loading = false;
+
+                    if is_supported_video_ext(Path::new(&msg.track.path)) {
+                        // Video container codec unsupported by Symphonia: open floating mpv with its own audio
+                        match self.video_player.open_for_deck(
+                            msg.deck,
+                            Path::new(&msg.track.path),
+                            false,
+                            false,
+                        ) {
+                            Ok(()) => {
+                                self.set_banner(
+                                    format!(
+                                        "Vídeo '{}' aberto na janela flutuante (mpv)",
+                                        msg.track.title
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(verr) => {
+                                self.set_banner(verr, true);
+                            }
+                        }
+                    } else {
+                        self.set_banner(
+                            format!("Erro ao carregar '{}': {err}", msg.track.title),
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -508,6 +676,9 @@ impl RustDjApp {
                     handle.set_tempo(ratio, kl);
                 }
             }
+            DeckUiAction::Seeked(secs) => {
+                self.video_player.seek_deck(deck, secs);
+            }
         }
     }
 
@@ -588,6 +759,28 @@ impl RustDjApp {
                         self.start_folder_scan(vec![s]);
                     }
                 }
+                BrowserAction::HdIndexFolder(path) => {
+                    let s = display_path_string(&path);
+                    let folder_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&s)
+                        .to_string();
+                    if !self.config.music_folders.contains(&s) {
+                        self.config.music_folders.push(s.clone());
+                        let _ = self.config.save();
+                    }
+                    self.start_folder_scan(vec![s]);
+                    self.set_banner(
+                        format!("Pasta '{folder_name}' guardada na busca e cache!"),
+                        false,
+                    );
+                }
+                BrowserAction::HdRemoveSavedFolder(folder_str) => {
+                    self.config.music_folders.retain(|f| f != &folder_str);
+                    let _ = self.config.save();
+                    self.set_banner("Pasta removida dos atalhos salvos.", false);
+                }
                 BrowserAction::HdLoadFile { deck, path } => {
                     match index_single_file(&self.db, &path) {
                         Ok(track) => {
@@ -597,14 +790,13 @@ impl RustDjApp {
                         Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
                     }
                 }
-                BrowserAction::HdTogglePlayedFile { path } => {
+                BrowserAction::HdLoadFileAuto { path } => {
                     match index_single_file(&self.db, &path) {
                         Ok(track) => {
-                            let next_state = !track.played_in_session;
-                            let _ = self.db.set_session_played(track.id, next_state);
                             self.refresh_all_views();
+                            self.load_track_auto_deck(track);
                         }
-                        Err(e) => self.set_banner(format!("Erro ao marcar faixa: {e}"), true),
+                        Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
                     }
                 }
                 BrowserAction::HdAddFileToPlaylist { playlist_id, path } => {
@@ -689,12 +881,8 @@ impl RustDjApp {
                 BrowserAction::LoadTrack { deck, track } => {
                     self.load_track_to_deck(deck, *track, false);
                 }
-                BrowserAction::TogglePlayed {
-                    track_id,
-                    new_state,
-                } => {
-                    let _ = self.db.set_session_played(track_id, new_state);
-                    self.refresh_all_views();
+                BrowserAction::LoadTrackAuto { track } => {
+                    self.load_track_auto_deck(*track);
                 }
                 BrowserAction::AddToPlaylist {
                     playlist_id,
@@ -827,6 +1015,16 @@ impl eframe::App for RustDjApp {
 
         self.handle_shortcuts(ctx);
         self.poll_background_events();
+        if let Some(msg) = self.audio.poll_recovery(&self.config.audio) {
+            self.set_banner(msg, !self.audio.status.active);
+        }
+        if let Some(vdeck) = self.video_player.active_deck() {
+            let shared = &self.audio.deck(vdeck).shared;
+            let playing = shared.playing.load(Ordering::Acquire);
+            let pos = shared.position_secs();
+            let tempo = shared.tempo_ratio();
+            self.video_player.sync_deck(vdeck, playing, pos, tempo);
+        }
         self.update_on_air_played_tracking(dt_secs);
 
         if self.automix.is_active() {
@@ -884,7 +1082,7 @@ impl eframe::App for RustDjApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("v0.2")
+                        RichText::new("v0.3")
                             .size(scaled(11.5, font_scale))
                             .color(TEXT_MUTED),
                     );
@@ -1244,3 +1442,49 @@ impl eframe::App for RustDjApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_click_prefers_empty_deck_first() {
+        assert_eq!(
+            choose_deck_for_double_click(false, false, false, false, None),
+            Some(DeckId::A)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(true, false, false, false, Some(DeckId::A)),
+            Some(DeckId::B)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(false, false, true, true, Some(DeckId::B)),
+            Some(DeckId::A)
+        );
+    }
+
+    #[test]
+    fn double_click_picks_non_playing_deck_or_alternates_when_both_paused() {
+        assert_eq!(
+            choose_deck_for_double_click(true, true, true, false, Some(DeckId::A)),
+            Some(DeckId::B)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(true, false, true, true, Some(DeckId::B)),
+            Some(DeckId::A)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(true, false, true, false, Some(DeckId::A)),
+            Some(DeckId::B)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(true, false, true, false, Some(DeckId::B)),
+            Some(DeckId::A)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(true, true, true, true, Some(DeckId::A)),
+            None
+        );
+    }
+}
+

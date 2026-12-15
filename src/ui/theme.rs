@@ -3,25 +3,25 @@ use egui::{
     TextStyle, Ui, Vec2, Visuals,
 };
 
-pub const BG_MAIN: Color32 = Color32::from_rgb(10, 12, 17);
-pub const BG_PANEL: Color32 = Color32::from_rgb(17, 21, 30);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(25, 31, 44);
-pub const BG_HOVER: Color32 = Color32::from_rgb(35, 44, 62);
-pub const BG_ACTIVE: Color32 = Color32::from_rgb(44, 56, 78);
-pub const BG_INPUT: Color32 = Color32::from_rgb(12, 15, 22);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(36, 45, 63);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(56, 70, 96);
+pub const BG_MAIN: Color32 = Color32::from_rgb(13, 13, 15);
+pub const BG_PANEL: Color32 = Color32::from_rgb(24, 24, 27);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(38, 38, 43);
+pub const BG_HOVER: Color32 = Color32::from_rgb(52, 52, 58);
+pub const BG_ACTIVE: Color32 = Color32::from_rgb(64, 64, 72);
+pub const BG_INPUT: Color32 = Color32::from_rgb(16, 16, 19);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(50, 50, 56);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(76, 76, 84);
 
-pub const DECK_A: Color32 = Color32::from_rgb(0, 210, 255);
-pub const DECK_B: Color32 = Color32::from_rgb(255, 145, 36);
-pub const KEY_LOCK_GREEN: Color32 = Color32::from_rgb(34, 229, 132);
-pub const AUTOMIX_PURPLE: Color32 = Color32::from_rgb(185, 104, 255);
-pub const WARN_RED: Color32 = Color32::from_rgb(255, 82, 92);
+pub const DECK_A: Color32 = Color32::from_rgb(31, 168, 224);
+pub const DECK_B: Color32 = Color32::from_rgb(224, 59, 59);
+pub const KEY_LOCK_GREEN: Color32 = Color32::from_rgb(46, 204, 113);
+pub const AUTOMIX_PURPLE: Color32 = Color32::from_rgb(176, 102, 238);
+pub const WARN_RED: Color32 = Color32::from_rgb(235, 77, 75);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 245, 251);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(198, 207, 222);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(142, 155, 178);
-pub const DARK_TEXT_ON_ACCENT: Color32 = Color32::from_rgb(10, 14, 20);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(196, 196, 202);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(144, 144, 152);
+pub const DARK_TEXT_ON_ACCENT: Color32 = Color32::from_rgb(12, 12, 14);
 
 pub fn scaled(base: f32, scale: f32) -> f32 {
     (base * scale).round()
@@ -34,10 +34,10 @@ pub fn apply_studio_theme(ctx: &egui::Context, font_scale: f32) {
     let mut visuals = Visuals::dark();
     visuals.window_fill = BG_PANEL;
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(6);
     visuals.panel_fill = BG_MAIN;
-    visuals.faint_bg_color = Color32::from_rgb(20, 25, 36);
+    visuals.faint_bg_color = Color32::from_rgb(20, 20, 23);
     visuals.extreme_bg_color = BG_INPUT;
     visuals.striped = true;
 

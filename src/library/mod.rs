@@ -38,6 +38,20 @@ pub fn is_supported_audio_ext(path: &Path) -> bool {
     )
 }
 
+pub fn is_supported_video_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "mpg" | "mpeg"
+    )
+}
+
+pub fn is_supported_media_ext(path: &Path) -> bool {
+    is_supported_audio_ext(path) || is_supported_video_ext(path)
+}
+
 fn parse_bpm_str(raw: &str) -> Option<f64> {
     let cleaned = raw.trim().replace(',', ".");
     let val = cleaned.parse::<f64>().ok()?;
@@ -182,7 +196,7 @@ pub fn scan_folders_bg(
                         continue;
                     }
                     let path = entry.path();
-                    if !is_supported_audio_ext(path) {
+                    if !is_supported_media_ext(path) {
                         continue;
                     }
 

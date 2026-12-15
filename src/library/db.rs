@@ -128,6 +128,11 @@ impl LibraryDb {
         self.conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+            PRAGMA mmap_size = 67108864;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS tracks (
@@ -166,6 +171,7 @@ impl LibraryDb {
 
             CREATE INDEX IF NOT EXISTS idx_tracks_path ON tracks(path);
             CREATE INDEX IF NOT EXISTS idx_tracks_bpm ON tracks(bpm);
+            CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
             CREATE INDEX IF NOT EXISTS idx_playlist_items_pos ON playlist_items(playlist_id, position);
             "#,
         )?;
@@ -421,6 +427,7 @@ impl LibraryDb {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn set_session_played(&self, track_id: i64, played: bool) -> Result<()> {
         if played {
             let ts = now_unix();

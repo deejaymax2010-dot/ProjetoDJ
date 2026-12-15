@@ -4,7 +4,7 @@ use crate::config::AutomixConfig;
 use crate::library::db::{
     PlayedFilter, PlaylistEntry, PlaylistRecord, SearchFilter, SortColumn, TrackRecord,
 };
-use crate::library::display_path_string;
+use crate::library::{display_path_string, is_supported_video_ext};
 use crate::library::fs_browser::{
     HdAudioFileEntry, HdBrowserState, HdFolderEntry, format_file_size, path_breadcrumbs,
 };
@@ -65,7 +65,7 @@ pub enum BrowserAction {
     ExportM3u8(i64),
     SearchChanged,
     LoadTrack { deck: DeckId, track: Box<TrackRecord> },
-    TogglePlayed { track_id: i64, new_state: bool },
+    LoadTrackAuto { track: Box<TrackRecord> },
     AddToPlaylist { playlist_id: i64, track_id: i64 },
     RemovePlaylistItem(i64),
     MovePlaylistItem { playlist_id: i64, from_idx: usize, to_idx: usize },
@@ -80,8 +80,10 @@ pub enum BrowserAction {
     HdRefresh,
     HdToggleExpand(PathBuf),
     HdImportCurrentFolder,
+    HdIndexFolder(PathBuf),
+    HdRemoveSavedFolder(String),
     HdLoadFile { deck: DeckId, path: PathBuf },
-    HdTogglePlayedFile { path: PathBuf },
+    HdLoadFileAuto { path: PathBuf },
     HdAddFileToPlaylist { playlist_id: i64, path: PathBuf },
 }
 
@@ -342,13 +344,13 @@ pub fn draw_browser_panel(
                                                 );
                                             });
 
-                                            // Quick shortcuts (Músicas, Downloads, Desktop, Documentos)
+                                            // Quick shortcuts (Músicas, Vídeos, Downloads, Desktop, Documentos)
                                             for sc in &hd.shortcuts {
                                                 let active = hd_selected
                                                     && hd.current_dir.as_ref() == Some(&sc.path);
                                                 let col =
                                                     if active { DECK_A } else { TEXT_SECONDARY };
-                                                if ui
+                                                let resp = ui
                                                     .add(
                                                         Button::new(
                                                             RichText::new(format!("★ {}", sc.name))
@@ -358,22 +360,43 @@ pub fn draw_browser_panel(
                                                         .wrap_mode(TextWrapMode::Truncate)
                                                         .fill(if active {
                                                             Color32::from_rgba_unmultiplied(
-                                                                0, 210, 255, 35,
+                                                                31, 168, 224, 38,
                                                             )
                                                         } else {
                                                             Color32::TRANSPARENT
                                                         })
                                                         .frame(active),
                                                     )
-                                                    .on_hover_text(display_path_string(&sc.path))
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text(format!(
+                                                        "{}\n(Botão direito: guardar pasta na busca)",
+                                                        display_path_string(&sc.path)
+                                                    ));
+                                                if resp.clicked() {
                                                     ui_state.selection =
                                                         BrowserSelection::HardDrive;
                                                     actions.push(BrowserAction::HdNavigate(
                                                         sc.path.clone(),
                                                     ));
                                                 }
+                                                resp.context_menu(|ui| {
+                                                    if ui
+                                                        .button("💾 Guardar pasta na busca (Cache)")
+                                                        .clicked()
+                                                    {
+                                                        actions.push(BrowserAction::HdIndexFolder(
+                                                            sc.path.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("📁 Abrir pasta").clicked() {
+                                                        ui_state.selection =
+                                                            BrowserSelection::HardDrive;
+                                                        actions.push(BrowserAction::HdNavigate(
+                                                            sc.path.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                });
                                             }
 
                                             // Saved user folders as quick shortcuts
@@ -391,7 +414,7 @@ pub fn draw_browser_panel(
                                                     && hd.current_dir.as_ref() == Some(&fp);
                                                 let col =
                                                     if active { DECK_A } else { KEY_LOCK_GREEN };
-                                                if ui
+                                                let resp = ui
                                                     .add(
                                                         Button::new(
                                                             RichText::new(format!(
@@ -403,20 +426,49 @@ pub fn draw_browser_panel(
                                                         .wrap_mode(TextWrapMode::Truncate)
                                                         .fill(if active {
                                                             Color32::from_rgba_unmultiplied(
-                                                                0, 210, 255, 35,
+                                                                31, 168, 224, 38,
                                                             )
                                                         } else {
                                                             Color32::TRANSPARENT
                                                         })
                                                         .frame(active),
                                                     )
-                                                    .on_hover_text(display_path_string(&fp))
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text(format!(
+                                                        "{}\n(Botão direito: reindexar ou remover da busca)",
+                                                        display_path_string(&fp)
+                                                    ));
+                                                if resp.clicked() {
                                                     ui_state.selection =
                                                         BrowserSelection::HardDrive;
-                                                    actions.push(BrowserAction::HdNavigate(fp));
+                                                    actions.push(BrowserAction::HdNavigate(
+                                                        fp.clone(),
+                                                    ));
                                                 }
+                                                resp.context_menu(|ui| {
+                                                    if ui
+                                                        .button("↻ Reindexar pasta na busca")
+                                                        .clicked()
+                                                    {
+                                                        actions.push(BrowserAction::HdIndexFolder(
+                                                            fp.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("✖ Remover da busca")
+                                                                .color(WARN_RED),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(
+                                                            BrowserAction::HdRemoveSavedFolder(
+                                                                folder_str.clone(),
+                                                            ),
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                });
                                             }
 
                                             ui.add_space(4.0);
@@ -739,27 +791,43 @@ fn render_hd_tree_node(
             "📁"
         };
         let label_col = if is_current { DECK_A } else { TEXT_PRIMARY };
-        let resp = ui.add(
-            Button::new(
-                RichText::new(format!("{icon} {}", node.name))
-                    .size(scaled(13.0, font_scale))
-                    .color(label_col),
+        let resp = ui
+            .add(
+                Button::new(
+                    RichText::new(format!("{icon} {}", node.name))
+                        .size(scaled(13.0, font_scale))
+                        .color(label_col),
+                )
+                .wrap_mode(TextWrapMode::Truncate)
+                .fill(if is_current {
+                    Color32::from_rgba_unmultiplied(31, 168, 224, 38)
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .frame(is_current),
             )
-            .wrap_mode(TextWrapMode::Truncate)
-            .fill(if is_current {
-                Color32::from_rgba_unmultiplied(0, 210, 255, 36)
-            } else {
-                Color32::TRANSPARENT
-            })
-            .frame(is_current),
-        );
-        if resp
-            .on_hover_text(display_path_string(&node.path))
-            .clicked()
-        {
+            .on_hover_text(format!(
+                "{}\n(Botão direito: guardar pasta na busca)",
+                display_path_string(&node.path)
+            ));
+        if resp.clicked() {
             *selection = BrowserSelection::HardDrive;
             actions.push(BrowserAction::HdNavigate(node.path.clone()));
         }
+        resp.context_menu(|ui| {
+            if ui
+                .button("💾 Guardar pasta na busca (Cache)")
+                .clicked()
+            {
+                actions.push(BrowserAction::HdIndexFolder(node.path.clone()));
+                ui.close();
+            }
+            if ui.button("📁 Abrir pasta").clicked() {
+                *selection = BrowserSelection::HardDrive;
+                actions.push(BrowserAction::HdNavigate(node.path.clone()));
+                ui.close();
+            }
+        });
     });
 
     if is_expanded
@@ -1028,6 +1096,7 @@ fn draw_hd_area(
         .id_salt("hd_browser_table")
         .striped(true)
         .resizable(true)
+        .sense(egui::Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(38.0, font_scale))) // Tipo / ✔
         .column(Column::remainder().at_least(180.0)) // Nome / Título
@@ -1082,14 +1151,16 @@ fn draw_hd_area(
                 let item_sz = scaled(14.0, font_scale);
                 let meta_sz = scaled(13.0, font_scale);
                 let btn_h = scaled(24.0, font_scale);
+                let mut action_btn_clicked = false;
+                let mut label_dbl_clicked = false;
 
                 if idx < filtered_dirs.len() {
                     let folder = filtered_dirs[idx];
                     row.col(|ui| {
-                        ui.label(RichText::new("📁").size(item_sz).color(DECK_B));
+                        ui.label(RichText::new("📁").size(item_sz).color(DECK_A));
                     });
                     row.col(|ui| {
-                        if ui
+                        let resp = ui
                             .add(
                                 Button::new(
                                     RichText::new(&folder.name)
@@ -1100,11 +1171,24 @@ fn draw_hd_area(
                                 .wrap_mode(TextWrapMode::Truncate)
                                 .frame(false),
                             )
-                            .on_hover_text(display_path_string(&folder.path))
-                            .clicked()
-                        {
+                            .on_hover_text(format!(
+                                "{}\n(Botão direito: guardar pasta na busca)",
+                                display_path_string(&folder.path)
+                            ));
+                        if resp.clicked() {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::HdNavigate(folder.path.clone()));
                         }
+                        resp.context_menu(|ui| {
+                            if ui.button("💾 Guardar pasta na busca (Cache)").clicked() {
+                                actions.push(BrowserAction::HdIndexFolder(folder.path.clone()));
+                                ui.close();
+                            }
+                            if ui.button("📁 Abrir pasta").clicked() {
+                                actions.push(BrowserAction::HdNavigate(folder.path.clone()));
+                                ui.close();
+                            }
+                        });
                     });
                     row.col(|ui| {
                         ui.label(RichText::new("Pasta").size(meta_sz).color(TEXT_MUTED));
@@ -1125,7 +1209,22 @@ fn draw_hd_area(
                             )
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::HdNavigate(folder.path.clone()));
+                        }
+                    });
+                    let row_resp = row.response();
+                    if !action_btn_clicked && row_resp.double_clicked() {
+                        actions.push(BrowserAction::HdNavigate(folder.path.clone()));
+                    }
+                    row_resp.context_menu(|ui| {
+                        if ui.button("💾 Guardar pasta na busca (Cache)").clicked() {
+                            actions.push(BrowserAction::HdIndexFolder(folder.path.clone()));
+                            ui.close();
+                        }
+                        if ui.button("📁 Abrir pasta").clicked() {
+                            actions.push(BrowserAction::HdNavigate(folder.path.clone()));
+                            ui.close();
                         }
                     });
                 } else {
@@ -1142,33 +1241,39 @@ fn draw_hd_area(
                         .unwrap_or(&file.stem);
 
                     row.col(|ui| {
-                        let badge = if played { "✔" } else { "○" };
-                        let col = if played { KEY_LOCK_GREEN } else { TEXT_MUTED };
-                        if ui
-                            .add(
-                                Button::new(RichText::new(badge).size(item_sz).strong().color(col))
-                                    .frame(false),
-                            )
-                            .on_hover_text(if played {
-                                "Já tocada nesta sessão (clique para desmarcar)"
-                            } else {
-                                "Não tocada (clique para marcar como tocada)"
-                            })
-                            .clicked()
-                        {
-                            actions.push(BrowserAction::HdTogglePlayedFile {
-                                path: file.path.clone(),
-                            });
+                        if played {
+                            ui.label(RichText::new("✔").size(item_sz).strong().color(KEY_LOCK_GREEN))
+                                .on_hover_text("Reconhecida automaticamente como já tocada nesta sessão");
+                        } else if file.is_video {
+                            ui.label(RichText::new("▶").size(meta_sz).strong().color(DECK_A))
+                                .on_hover_text("Arquivo de vídeo (abre janela flutuante)");
+                        } else {
+                            ui.label(RichText::new("♪").size(meta_sz).color(TEXT_MUTED));
                         }
                     });
 
                     row.col(|ui| {
                         let col = if played { KEY_LOCK_GREEN } else { TEXT_PRIMARY };
-                        ui.add(
-                            egui::Label::new(RichText::new(title).size(item_sz).color(col))
-                                .truncate(),
-                        )
-                        .on_hover_text(display_path_string(&file.path));
+                        let display_title = if file.is_video {
+                            format!("[VID] {title}")
+                        } else {
+                            title.to_string()
+                        };
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(display_title).size(item_sz).color(col),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text(format!(
+                                "{}\nDuplo clique: carregar no deck livre / parado",
+                                display_path_string(&file.path)
+                            ));
+                        if resp.double_clicked() {
+                            label_dbl_clicked = true;
+                        }
                     });
 
                     row.col(|ui| {
@@ -1178,14 +1283,18 @@ fn draw_hd_area(
                             .filter(|t| !t.artist.is_empty())
                             .map(|t| t.artist.as_str())
                             .unwrap_or(&file.ext_upper);
-                        ui.add(
+                        let resp = ui.add(
                             egui::Label::new(
                                 RichText::new(artist_or_fmt)
                                     .size(meta_sz)
                                     .color(TEXT_SECONDARY),
                             )
-                            .truncate(),
+                            .truncate()
+                            .sense(egui::Sense::click()),
                         );
+                        if resp.double_clicked() {
+                            label_dbl_clicked = true;
+                        }
                     });
 
                     row.col(|ui| {
@@ -1233,6 +1342,7 @@ fn draw_hd_area(
                                 .on_hover_text("Carregar diretamente no Deck A")
                                 .clicked()
                             {
+                                action_btn_clicked = true;
                                 actions.push(BrowserAction::HdLoadFile {
                                     deck: DeckId::A,
                                     path: file.path.clone(),
@@ -1251,6 +1361,7 @@ fn draw_hd_area(
                                 .on_hover_text("Carregar diretamente no Deck B")
                                 .clicked()
                             {
+                                action_btn_clicked = true;
                                 actions.push(BrowserAction::HdLoadFile {
                                     deck: DeckId::B,
                                     path: file.path.clone(),
@@ -1267,6 +1378,7 @@ fn draw_hd_area(
                                     .on_hover_text("Adicionar à playlist selecionada")
                                     .clicked()
                             {
+                                action_btn_clicked = true;
                                 actions.push(BrowserAction::HdAddFileToPlaylist {
                                     playlist_id: pid,
                                     path: file.path.clone(),
@@ -1274,6 +1386,13 @@ fn draw_hd_area(
                             }
                         });
                     });
+
+                    if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked())
+                    {
+                        actions.push(BrowserAction::HdLoadFileAuto {
+                            path: file.path.clone(),
+                        });
+                    }
                 }
             });
         });
@@ -1400,6 +1519,7 @@ fn draw_library_area(
         .id_salt("library_tracks_table")
         .striped(true)
         .resizable(true)
+        .sense(egui::Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(38.0, font_scale))) // Played ✔
         .column(Column::remainder().at_least(170.0)) // Title
@@ -1450,6 +1570,7 @@ fn draw_library_area(
         .body(|body| {
             body.rows(row_h, tracks.len(), |mut row| {
                 let track = &tracks[row.index()];
+                let is_video = is_supported_video_ext(Path::new(&track.path));
                 let text_col = if track.played_in_session {
                     KEY_LOCK_GREEN
                 } else {
@@ -1458,50 +1579,57 @@ fn draw_library_area(
                 let item_sz = scaled(14.5, font_scale);
                 let meta_sz = scaled(13.5, font_scale);
                 let btn_h = scaled(24.0, font_scale);
+                let mut action_btn_clicked = false;
+                let mut label_dbl_clicked = false;
 
                 row.col(|ui| {
-                    let badge = if track.played_in_session { "✔" } else { "○" };
-                    let col = if track.played_in_session {
-                        KEY_LOCK_GREEN
+                    let (badge, col, tip) = if track.played_in_session {
+                        ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
+                    } else if is_video {
+                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
                     } else {
-                        TEXT_MUTED
+                        ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
-                    if ui
+                    ui.label(RichText::new(badge).size(item_sz).strong().color(col))
+                        .on_hover_text(tip);
+                });
+
+                row.col(|ui| {
+                    let title_text = if is_video {
+                        format!("[VID] {}", track.title)
+                    } else {
+                        track.title.clone()
+                    };
+                    let r = ui
                         .add(
-                            Button::new(RichText::new(badge).size(item_sz).strong().color(col))
-                                .frame(false),
+                            egui::Label::new(
+                                RichText::new(title_text).size(item_sz).color(text_col),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
                         )
-                        .on_hover_text(if track.played_in_session {
-                            "Já tocada nesta sessão (clique para desmarcar)"
-                        } else {
-                            "Não tocada (clique para marcar como tocada)"
-                        })
-                        .clicked()
-                    {
-                        actions.push(BrowserAction::TogglePlayed {
-                            track_id: track.id,
-                            new_state: !track.played_in_session,
-                        });
+                        .on_hover_text(format!(
+                            "{}\nDuplo clique: carregar no deck livre",
+                            display_path_string(Path::new(&track.path))
+                        ));
+                    if r.double_clicked() {
+                        label_dbl_clicked = true;
                     }
                 });
 
                 row.col(|ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&track.title).size(item_sz).color(text_col))
-                            .truncate(),
-                    )
-                    .on_hover_text(display_path_string(Path::new(&track.path)));
-                });
-
-                row.col(|ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::Label::new(
                             RichText::new(&track.artist)
                                 .size(meta_sz)
                                 .color(TEXT_SECONDARY),
                         )
-                        .truncate(),
+                        .truncate()
+                        .sense(egui::Sense::click()),
                     );
+                    if r.double_clicked() {
+                        label_dbl_clicked = true;
+                    }
                 });
 
                 row.col(|ui| {
@@ -1550,6 +1678,7 @@ fn draw_library_area(
                             .on_hover_text("Carregar no Deck A")
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::LoadTrack {
                                 deck: DeckId::A,
                                 track: Box::new(track.clone()),
@@ -1568,6 +1697,7 @@ fn draw_library_area(
                             .on_hover_text("Carregar no Deck B")
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::LoadTrack {
                                 deck: DeckId::B,
                                 track: Box::new(track.clone()),
@@ -1584,6 +1714,7 @@ fn draw_library_area(
                                 .on_hover_text("Adicionar à playlist selecionada")
                                 .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::AddToPlaylist {
                                 playlist_id: pid,
                                 track_id: track.id,
@@ -1591,6 +1722,12 @@ fn draw_library_area(
                         }
                     });
                 });
+
+                if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked()) {
+                    actions.push(BrowserAction::LoadTrackAuto {
+                        track: Box::new(track.clone()),
+                    });
+                }
             });
         });
 }
@@ -1768,6 +1905,7 @@ fn draw_playlist_area(
         .id_salt("playlist_items_table")
         .striped(true)
         .resizable(true)
+        .sense(egui::Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(34.0, font_scale))) // #
         .column(Column::exact(scaled(36.0, font_scale))) // ✔
@@ -1825,6 +1963,7 @@ fn draw_playlist_area(
                 let idx = row.index();
                 let entry = &entries[idx];
                 let track = &entry.track;
+                let is_video = is_supported_video_ext(Path::new(&track.path));
                 let is_current = is_this_automix && automix.current_queue_index == Some(idx);
 
                 let row_col = if is_current {
@@ -1837,6 +1976,8 @@ fn draw_playlist_area(
                 let item_sz = scaled(14.5, font_scale);
                 let meta_sz = scaled(13.5, font_scale);
                 let btn_h = scaled(24.0, font_scale);
+                let mut action_btn_clicked = false;
+                let mut label_dbl_clicked = false;
 
                 row.col(|ui| {
                     ui.label(
@@ -1847,47 +1988,54 @@ fn draw_playlist_area(
                 });
 
                 row.col(|ui| {
-                    let badge = if track.played_in_session { "✔" } else { "○" };
-                    let col = if track.played_in_session {
-                        KEY_LOCK_GREEN
+                    let (badge, col, tip) = if track.played_in_session {
+                        ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
+                    } else if is_video {
+                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
                     } else {
-                        TEXT_MUTED
+                        ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
-                    if ui
+                    ui.label(RichText::new(badge).size(item_sz).strong().color(col))
+                        .on_hover_text(tip);
+                });
+
+                row.col(|ui| {
+                    let prefix = if is_current {
+                        "▶ "
+                    } else if is_video {
+                        "[VID] "
+                    } else {
+                        ""
+                    };
+                    let r = ui
                         .add(
-                            Button::new(RichText::new(badge).size(item_sz).strong().color(col))
-                                .frame(false),
+                            egui::Label::new(
+                                RichText::new(format!("{prefix}{}", track.title))
+                                    .size(item_sz)
+                                    .color(row_col),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
                         )
-                        .clicked()
-                    {
-                        actions.push(BrowserAction::TogglePlayed {
-                            track_id: track.id,
-                            new_state: !track.played_in_session,
-                        });
+                        .on_hover_text("Duplo clique: carregar no deck livre");
+                    if r.double_clicked() {
+                        label_dbl_clicked = true;
                     }
                 });
 
                 row.col(|ui| {
-                    let prefix = if is_current { "▶ " } else { "" };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{prefix}{}", track.title))
-                                .size(item_sz)
-                                .color(row_col),
-                        )
-                        .truncate(),
-                    );
-                });
-
-                row.col(|ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::Label::new(
                             RichText::new(&track.artist)
                                 .size(meta_sz)
                                 .color(TEXT_SECONDARY),
                         )
-                        .truncate(),
+                        .truncate()
+                        .sense(egui::Sense::click()),
                     );
+                    if r.double_clicked() {
+                        label_dbl_clicked = true;
+                    }
                 });
 
                 row.col(|ui| {
@@ -1922,6 +2070,7 @@ fn draw_playlist_area(
                             )
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::MovePlaylistItem {
                                 playlist_id,
                                 from_idx: idx,
@@ -1936,6 +2085,7 @@ fn draw_playlist_area(
                             )
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::MovePlaylistItem {
                                 playlist_id,
                                 from_idx: idx,
@@ -1954,6 +2104,7 @@ fn draw_playlist_area(
                             )
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::LoadTrack {
                                 deck: DeckId::A,
                                 track: Box::new(track.clone()),
@@ -1971,6 +2122,7 @@ fn draw_playlist_area(
                             )
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::LoadTrack {
                                 deck: DeckId::B,
                                 track: Box::new(track.clone()),
@@ -1985,10 +2137,17 @@ fn draw_playlist_area(
                             )
                             .clicked()
                         {
+                            action_btn_clicked = true;
                             actions.push(BrowserAction::RemovePlaylistItem(entry.item_id));
                         }
                     });
                 });
+
+                if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked()) {
+                    actions.push(BrowserAction::LoadTrackAuto {
+                        track: Box::new(track.clone()),
+                    });
+                }
             });
         });
 }

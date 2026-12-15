@@ -1,5 +1,5 @@
 use crate::audio::AudioEngine;
-use crate::audio::devices::asio_compiled_in;
+use crate::audio::devices::{asio_compiled_in, default_internal_audio_config};
 use crate::config::{AudioConfig, ChannelRouting};
 use crate::ui::theme::{
     BG_INPUT, DARK_TEXT_ON_ACCENT, DECK_A, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED,
@@ -41,7 +41,7 @@ impl AudioSettingsModal {
             .open(&mut keep_open)
             .resizable(false)
             .collapsible(false)
-            .default_width(540.0)
+            .default_width(550.0)
             .show(ctx, |ui| {
                 // Active status banner
                 Frame::new()
@@ -65,6 +65,8 @@ impl AudioSettingsModal {
                             if audio.status.active {
                                 let badge = if audio.status.is_asio {
                                     "ASIO ATIVO"
+                                } else if audio.status.fallback_used {
+                                    "PLACA INTERNA (AUTO)"
                                 } else {
                                     audio.status.host_name.as_str()
                                 };
@@ -96,7 +98,7 @@ impl AudioSettingsModal {
 
                 ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("↻ Atualizar Drivers (Rescan)")
                         .on_hover_text("Procura placas de som e drivers ASIO conectados")
@@ -104,13 +106,23 @@ impl AudioSettingsModal {
                     {
                         audio.rescan_devices(&self.draft);
                     }
+                    if ui
+                        .button("Placa Interna (Padrão)")
+                        .on_hover_text("Seleciona automaticamente a placa de som interna do notebook")
+                        .clicked()
+                    {
+                        if audio.cached_devices.is_empty() {
+                            audio.rescan_devices(&self.draft);
+                        }
+                        self.draft = default_internal_audio_config(&audio.cached_devices);
+                    }
                     let asio_count = audio.cached_devices.iter().filter(|d| d.is_asio).count();
                     let info = if asio_compiled_in() {
-                        format!("Drivers ASIO encontrados: {asio_count}")
+                        format!("Drivers ASIO: {asio_count}")
                     } else if cfg!(target_os = "windows") {
-                        "Binário compilado sem recurso ASIO".to_string()
+                        "Sem recurso ASIO".to_string()
                     } else {
-                        "Modo Linux/macOS (ASIO ativo no build Windows)".to_string()
+                        "Linux/macOS (ASIO no Windows)".to_string()
                     };
                     ui.label(RichText::new(info).color(TEXT_MUTED));
                 });

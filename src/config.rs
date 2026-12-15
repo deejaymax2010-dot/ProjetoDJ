@@ -105,6 +105,8 @@ pub struct AppConfig {
     pub ui_font_scale: f32,
     #[serde(default)]
     pub last_hd_folder: Option<String>,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -112,17 +114,18 @@ impl Default for AppConfig {
         Self {
             audio: AudioConfig::default(),
             automix: AutomixConfig::default(),
-            played_threshold_secs: 20.0,
+            played_threshold_secs: 12.0,
             music_folders: Vec::new(),
             ui_font_scale: default_ui_font_scale(),
             last_hd_folder: None,
+            cache_dir: None,
         }
     }
 }
 
 pub fn data_dir() -> PathBuf {
     let base = dirs::data_local_dir()
-        .map(|d| d.join("rustdj"))
+        .map(|d| d.join("RustDJ"))
         .unwrap_or_else(|| PathBuf::from("./rustdj_data"));
     if let Err(err) = fs::create_dir_all(&base) {
         log::warn!("Falha ao criar diretório de dados {:?}: {err}", base);
@@ -133,12 +136,35 @@ pub fn data_dir() -> PathBuf {
     base
 }
 
+pub fn default_cache_dir() -> PathBuf {
+    let dir = data_dir().join("cache");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn resolved_cache_dir(cfg: &AppConfig) -> PathBuf {
+    if let Some(custom) = &cfg.cache_dir
+        && !custom.trim().is_empty()
+    {
+        let p = PathBuf::from(custom.trim());
+        if fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    default_cache_dir()
+}
+
 pub fn config_path() -> PathBuf {
     data_dir().join("config.json")
 }
 
+pub fn db_path_for(cfg: &AppConfig) -> PathBuf {
+    resolved_cache_dir(cfg).join("library.db")
+}
+
+#[allow(dead_code)]
 pub fn db_path() -> PathBuf {
-    data_dir().join("library.db")
+    default_cache_dir().join("library.db")
 }
 
 impl AppConfig {

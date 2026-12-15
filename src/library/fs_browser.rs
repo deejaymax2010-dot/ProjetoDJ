@@ -1,5 +1,7 @@
 use crate::library::db::{LibraryDb, TrackRecord};
-use crate::library::{canonical_path_string, display_path_string, is_supported_audio_ext};
+use crate::library::{
+    canonical_path_string, display_path_string, is_supported_media_ext, is_supported_video_ext,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +19,7 @@ pub struct HdAudioFileEntry {
     pub filename: String,
     pub stem: String,
     pub ext_upper: String,
+    pub is_video: bool,
     pub size_bytes: u64,
     pub db_track: Option<TrackRecord>,
 }
@@ -105,8 +108,9 @@ pub fn list_drives() -> Vec<HdFolderEntry> {
 }
 
 pub fn list_shortcuts() -> Vec<HdFolderEntry> {
-    let candidates: [(&str, Option<PathBuf>); 5] = [
+    let candidates: [(&str, Option<PathBuf>); 6] = [
         ("Músicas", dirs::audio_dir()),
+        ("Vídeos", dirs::video_dir()),
         ("Downloads", dirs::download_dir()),
         ("Área de Trabalho", dirs::desktop_dir()),
         ("Documentos", dirs::document_dir()),
@@ -187,7 +191,7 @@ pub fn read_dir_contents(
             if !should_hide_dir(&name) {
                 subdirs.push(HdFolderEntry { name, path: p });
             }
-        } else if p.is_file() && is_supported_audio_ext(&p) {
+        } else if p.is_file() && is_supported_media_ext(&p) {
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
             let stem = p
                 .file_stem()
@@ -199,6 +203,7 @@ pub fn read_dir_contents(
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_uppercase())
                 .unwrap_or_default();
+            let is_video = is_supported_video_ext(&p);
             let canonical_path = canonical_path_string(&p);
             let db_track = db.get_track_by_path(&canonical_path).ok().flatten();
 
@@ -208,6 +213,7 @@ pub fn read_dir_contents(
                 filename: name,
                 stem,
                 ext_upper,
+                is_video,
                 size_bytes,
                 db_track,
             });

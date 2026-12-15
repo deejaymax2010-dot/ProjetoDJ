@@ -263,6 +263,9 @@ impl CallbackState {
                 _ => {
                     if channels == 1 {
                         frame[0] = soft_limit((ml + mr) * 0.5);
+                    } else if m_l_ch == m_r_ch {
+                        frame[0] = ml;
+                        frame[1] = mr;
                     } else {
                         frame[m_l_ch] = ml;
                         frame[m_r_ch] = mr;
@@ -287,6 +290,7 @@ pub struct AudioEngine {
     pub deck_b: DeckHandle,
     pub mixer: Arc<MixerShared>,
     cb_state: Arc<Mutex<CallbackState>>,
+    stream_failed: Arc<std::sync::atomic::AtomicBool>,
     stream: Option<Stream>,
     pub status: ActiveAudioStatus,
     pub cached_devices: Vec<AudioDeviceInfo>,
@@ -313,6 +317,7 @@ impl AudioEngine {
             deck_b,
             mixer,
             cb_state,
+            stream_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream: None,
             status: ActiveAudioStatus::default(),
             cached_devices,
@@ -328,7 +333,7 @@ impl AudioEngine {
             self.stream = None;
         }
         self.cached_devices = enumerate_audio_devices();
-        if was_asio {
+        if was_asio || !self.status.active || self.status.fallback_used {
             self.reconfigure(cfg);
         }
     }
@@ -336,12 +341,17 @@ impl AudioEngine {
     pub fn reconfigure(&mut self, cfg: &AudioConfig) {
         // Drop active stream BEFORE opening new stream (critical for ASIO single-driver constraint)
         self.stream = None;
+        self.stream_failed.store(false, Ordering::Release);
         self.mixer.apply_routing(&cfg.routing);
 
         let cb_ref = Arc::clone(&self.cb_state);
-        match open_output_stream(cfg, move |out, ch, sr| {
-            if let Ok(mut state) = cb_ref.try_lock() {
-                state.render(out, ch, sr);
+        let err_flag = Arc::clone(&self.stream_failed);
+        match open_output_stream(cfg, err_flag, move || {
+            let cb_inner = Arc::clone(&cb_ref);
+            move |out: &mut [f32], ch: usize, sr: u32| {
+                if let Ok(mut state) = cb_inner.try_lock() {
+                    state.render(out, ch, sr);
+                }
             }
         }) {
             Ok((stream, status)) => {
@@ -358,6 +368,23 @@ impl AudioEngine {
                     ..ActiveAudioStatus::default()
                 };
             }
+        }
+    }
+
+    pub fn poll_recovery(&mut self, cfg: &AudioConfig) -> Option<String> {
+        if !self.stream_failed.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.stream = None;
+        self.cached_devices = enumerate_audio_devices();
+        self.reconfigure(cfg);
+        if self.status.active {
+            Some(format!(
+                "Placa externa desconectada — alternado para {}: {}",
+                self.status.host_name, self.status.device_name
+            ))
+        } else {
+            Some("Dispositivo de áudio desconectado (áudio offline).".to_string())
         }
     }
 

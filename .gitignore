@@ -1,0 +1,8 @@
+/target/
+rustdj_data/
+*.db
+*.db-wal
+*.db-shm
+config.json
+.DS_Store
+Thumbs.db

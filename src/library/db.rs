@@ -1,0 +1,881 @@
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayedFilter {
+    All,
+    Unplayed,
+    Played,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortColumn {
+    Title,
+    Artist,
+    Bpm,
+    Duration,
+    PlayCount,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchFilter {
+    pub query: String,
+    pub played_filter: PlayedFilter,
+    pub bpm_center: Option<f64>,
+    pub bpm_tolerance: f64,
+    pub sort_col: SortColumn,
+    pub sort_asc: bool,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            played_filter: PlayedFilter::All,
+            bpm_center: None,
+            bpm_tolerance: 8.0,
+            sort_col: SortColumn::Title,
+            sort_asc: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct TrackRecord {
+    pub id: i64,
+    pub path: String,
+    pub filename: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_secs: f64,
+    pub bpm: Option<f64>,
+    pub bpm_source: String,
+    pub waveform_peaks: Vec<u8>,
+    pub play_count: i64,
+    pub last_played_at: Option<i64>,
+    pub file_mtime: i64,
+    pub played_in_session: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewTrack<'a> {
+    pub path: &'a str,
+    pub filename: &'a str,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub duration_secs: f64,
+    pub bpm: Option<f64>,
+    pub bpm_source: &'a str,
+    pub file_mtime: i64,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct PlaylistRecord {
+    pub id: i64,
+    pub name: String,
+    pub created_at: i64,
+    pub track_count: usize,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct PlaylistEntry {
+    pub item_id: i64,
+    pub playlist_id: i64,
+    pub position: usize,
+    pub track: TrackRecord,
+}
+
+pub struct LibraryDb {
+    conn: Connection,
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl LibraryDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("Falha ao abrir banco SQLite em {:?}", path))?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS tracks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT UNIQUE NOT NULL,
+                filename TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL,
+                duration_secs REAL NOT NULL DEFAULT 0.0,
+                bpm REAL,
+                bpm_source TEXT NOT NULL DEFAULT 'none',
+                waveform_peaks BLOB,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                last_played_at INTEGER,
+                file_mtime INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS session_played (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                played_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlist_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+                track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_path ON tracks(path);
+            CREATE INDEX IF NOT EXISTS idx_tracks_bpm ON tracks(bpm);
+            CREATE INDEX IF NOT EXISTS idx_playlist_items_pos ON playlist_items(playlist_id, position);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_track(&self, track: &NewTrack<'_>) -> Result<i64> {
+        self.conn.execute(
+            r#"
+            INSERT INTO tracks (path, filename, title, artist, album, duration_secs, bpm, bpm_source, file_mtime)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(path) DO UPDATE SET
+                filename = excluded.filename,
+                title = excluded.title,
+                artist = excluded.artist,
+                album = excluded.album,
+                duration_secs = CASE
+                    WHEN excluded.duration_secs > 0.0 THEN excluded.duration_secs
+                    ELSE tracks.duration_secs
+                END,
+                bpm = CASE
+                    WHEN tracks.bpm IS NULL AND excluded.bpm IS NOT NULL THEN excluded.bpm
+                    ELSE tracks.bpm
+                END,
+                bpm_source = CASE
+                    WHEN tracks.bpm IS NULL AND excluded.bpm IS NOT NULL THEN excluded.bpm_source
+                    ELSE tracks.bpm_source
+                END,
+                file_mtime = excluded.file_mtime
+            "#,
+            params![
+                track.path,
+                track.filename,
+                track.title,
+                track.artist,
+                track.album,
+                track.duration_secs,
+                track.bpm,
+                track.bpm_source,
+                track.file_mtime,
+            ],
+        )?;
+
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM tracks WHERE path = ?1",
+            params![track.path],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn update_track_analysis(
+        &self,
+        track_id: i64,
+        bpm: Option<f64>,
+        peaks: &[u8],
+        duration_secs: Option<f64>,
+    ) -> Result<()> {
+        if let Some(bpm_val) = bpm.filter(|b| b.is_finite() && *b > 0.0) {
+            self.conn.execute(
+                r#"
+                UPDATE tracks
+                SET bpm = CASE WHEN bpm IS NULL OR bpm_source != 'manual' THEN ?1 ELSE bpm END,
+                    bpm_source = CASE WHEN bpm IS NULL OR bpm_source != 'manual' THEN 'analyzed' ELSE bpm_source END,
+                    waveform_peaks = ?2,
+                    duration_secs = CASE WHEN ?3 IS NOT NULL AND ?3 > 0.0 THEN ?3 ELSE duration_secs END
+                WHERE id = ?4
+                "#,
+                params![bpm_val, peaks, duration_secs, track_id],
+            )?;
+        } else {
+            self.conn.execute(
+                r#"
+                UPDATE tracks
+                SET waveform_peaks = ?1,
+                    duration_secs = CASE WHEN ?2 IS NOT NULL AND ?2 > 0.0 THEN ?2 ELSE duration_secs END
+                WHERE id = ?3
+                "#,
+                params![peaks, duration_secs, track_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_track_bpm(&self, track_id: i64, bpm: Option<f64>, source: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET bpm = ?1, bpm_source = ?2 WHERE id = ?3",
+            params![bpm, source, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn tracks_needing_analysis(&self, limit: usize) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, path
+            FROM tracks
+            WHERE bpm IS NULL OR waveform_peaks IS NULL OR length(waveform_peaks) = 0
+            ORDER BY id ASC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_track(&self, track_id: i64) -> Result<Option<TrackRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                   t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+            FROM tracks t
+            LEFT JOIN session_played sp ON sp.track_id = t.id
+            WHERE t.id = ?1
+            "#,
+        )?;
+        Ok(stmt.query_row(params![track_id], Self::map_track_row).optional()?)
+    }
+
+    pub fn get_track_by_path(&self, path: &str) -> Result<Option<TrackRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                   t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+            FROM tracks t
+            LEFT JOIN session_played sp ON sp.track_id = t.id
+            WHERE t.path = ?1
+            "#,
+        )?;
+        Ok(stmt.query_row(params![path], Self::map_track_row).optional()?)
+    }
+
+    pub fn search_tracks(&self, filter: &SearchFilter) -> Result<Vec<TrackRecord>> {
+        let mut sql = String::from(
+            r#"
+            SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                   t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+            FROM tracks t
+            LEFT JOIN session_played sp ON sp.track_id = t.id
+            WHERE 1 = 1
+            "#,
+        );
+        let mut bind_values: Vec<Value> = Vec::new();
+
+        for token in filter.query.split_whitespace() {
+            let escaped = token
+                .to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            sql.push_str(
+                " AND (LOWER(t.title) LIKE ? ESCAPE '\\' \
+                 OR LOWER(t.artist) LIKE ? ESCAPE '\\' \
+                 OR LOWER(t.album) LIKE ? ESCAPE '\\' \
+                 OR LOWER(t.filename) LIKE ? ESCAPE '\\' \
+                 OR LOWER(t.path) LIKE ? ESCAPE '\\')",
+            );
+            for _ in 0..5 {
+                bind_values.push(Value::Text(pattern.clone()));
+            }
+        }
+
+        match filter.played_filter {
+            PlayedFilter::All => {}
+            PlayedFilter::Unplayed => {
+                sql.push_str(" AND sp.track_id IS NULL");
+            }
+            PlayedFilter::Played => {
+                sql.push_str(" AND sp.track_id IS NOT NULL");
+            }
+        }
+
+        if let Some(center) = filter.bpm_center {
+            let tol = filter.bpm_tolerance.abs();
+            sql.push_str(" AND t.bpm IS NOT NULL AND t.bpm BETWEEN ? AND ?");
+            bind_values.push(Value::Real(center - tol));
+            bind_values.push(Value::Real(center + tol));
+        }
+
+        let order_col = match filter.sort_col {
+            SortColumn::Title => "LOWER(t.title)",
+            SortColumn::Artist => "LOWER(t.artist)",
+            SortColumn::Bpm => "COALESCE(t.bpm, 9999.0)",
+            SortColumn::Duration => "t.duration_secs",
+            SortColumn::PlayCount => "t.play_count",
+        };
+        let order_dir = if filter.sort_asc { "ASC" } else { "DESC" };
+        sql.push_str(&format!(" ORDER BY {order_col} {order_dir}, t.id ASC"));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), Self::map_track_row)?;
+        let mut tracks = Vec::new();
+        for r in rows {
+            tracks.push(r?);
+        }
+        Ok(tracks)
+    }
+
+    fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
+        let peaks: Option<Vec<u8>> = row.get(9)?;
+        Ok(TrackRecord {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            filename: row.get(2)?,
+            title: row.get(3)?,
+            artist: row.get(4)?,
+            album: row.get(5)?,
+            duration_secs: row.get(6)?,
+            bpm: row.get(7)?,
+            bpm_source: row.get(8)?,
+            waveform_peaks: peaks.unwrap_or_default(),
+            play_count: row.get(10)?,
+            last_played_at: row.get(11)?,
+            file_mtime: row.get(12)?,
+            played_in_session: row.get::<_, i64>(13)? != 0,
+        })
+    }
+
+    pub fn count_tracks(&self) -> Result<(usize, usize)> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
+        let played: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM session_played", [], |r| r.get(0))?;
+        Ok((total as usize, played as usize))
+    }
+
+    pub fn mark_played(&self, track_id: i64) -> Result<()> {
+        let ts = now_unix();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            r#"
+            INSERT INTO session_played (track_id, played_at)
+            VALUES (?1, ?2)
+            ON CONFLICT(track_id) DO UPDATE SET played_at = excluded.played_at
+            "#,
+            params![track_id, ts],
+        )?;
+        tx.execute(
+            "UPDATE tracks SET play_count = play_count + 1, last_played_at = ?1 WHERE id = ?2",
+            params![ts, track_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_session_played(&self, track_id: i64, played: bool) -> Result<()> {
+        if played {
+            let ts = now_unix();
+            self.conn.execute(
+                r#"
+                INSERT INTO session_played (track_id, played_at)
+                VALUES (?1, ?2)
+                ON CONFLICT(track_id) DO UPDATE SET played_at = excluded.played_at
+                "#,
+                params![track_id, ts],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM session_played WHERE track_id = ?1",
+                params![track_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_session_played(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM session_played", [])?;
+        Ok(())
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<i64> {
+        let trimmed = name.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Nome da playlist não pode estar vazio");
+        self.conn.execute(
+            "INSERT INTO playlists (name, created_at) VALUES (?1, ?2)",
+            params![trimmed, now_unix()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn rename_playlist(&self, playlist_id: i64, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Nome da playlist não pode estar vazio");
+        self.conn.execute(
+            "UPDATE playlists SET name = ?1 WHERE id = ?2",
+            params![trimmed, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, playlist_id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(())
+    }
+
+    pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT p.id, p.name, p.created_at, COUNT(pi.id) AS track_count
+            FROM playlists p
+            LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
+            GROUP BY p.id
+            ORDER BY LOWER(p.name) ASC, p.id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PlaylistRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                track_count: row.get::<_, i64>(3)? as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_playlist_tracks(&self, playlist_id: i64) -> Result<Vec<PlaylistEntry>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT pi.id, pi.playlist_id, pi.position,
+                   t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                   t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+            FROM playlist_items pi
+            JOIN tracks t ON t.id = pi.track_id
+            LEFT JOIN session_played sp ON sp.track_id = t.id
+            WHERE pi.playlist_id = ?1
+            ORDER BY pi.position ASC, pi.id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![playlist_id], |row| {
+            let peaks: Option<Vec<u8>> = row.get(12)?;
+            Ok(PlaylistEntry {
+                item_id: row.get(0)?,
+                playlist_id: row.get(1)?,
+                position: row.get::<_, i64>(2)? as usize,
+                track: TrackRecord {
+                    id: row.get(3)?,
+                    path: row.get(4)?,
+                    filename: row.get(5)?,
+                    title: row.get(6)?,
+                    artist: row.get(7)?,
+                    album: row.get(8)?,
+                    duration_secs: row.get(9)?,
+                    bpm: row.get(10)?,
+                    bpm_source: row.get(11)?,
+                    waveform_peaks: peaks.unwrap_or_default(),
+                    play_count: row.get(13)?,
+                    last_played_at: row.get(14)?,
+                    file_mtime: row.get(15)?,
+                    played_in_session: row.get::<_, i64>(16)? != 0,
+                },
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<i64> {
+        let next_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO playlist_items (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            params![playlist_id, track_id, next_pos],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn remove_playlist_item(&self, item_id: i64) -> Result<()> {
+        let playlist_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT playlist_id FROM playlist_items WHERE id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        self.conn
+            .execute("DELETE FROM playlist_items WHERE id = ?1", params![item_id])?;
+        if let Some(pid) = playlist_id {
+            self.reindex_playlist(pid)?;
+        }
+        Ok(())
+    }
+
+    fn reindex_playlist(&self, playlist_id: i64) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC, id ASC",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![playlist_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let tx = self.conn.unchecked_transaction()?;
+        for (idx, item_id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE playlist_items SET position = ?1 WHERE id = ?2",
+                params![idx as i64, item_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn move_playlist_item(
+        &self,
+        playlist_id: i64,
+        from_idx: usize,
+        to_idx: usize,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC, id ASC",
+        )?;
+        let mut ids: Vec<i64> = stmt
+            .query_map(params![playlist_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if from_idx >= ids.len() || to_idx >= ids.len() || from_idx == to_idx {
+            return Ok(());
+        }
+
+        let item = ids.remove(from_idx);
+        ids.insert(to_idx, item);
+
+        let tx = self.conn.unchecked_transaction()?;
+        for (idx, item_id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE playlist_items SET position = ?1 WHERE id = ?2",
+                params![idx as i64, item_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn shuffle_playlist(&self, playlist_id: i64) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC, id ASC",
+        )?;
+        let mut ids: Vec<i64> = stmt
+            .query_map(params![playlist_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if ids.len() < 2 {
+            return Ok(());
+        }
+
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            ^ (playlist_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if seed == 0 {
+            seed = 0x9E37_79B9_7F4A_7C15;
+        }
+        // Xorshift64* Fisher-Yates shuffle
+        for i in (1..ids.len()).rev() {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            let rand = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let j = (rand as usize) % (i + 1);
+            ids.swap(i, j);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        for (idx, item_id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE playlist_items SET position = ?1 WHERE id = ?2",
+                params![idx as i64, item_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_playlist(&self, playlist_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn export_m3u8(&self, playlist_id: i64, path: &Path) -> Result<()> {
+        let entries = self.get_playlist_tracks(playlist_id)?;
+        let mut content = String::from("#EXTM3U\n");
+        for entry in &entries {
+            let secs = entry.track.duration_secs.round() as i64;
+            let display = if entry.track.artist.is_empty() {
+                entry.track.title.clone()
+            } else {
+                format!("{} - {}", entry.track.artist, entry.track.title)
+            };
+            content.push_str(&format!("#EXTINF:{secs},{display}\n"));
+            content.push_str(&entry.track.path);
+            content.push('\n');
+        }
+        fs::write(path, content)?;
+        Ok(())
+    }
+
+    pub fn import_m3u8(&self, name: &str, m3u_path: &Path) -> Result<i64> {
+        let raw = fs::read_to_string(m3u_path)
+            .with_context(|| format!("Falha ao ler arquivo M3U8 {:?}", m3u_path))?;
+        let base_dir = m3u_path.parent().unwrap_or_else(|| Path::new("."));
+
+        let playlist_id = match self.create_playlist(name) {
+            Ok(id) => id,
+            Err(_) => {
+                let unique = format!("{} ({})", name.trim(), now_unix() % 10000);
+                self.create_playlist(&unique)?
+            }
+        };
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                base_dir.join(p)
+            };
+            let canonical = resolved
+                .canonicalize()
+                .unwrap_or_else(|_| resolved.clone());
+            let path_str = canonical.to_string_lossy().to_string();
+
+            let track_id = if let Some(existing) = self.get_track_by_path(&path_str)? {
+                existing.id
+            } else if let Some(existing_raw) = self.get_track_by_path(trimmed)? {
+                existing_raw.id
+            } else {
+                let filename = canonical
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(trimmed);
+                let title = canonical
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(filename);
+                self.upsert_track(&NewTrack {
+                    path: &path_str,
+                    filename,
+                    title,
+                    artist: "",
+                    album: "",
+                    duration_secs: 0.0,
+                    bpm: None,
+                    bpm_source: "none",
+                    file_mtime: 0,
+                })?
+            };
+            self.add_to_playlist(playlist_id, track_id)?;
+        }
+
+        Ok(playlist_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track<'a>(path: &'a str, title: &'a str, artist: &'a str, bpm: Option<f64>) -> NewTrack<'a> {
+        NewTrack {
+            path,
+            filename: path.rsplit('/').next().unwrap_or(path),
+            title,
+            artist,
+            album: "Album Teste",
+            duration_secs: 210.0,
+            bpm,
+            bpm_source: if bpm.is_some() { "tag" } else { "none" },
+            file_mtime: 100,
+        }
+    }
+
+    #[test]
+    fn test_search_and_played_tracking() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let id1 = db
+            .upsert_track(&sample_track("/music/house_love.mp3", "Summer Love", "DJ Alpha", Some(124.0)))
+            .unwrap();
+        let id2 = db
+            .upsert_track(&sample_track("/music/funk_night.mp3", "Noite Quente", "MC Beta", Some(130.0)))
+            .unwrap();
+        let id3 = db
+            .upsert_track(&sample_track("/music/techno_drive.mp3", "Drive Hard", "DJ Alpha", Some(128.0)))
+            .unwrap();
+
+        // Multi-token search across title and artist
+        let res = db
+            .search_tracks(&SearchFilter {
+                query: "alpha love".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, id1);
+        assert!(!res[0].played_in_session);
+
+        // BPM proximity filter (126 ± 3 => 124 and 128)
+        let bpm_res = db
+            .search_tracks(&SearchFilter {
+                bpm_center: Some(126.0),
+                bpm_tolerance: 3.0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(bpm_res.len(), 2);
+
+        // Mark track played & filter
+        db.mark_played(id2).unwrap();
+        let played = db
+            .search_tracks(&SearchFilter {
+                played_filter: PlayedFilter::Played,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].id, id2);
+        assert_eq!(played[0].play_count, 1);
+        assert!(played[0].played_in_session);
+
+        let unplayed = db
+            .search_tracks(&SearchFilter {
+                played_filter: PlayedFilter::Unplayed,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unplayed.len(), 2);
+
+        // Manual toggle off & on, then reset session
+        db.set_session_played(id3, true).unwrap();
+        assert_eq!(db.count_tracks().unwrap(), (3, 2));
+        db.reset_session_played().unwrap();
+        assert_eq!(db.count_tracks().unwrap(), (3, 0));
+        // play_count persists across session resets
+        assert_eq!(db.get_track(id2).unwrap().unwrap().play_count, 1);
+    }
+
+    #[test]
+    fn test_playlists_reorder_shuffle_and_m3u8() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let id1 = db
+            .upsert_track(&sample_track("/tmp/track_a.mp3", "Track A", "Artist 1", Some(120.0)))
+            .unwrap();
+        let id2 = db
+            .upsert_track(&sample_track("/tmp/track_b.mp3", "Track B", "Artist 2", Some(125.0)))
+            .unwrap();
+        let id3 = db
+            .upsert_track(&sample_track("/tmp/track_c.mp3", "Track C", "Artist 3", Some(128.0)))
+            .unwrap();
+
+        let pid = db.create_playlist("Sábado Festa").unwrap();
+        db.add_to_playlist(pid, id1).unwrap();
+        db.add_to_playlist(pid, id2).unwrap();
+        db.add_to_playlist(pid, id3).unwrap();
+
+        let entries = db.get_playlist_tracks(pid).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].track.id, id1);
+        assert_eq!(entries[2].track.id, id3);
+
+        // Reorder item 2 -> 0
+        db.move_playlist_item(pid, 2, 0).unwrap();
+        let reordered = db.get_playlist_tracks(pid).unwrap();
+        assert_eq!(reordered[0].track.id, id3);
+        assert_eq!(reordered[1].track.id, id1);
+        assert_eq!(reordered[2].track.id, id2);
+
+        // Shuffle keeps all items
+        db.shuffle_playlist(pid).unwrap();
+        let shuffled = db.get_playlist_tracks(pid).unwrap();
+        assert_eq!(shuffled.len(), 3);
+
+        // M3U8 export and re-import
+        let m3u_path = std::env::temp_dir().join("rustdj_test_playlist.m3u8");
+        db.export_m3u8(pid, &m3u_path).unwrap();
+        let pid2 = db.import_m3u8("Importada", &m3u_path).unwrap();
+        let imported = db.get_playlist_tracks(pid2).unwrap();
+        assert_eq!(imported.len(), 3);
+        let _ = fs::remove_file(m3u_path);
+    }
+}

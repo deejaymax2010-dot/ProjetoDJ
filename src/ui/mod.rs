@@ -1,0 +1,967 @@
+pub mod audio_settings;
+pub mod browser_view;
+pub mod deck_view;
+pub mod mixer_view;
+pub mod theme;
+
+use crate::analysis::{AnalysisResult, AnalysisWorker};
+use crate::audio::AudioEngine;
+use crate::audio::deck::DeckId;
+use crate::audio::decode::{TrackAudio, decode_audio_file};
+use crate::audio::dsp::equal_power_crossfade;
+use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
+use crate::config::{AppConfig, db_path};
+use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
+use crate::library::{ScanProgress, scan_folders_bg};
+use crate::ui::audio_settings::AudioSettingsModal;
+use crate::ui::browser_view::{BrowserAction, BrowserSelection, BrowserUiState, draw_browser_panel};
+use crate::ui::deck_view::{DeckUiAction, DeckUiState, draw_deck_panel};
+use crate::ui::mixer_view::draw_mixer_panel;
+use crate::ui::theme::{
+    AUTOMIX_PURPLE, BG_ELEVATED, BG_MAIN, BG_PANEL, BORDER_SUBTLE, DECK_A,
+    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED, apply_studio_theme,
+};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use egui::{Align, Button, Color32, Frame, Layout, RichText, Stroke, Vec2};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+struct LoadedTrackMsg {
+    deck: DeckId,
+    track: TrackRecord,
+    audio: Result<Arc<TrackAudio>, String>,
+}
+
+pub struct RustDjApp {
+    config: AppConfig,
+    db: LibraryDb,
+    audio: AudioEngine,
+    analyzer: AnalysisWorker,
+    automix: AutomixController,
+
+    deck_a_ui: DeckUiState,
+    deck_b_ui: DeckUiState,
+    pending_autoplay_a: bool,
+    pending_autoplay_b: bool,
+
+    browser_ui: BrowserUiState,
+    search_filter: SearchFilter,
+    tracks_cache: Vec<TrackRecord>,
+    total_counts: (usize, usize),
+    playlists_cache: Vec<PlaylistRecord>,
+    playlist_entries_cache: Vec<PlaylistEntry>,
+    automix_entries_cache: Vec<PlaylistEntry>,
+
+    audio_modal: AudioSettingsModal,
+    scan_rx: Option<Receiver<ScanProgress>>,
+    load_tx: Sender<LoadedTrackMsg>,
+    load_rx: Receiver<LoadedTrackMsg>,
+
+    status_banner: Option<(String, bool, Instant)>,
+    last_frame_at: Instant,
+}
+
+impl RustDjApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_studio_theme(&cc.egui_ctx);
+
+        let config = AppConfig::load();
+        let database_path = db_path();
+        let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
+        let audio = AudioEngine::start(&config.audio);
+        let analyzer = AnalysisWorker::start(database_path.clone());
+
+        let (load_tx, load_rx) = unbounded();
+        let audio_modal = AudioSettingsModal::new(&config.audio);
+
+        let mut app = Self {
+            config,
+            db,
+            audio,
+            analyzer,
+            automix: AutomixController::new(),
+            deck_a_ui: DeckUiState::default(),
+            deck_b_ui: DeckUiState::default(),
+            pending_autoplay_a: false,
+            pending_autoplay_b: false,
+            browser_ui: BrowserUiState::default(),
+            search_filter: SearchFilter::default(),
+            tracks_cache: Vec::new(),
+            total_counts: (0, 0),
+            playlists_cache: Vec::new(),
+            playlist_entries_cache: Vec::new(),
+            automix_entries_cache: Vec::new(),
+            audio_modal,
+            scan_rx: None,
+            load_tx,
+            load_rx,
+            status_banner: None,
+            last_frame_at: Instant::now(),
+        };
+
+        app.refresh_all_views();
+        app.enqueue_pending_analysis(120);
+
+        if !app.config.music_folders.is_empty() {
+            app.start_folder_scan(app.config.music_folders.clone());
+        }
+
+        app
+    }
+
+    fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_banner = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn refresh_tracks(&mut self) {
+        if let Ok(tracks) = self.db.search_tracks(&self.search_filter) {
+            self.tracks_cache = tracks;
+        }
+        if let Ok(counts) = self.db.count_tracks() {
+            self.total_counts = counts;
+        }
+    }
+
+    fn refresh_playlists(&mut self) {
+        if let Ok(pls) = self.db.list_playlists() {
+            self.playlists_cache = pls;
+        }
+        if let BrowserSelection::Playlist(pid) = self.browser_ui.selection {
+            if let Ok(entries) = self.db.get_playlist_tracks(pid) {
+                self.playlist_entries_cache = entries;
+            }
+        } else {
+            self.playlist_entries_cache.clear();
+        }
+        if let Some(auto_pid) = self.automix.active_playlist_id {
+            if let Ok(entries) = self.db.get_playlist_tracks(auto_pid) {
+                self.automix_entries_cache = entries;
+            }
+        } else {
+            self.automix_entries_cache.clear();
+        }
+    }
+
+    fn refresh_all_views(&mut self) {
+        self.refresh_tracks();
+        self.refresh_playlists();
+        // Sync played badge & BPM onto currently loaded decks
+        for ui in [&mut self.deck_a_ui, &mut self.deck_b_ui] {
+            if let Some(t) = &ui.track
+                && let Ok(Some(fresh)) = self.db.get_track(t.id)
+            {
+                *ui.track.as_mut().unwrap() = fresh;
+            }
+        }
+    }
+
+    fn enqueue_pending_analysis(&self, limit: usize) {
+        if let Ok(pending) = self.db.tracks_needing_analysis(limit) {
+            self.analyzer.enqueue_batch(pending);
+        }
+    }
+
+    fn start_folder_scan(&mut self, folders: Vec<String>) {
+        if folders.is_empty() {
+            return;
+        }
+        let (tx, rx) = unbounded();
+        self.scan_rx = Some(rx);
+        self.browser_ui.scan_status = Some("Escaneando pastas...".to_string());
+        scan_folders_bg(db_path(), folders, tx);
+    }
+
+    fn load_track_to_deck(&mut self, deck: DeckId, track: TrackRecord, autoplay: bool) {
+        let ui_state = match deck {
+            DeckId::A => {
+                self.pending_autoplay_a = autoplay;
+                &mut self.deck_a_ui
+            }
+            DeckId::B => {
+                self.pending_autoplay_b = autoplay;
+                &mut self.deck_b_ui
+            }
+        };
+        ui_state.loading = true;
+        ui_state.track = Some(track.clone());
+        ui_state.waveform_peaks = track.waveform_peaks.clone();
+        ui_state.on_air_secs = 0.0;
+        ui_state.marked_played_this_load = false;
+
+        let tx = self.load_tx.clone();
+        std::thread::Builder::new()
+            .name(format!("rustdj-load-{}", deck.label()))
+            .spawn(move || {
+                let res = decode_audio_file(Path::new(&track.path))
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(LoadedTrackMsg {
+                    deck,
+                    track,
+                    audio: res,
+                });
+            })
+            .ok();
+    }
+
+    fn poll_background_events(&mut self) {
+        // Track load completions
+        while let Ok(msg) = self.load_rx.try_recv() {
+            let out_sr = self.audio.status.sample_rate;
+            let deck_handle = self.audio.deck(msg.deck);
+            let (ui_state, autoplay) = match msg.deck {
+                DeckId::A => {
+                    let ap = self.pending_autoplay_a;
+                    self.pending_autoplay_a = false;
+                    (&mut self.deck_a_ui, ap)
+                }
+                DeckId::B => {
+                    let ap = self.pending_autoplay_b;
+                    self.pending_autoplay_b = false;
+                    (&mut self.deck_b_ui, ap)
+                }
+            };
+            ui_state.loading = false;
+
+            match msg.audio {
+                Ok(audio) => {
+                    ui_state.waveform_peaks = audio.waveform_peaks.clone();
+                    if msg.track.waveform_peaks.is_empty() {
+                        let _ = self.db.update_track_analysis(
+                            msg.track.id,
+                            None,
+                            &audio.waveform_peaks,
+                            Some(audio.duration_secs),
+                        );
+                    }
+                    if msg.track.bpm.is_none() {
+                        self.analyzer.enqueue(msg.track.id, msg.track.path.clone(), false);
+                    }
+                    deck_handle.load_track(audio, out_sr);
+                    if autoplay {
+                        deck_handle.play();
+                    }
+                }
+                Err(err) => {
+                    self.set_banner(
+                        format!("Erro ao carregar '{}': {err}", msg.track.title),
+                        true,
+                    );
+                }
+            }
+        }
+
+        // Folder scan progress
+        let mut scan_done = false;
+        if let Some(rx) = &self.scan_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    ScanProgress::Started { total_dirs } => {
+                        self.browser_ui.scan_status =
+                            Some(format!("Escaneando {total_dirs} pasta(s)..."));
+                    }
+                    ScanProgress::ScannedFile { count, current_file } => {
+                        self.browser_ui.scan_status =
+                            Some(format!("Indexadas {count}: {current_file}"));
+                    }
+                    ScanProgress::Finished { imported, failed } => {
+                        scan_done = true;
+                        self.browser_ui.scan_status = Some(if failed > 0 {
+                            format!("Pronto: {imported} faixas ({failed} falhas)")
+                        } else {
+                            format!("Biblioteca pronta: {imported} faixas")
+                        });
+                    }
+                }
+            }
+        }
+        if scan_done {
+            self.scan_rx = None;
+            self.refresh_all_views();
+            self.enqueue_pending_analysis(200);
+        }
+
+        // BPM analysis results
+        let mut any_analysis = false;
+        while let Ok(AnalysisResult {
+            track_id,
+            bpm,
+            peaks,
+            duration_secs,
+        }) = self.analyzer.result_rx.try_recv()
+        {
+            any_analysis = true;
+            for ui in [&mut self.deck_a_ui, &mut self.deck_b_ui] {
+                if let Some(t) = &mut ui.track
+                    && t.id == track_id
+                {
+                    if let Some(b) = bpm
+                        && t.bpm_source != "manual"
+                    {
+                        t.bpm = Some(b);
+                    }
+                    if ui.waveform_peaks.is_empty() {
+                        ui.waveform_peaks = peaks.clone();
+                    }
+                    if t.duration_secs <= 0.0 {
+                        t.duration_secs = duration_secs;
+                    }
+                }
+            }
+        }
+        if any_analysis {
+            self.refresh_all_views();
+        }
+    }
+
+    fn deck_snapshot(&self, id: DeckId) -> DeckSnapshot {
+        let (handle, ui) = match id {
+            DeckId::A => (&self.audio.deck_a, &self.deck_a_ui),
+            DeckId::B => (&self.audio.deck_b, &self.deck_b_ui),
+        };
+        let s = &handle.shared;
+        DeckSnapshot {
+            has_track: s.has_track.load(Ordering::Acquire) && !ui.loading,
+            playing: s.playing.load(Ordering::Acquire),
+            finished: s.track_finished.load(Ordering::Acquire),
+            duration_secs: s.duration_secs(),
+            remaining_secs: s.remaining_secs(),
+            bpm: ui.track.as_ref().and_then(|t| t.bpm),
+            tempo_ratio: s.tempo_ratio(),
+            track_id: ui.track.as_ref().map(|t| t.id),
+        }
+    }
+
+    fn update_on_air_played_tracking(&mut self, dt_secs: f32) {
+        let xf = self.audio.mixer.crossfader();
+        let (ga, gb) = equal_power_crossfade(xf);
+        let master = self.audio.mixer.master_vol();
+
+        let checks = [
+            (
+                DeckId::A,
+                self.audio.deck_a.shared.playing.load(Ordering::Acquire),
+                self.audio.deck_a.shared.volume() * ga * master,
+                self.audio.deck_a.shared.duration_secs(),
+            ),
+            (
+                DeckId::B,
+                self.audio.deck_b.shared.playing.load(Ordering::Acquire),
+                self.audio.deck_b.shared.volume() * gb * master,
+                self.audio.deck_b.shared.duration_secs(),
+            ),
+        ];
+
+        let mut marked_any = false;
+        for (id, playing, audible_gain, dur) in checks {
+            let ui = match id {
+                DeckId::A => &mut self.deck_a_ui,
+                DeckId::B => &mut self.deck_b_ui,
+            };
+            if playing && audible_gain > 0.05 && !ui.marked_played_this_load {
+                ui.on_air_secs += dt_secs;
+                let threshold = if dur > 5.0 {
+                    self.config
+                        .played_threshold_secs
+                        .min((dur as f32) * 0.35)
+                        .max(3.0)
+                } else {
+                    self.config.played_threshold_secs
+                };
+                if ui.on_air_secs >= threshold
+                    && let Some(track) = &mut ui.track
+                {
+                    let tid = track.id;
+                    if let Err(err) = self.db.mark_played(tid) {
+                        log::warn!("Erro ao marcar faixa como tocada: {err}");
+                    } else {
+                        track.played_in_session = true;
+                        track.play_count += 1;
+                        ui.marked_played_this_load = true;
+                        marked_any = true;
+                    }
+                }
+            }
+        }
+        if marked_any {
+            self.refresh_all_views();
+        }
+    }
+
+    fn apply_automix_actions(&mut self, actions: Vec<AutomixAction>) {
+        for act in actions {
+            match act {
+                AutomixAction::LoadTrack {
+                    deck,
+                    track,
+                    queue_index,
+                } => {
+                    self.automix.current_queue_index = Some(queue_index);
+                    self.load_track_to_deck(deck, *track, false);
+                }
+                AutomixAction::PlayDeck(deck) => {
+                    let loading = match deck {
+                        DeckId::A => self.deck_a_ui.loading,
+                        DeckId::B => self.deck_b_ui.loading,
+                    };
+                    if loading {
+                        match deck {
+                            DeckId::A => self.pending_autoplay_a = true,
+                            DeckId::B => self.pending_autoplay_b = true,
+                        }
+                    } else {
+                        self.audio.deck(deck).play();
+                    }
+                }
+                AutomixAction::PauseDeck(deck) => {
+                    self.audio.deck(deck).pause();
+                }
+                AutomixAction::SetCrossfader(pos) => {
+                    self.audio.mixer.set_crossfader(pos);
+                }
+                AutomixAction::SetTempo { deck, ratio } => {
+                    let handle = self.audio.deck(deck);
+                    let kl = handle.shared.key_lock.load(Ordering::Acquire);
+                    handle.set_tempo(ratio, kl);
+                }
+                AutomixAction::MarkPlayed(track_id) => {
+                    let _ = self.db.mark_played(track_id);
+                    self.refresh_all_views();
+                }
+                AutomixAction::StopAutomix(reason) => {
+                    self.automix.stop();
+                    self.automix_entries_cache.clear();
+                    self.set_banner(reason, false);
+                }
+            }
+        }
+    }
+
+    fn handle_deck_action(&mut self, deck: DeckId, act: DeckUiAction) {
+        match act {
+            DeckUiAction::UpdateTrackBpm { track_id, new_bpm } => {
+                if self.db.update_track_bpm(track_id, Some(new_bpm), "manual").is_ok() {
+                    for ui in [&mut self.deck_a_ui, &mut self.deck_b_ui] {
+                        if let Some(t) = &mut ui.track
+                            && t.id == track_id
+                        {
+                            t.bpm = Some(new_bpm);
+                            t.bpm_source = "manual".to_string();
+                        }
+                    }
+                    self.refresh_all_views();
+                }
+            }
+            DeckUiAction::SyncToOtherDeck => {
+                let (my_base, other_live) = match deck {
+                    DeckId::A => (
+                        self.deck_a_ui.track.as_ref().and_then(|t| t.bpm),
+                        self.deck_b_ui
+                            .track
+                            .as_ref()
+                            .and_then(|t| t.bpm)
+                            .map(|b| b * self.audio.deck_b.shared.tempo_ratio() as f64),
+                    ),
+                    DeckId::B => (
+                        self.deck_b_ui.track.as_ref().and_then(|t| t.bpm),
+                        self.deck_a_ui
+                            .track
+                            .as_ref()
+                            .and_then(|t| t.bpm)
+                            .map(|b| b * self.audio.deck_a.shared.tempo_ratio() as f64),
+                    ),
+                };
+                if let (Some(src), Some(target)) = (my_base, other_live) {
+                    let ratio = compute_sync_ratio(target, src);
+                    let handle = self.audio.deck(deck);
+                    let kl = handle.shared.key_lock.load(Ordering::Acquire);
+                    handle.set_tempo(ratio, kl);
+                }
+            }
+        }
+    }
+
+    fn handle_browser_actions(&mut self, actions: Vec<BrowserAction>) {
+        for act in actions {
+            match act {
+                BrowserAction::AddMusicFolder => {
+                    if let Some(folder) = rfd::FileDialog::new()
+                        .set_title("Escolher pasta de músicas")
+                        .pick_folder()
+                    {
+                        let s = folder.to_string_lossy().to_string();
+                        if !self.config.music_folders.contains(&s) {
+                            self.config.music_folders.push(s.clone());
+                            let _ = self.config.save();
+                        }
+                        self.start_folder_scan(vec![s]);
+                    }
+                }
+                BrowserAction::RescanFolders => {
+                    if self.config.music_folders.is_empty() {
+                        self.set_banner("Adicione uma pasta de músicas primeiro (+ Pasta).", false);
+                    } else {
+                        self.start_folder_scan(self.config.music_folders.clone());
+                    }
+                }
+                BrowserAction::AnalyzePendingBpms => {
+                    self.enqueue_pending_analysis(500);
+                    let p = self.analyzer.pending_count();
+                    if p == 0 {
+                        self.set_banner("Todas as músicas já possuem BPM analisado!", false);
+                    } else {
+                        self.set_banner(format!("Analisando BPM de {p} músicas em segundo plano..."), false);
+                    }
+                }
+                BrowserAction::ResetSessionPlayed => {
+                    if self.db.reset_session_played().is_ok() {
+                        self.deck_a_ui.marked_played_this_load = false;
+                        self.deck_b_ui.marked_played_this_load = false;
+                        self.refresh_all_views();
+                        self.set_banner("Nova sessão iniciada: marcações ✓ limpas.", false);
+                    }
+                }
+                BrowserAction::SelectLibrary | BrowserAction::SearchChanged => {
+                    self.refresh_tracks();
+                }
+                BrowserAction::SelectPlaylist => {
+                    self.refresh_playlists();
+                }
+                BrowserAction::CreatePlaylist(name) => {
+                    match self.db.create_playlist(&name) {
+                        Ok(pid) => {
+                            self.browser_ui.selection = BrowserSelection::Playlist(pid);
+                            self.browser_ui.target_playlist_id = Some(pid);
+                            self.refresh_playlists();
+                        }
+                        Err(e) => self.set_banner(format!("Erro ao criar playlist: {e}"), true),
+                    }
+                }
+                BrowserAction::RenamePlaylist(pid, new_name) => {
+                    if let Err(e) = self.db.rename_playlist(pid, &new_name) {
+                        self.set_banner(format!("Erro ao renomear: {e}"), true);
+                    } else {
+                        self.refresh_playlists();
+                    }
+                }
+                BrowserAction::DeletePlaylist(pid) => {
+                    if self.automix.active_playlist_id == Some(pid) {
+                        self.automix.stop();
+                    }
+                    let _ = self.db.delete_playlist(pid);
+                    self.refresh_playlists();
+                }
+                BrowserAction::ImportM3u8 => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Importar Playlist M3U / M3U8")
+                        .add_filter("Playlist M3U", &["m3u", "m3u8"])
+                        .pick_file()
+                    {
+                        let name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Importada")
+                            .to_string();
+                        match self.db.import_m3u8(&name, &path) {
+                            Ok(pid) => {
+                                self.browser_ui.selection = BrowserSelection::Playlist(pid);
+                                self.browser_ui.target_playlist_id = Some(pid);
+                                self.refresh_all_views();
+                                self.set_banner(format!("Playlist '{name}' importada."), false);
+                            }
+                            Err(e) => self.set_banner(format!("Erro ao importar: {e}"), true),
+                        }
+                    }
+                }
+                BrowserAction::ExportM3u8(pid) => {
+                    let default_name = self
+                        .playlists_cache
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| format!("{}.m3u8", p.name))
+                        .unwrap_or_else(|| "playlist.m3u8".to_string());
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Exportar Playlist M3U8")
+                        .set_file_name(&default_name)
+                        .add_filter("M3U8", &["m3u8"])
+                        .save_file()
+                    {
+                        match self.db.export_m3u8(pid, &path) {
+                            Ok(()) => self.set_banner("Playlist exportada com sucesso.", false),
+                            Err(e) => self.set_banner(format!("Erro ao exportar: {e}"), true),
+                        }
+                    }
+                }
+                BrowserAction::LoadTrack { deck, track } => {
+                    self.load_track_to_deck(deck, *track, false);
+                }
+                BrowserAction::TogglePlayed {
+                    track_id,
+                    new_state,
+                } => {
+                    let _ = self.db.set_session_played(track_id, new_state);
+                    self.refresh_all_views();
+                }
+                BrowserAction::AddToPlaylist {
+                    playlist_id,
+                    track_id,
+                } => {
+                    if self.db.add_to_playlist(playlist_id, track_id).is_ok() {
+                        self.refresh_playlists();
+                    }
+                }
+                BrowserAction::RemovePlaylistItem(item_id) => {
+                    if self.db.remove_playlist_item(item_id).is_ok() {
+                        self.refresh_playlists();
+                    }
+                }
+                BrowserAction::MovePlaylistItem {
+                    playlist_id,
+                    from_idx,
+                    to_idx,
+                } => {
+                    if self
+                        .db
+                        .move_playlist_item(playlist_id, from_idx, to_idx)
+                        .is_ok()
+                    {
+                        self.refresh_playlists();
+                    }
+                }
+                BrowserAction::ShufflePlaylist(pid) => {
+                    if self.db.shuffle_playlist(pid).is_ok() {
+                        self.refresh_playlists();
+                    }
+                }
+                BrowserAction::ClearPlaylist(pid) => {
+                    if self.automix.active_playlist_id == Some(pid) {
+                        self.automix.stop();
+                    }
+                    let _ = self.db.clear_playlist(pid);
+                    self.refresh_playlists();
+                }
+                BrowserAction::ToggleAutomix(pid) => {
+                    if self.automix.is_active() && self.automix.active_playlist_id == Some(pid) {
+                        self.automix.stop();
+                        self.automix_entries_cache.clear();
+                        self.set_banner("Modo Auto desativado.", false);
+                    } else {
+                        let entries = self.db.get_playlist_tracks(pid).unwrap_or_default();
+                        self.automix_entries_cache = entries;
+                        let snap_a = self.deck_snapshot(DeckId::A);
+                        let snap_b = self.deck_snapshot(DeckId::B);
+                        let xf = self.audio.mixer.crossfader();
+                        let acts = self.automix.start(
+                            pid,
+                            &self.automix_entries_cache,
+                            0,
+                            &snap_a,
+                            &snap_b,
+                            xf,
+                            &self.config.automix,
+                        );
+                        self.apply_automix_actions(acts);
+                    }
+                }
+                BrowserAction::AutomixMixNow => {
+                    self.automix.trigger_mix_now();
+                }
+                BrowserAction::SaveAutomixConfig => {
+                    let _ = self.config.save();
+                }
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let ctrl_f = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        if ctrl_f {
+            self.browser_ui.selection = BrowserSelection::Library;
+            self.browser_ui.focus_search_requested = true;
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Q) {
+                self.audio.deck_a.toggle_play();
+            }
+            if i.key_pressed(egui::Key::W) {
+                self.audio.deck_a.jump_to_cue_and_pause();
+            }
+            if i.key_pressed(egui::Key::P) {
+                self.audio.deck_b.toggle_play();
+            }
+            if i.key_pressed(egui::Key::O) {
+                self.audio.deck_b.jump_to_cue_and_pause();
+            }
+        });
+    }
+
+    fn reference_bpm_for_filter(&self) -> Option<f64> {
+        let a_playing = self.audio.deck_a.shared.playing.load(Ordering::Relaxed);
+        let b_playing = self.audio.deck_b.shared.playing.load(Ordering::Relaxed);
+        let a_live = self
+            .deck_a_ui
+            .track
+            .as_ref()
+            .and_then(|t| t.bpm)
+            .map(|b| b * self.audio.deck_a.shared.tempo_ratio() as f64);
+        let b_live = self
+            .deck_b_ui
+            .track
+            .as_ref()
+            .and_then(|t| t.bpm)
+            .map(|b| b * self.audio.deck_b.shared.tempo_ratio() as f64);
+
+        if a_playing && !b_playing {
+            a_live.or(b_live)
+        } else if b_playing && !a_playing {
+            b_live.or(a_live)
+        } else {
+            a_live.or(b_live)
+        }
+    }
+}
+
+impl eframe::App for RustDjApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let dt_secs = (now - self.last_frame_at).as_secs_f32().clamp(0.0, 0.25);
+        self.last_frame_at = now;
+
+        self.handle_shortcuts(ctx);
+        self.poll_background_events();
+        self.update_on_air_played_tracking(dt_secs);
+
+        if self.automix.is_active() {
+            let snap_a = self.deck_snapshot(DeckId::A);
+            let snap_b = self.deck_snapshot(DeckId::B);
+            let acts = self.automix.tick(
+                dt_secs,
+                &self.automix_entries_cache,
+                &snap_a,
+                &snap_b,
+                &self.config.automix,
+            );
+            self.apply_automix_actions(acts);
+        }
+
+        // Auto-expire banner after 5s
+        if let Some((_, _, at)) = &self.status_banner
+            && at.elapsed() > Duration::from_secs(5)
+        {
+            self.status_banner = None;
+        }
+
+        // Top bar
+        egui::TopBottomPanel::top("top_header")
+            .frame(
+                Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Vec2::new(10.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("🎧 RustDJ")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Leve • Key Lock • BPM • Automix • ASIO")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+
+                    if self.automix.is_active() {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(171, 71, 188, 45))
+                            .stroke(Stroke::new(1.0_f32, AUTOMIX_PURPLE))
+                            .corner_radius(4.0)
+                            .inner_margin(Vec2::new(8.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("AUTO: {}", self.automix.status_text()))
+                                        .small()
+                                        .strong()
+                                        .color(AUTOMIX_PURPLE),
+                                );
+                            });
+                    }
+
+                    if let Some((msg, is_err, _)) = &self.status_banner {
+                        let col = if *is_err { WARN_RED } else { KEY_LOCK_GREEN };
+                        ui.label(RichText::new(msg).small().color(col));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Button::new(RichText::new("⚙ Áudio / ASIO").small().strong()))
+                            .clicked()
+                        {
+                            self.audio_modal.open_with(&self.config.audio);
+                        }
+
+                        // Audio driver status pill
+                        let st = &self.audio.status;
+                        let (pill_col, pill_txt) = if st.active {
+                            if st.is_asio {
+                                (
+                                    KEY_LOCK_GREEN,
+                                    format!(
+                                        "ASIO: {} ({}Hz • {:.1}ms)",
+                                        st.device_name, st.sample_rate, st.latency_ms
+                                    ),
+                                )
+                            } else {
+                                (
+                                    DECK_A,
+                                    format!(
+                                        "{}: {} ({}Hz • {:.1}ms)",
+                                        st.host_name, st.device_name, st.sample_rate, st.latency_ms
+                                    ),
+                                )
+                            }
+                        } else {
+                            (WARN_RED, "Áudio Offline (Clique em Áudio/ASIO)".to_string())
+                        };
+                        if ui
+                            .add(
+                                Button::new(RichText::new(pill_txt).small().color(pill_col))
+                                    .fill(BG_ELEVATED),
+                            )
+                            .clicked()
+                        {
+                            self.audio_modal.open_with(&self.config.audio);
+                        }
+                    });
+                });
+            });
+
+        // Main central workspace
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG_MAIN).inner_margin(8.0))
+            .show(ctx, |ui| {
+                // Upper DJ Console: Deck A | Mixer | Deck B
+                let a_live = self
+                    .deck_a_ui
+                    .track
+                    .as_ref()
+                    .and_then(|t| t.bpm)
+                    .map(|b| b * self.audio.deck_a.shared.tempo_ratio() as f64);
+                let b_live = self
+                    .deck_b_ui
+                    .track
+                    .as_ref()
+                    .and_then(|t| t.bpm)
+                    .map(|b| b * self.audio.deck_b.shared.tempo_ratio() as f64);
+
+                let auto_trig = if self.automix.is_active() {
+                    Some(self.config.automix.trigger_remaining_secs)
+                } else {
+                    None
+                };
+
+                let total_w = ui.available_width();
+                let mixer_w = 308.0;
+                let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(260.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(deck_w, 250.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if let Some(act) = draw_deck_panel(
+                                ui,
+                                &self.audio.deck_a,
+                                &mut self.deck_a_ui,
+                                b_live,
+                                auto_trig,
+                            ) {
+                                self.handle_deck_action(DeckId::A, act);
+                            }
+                        },
+                    );
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(mixer_w, 250.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            draw_mixer_panel(ui, &self.audio, &self.automix.state);
+                        },
+                    );
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(deck_w, 250.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if let Some(act) = draw_deck_panel(
+                                ui,
+                                &self.audio.deck_b,
+                                &mut self.deck_b_ui,
+                                a_live,
+                                auto_trig,
+                            ) {
+                                self.handle_deck_action(DeckId::B, act);
+                            }
+                        },
+                    );
+                });
+
+                ui.add_space(6.0);
+
+                // Lower Browser: Library Search & Playlists + Automix
+                let ref_bpm = self.reference_bpm_for_filter();
+                let pending_bpm = self.analyzer.pending_count();
+                let browser_actions = draw_browser_panel(
+                    ui,
+                    &mut self.browser_ui,
+                    &mut self.search_filter,
+                    &self.tracks_cache,
+                    self.total_counts,
+                    &self.playlists_cache,
+                    &self.playlist_entries_cache,
+                    &self.automix,
+                    &mut self.config.automix,
+                    ref_bpm,
+                    pending_bpm,
+                );
+                self.handle_browser_actions(browser_actions);
+            });
+
+        // Audio / ASIO Settings Modal
+        if let Some(new_audio_cfg) = self.audio_modal.show(ctx, &mut self.audio) {
+            self.config.audio = new_audio_cfg;
+            let _ = self.config.save();
+            self.set_banner(
+                if self.audio.status.active {
+                    format!(
+                        "Áudio configurado: {} ({})",
+                        self.audio.status.device_name, self.audio.status.host_name
+                    )
+                } else {
+                    "Falha ao abrir dispositivo de áudio selecionado".to_string()
+                },
+                !self.audio.status.active,
+            );
+        }
+
+        // Low-CPU repaint budget for Core i3: 30 FPS when active, 0% CPU when idle
+        let is_active = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
+            || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
+            || self.deck_a_ui.loading
+            || self.deck_b_ui.loading
+            || self.automix.is_active()
+            || self.scan_rx.is_some()
+            || self.analyzer.pending_count() > 0;
+        if is_active {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+}

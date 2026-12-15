@@ -1,0 +1,155 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelRouting {
+    StereoMaster {
+        left: usize,
+        right: usize,
+    },
+    MultiChannel {
+        master_pair: (usize, usize),
+        cue_pair: (usize, usize),
+    },
+    SplitMono {
+        master_ch: usize,
+        cue_ch: usize,
+    },
+}
+
+impl Default for ChannelRouting {
+    fn default() -> Self {
+        Self::StereoMaster { left: 0, right: 1 }
+    }
+}
+
+impl ChannelRouting {
+    pub fn label_pt(&self) -> String {
+        match self {
+            Self::StereoMaster { left, right } => {
+                format!("Estéreo Master (Canais {}/{})", left + 1, right + 1)
+            }
+            Self::MultiChannel {
+                master_pair,
+                cue_pair,
+            } => format!(
+                "Multicanal ASIO (Master {}/{} • Fone {}/{})",
+                master_pair.0 + 1,
+                master_pair.1 + 1,
+                cue_pair.0 + 1,
+                cue_pair.1 + 1
+            ),
+            Self::SplitMono { master_ch, cue_ch } => format!(
+                "Split Mono (Master Canal {} • Fone Canal {})",
+                master_ch + 1,
+                cue_ch + 1
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AudioConfig {
+    pub preferred_host: Option<String>,
+    pub device_id: Option<String>,
+    pub sample_rate: u32,
+    pub buffer_size: u32,
+    pub routing: ChannelRouting,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            preferred_host: Some("ASIO".to_string()),
+            device_id: None,
+            sample_rate: 48_000,
+            buffer_size: 256,
+            routing: ChannelRouting::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomixConfig {
+    pub crossfade_secs: f32,
+    pub trigger_remaining_secs: f32,
+    pub sync_bpm: bool,
+    pub skip_played: bool,
+    pub loop_playlist: bool,
+}
+
+impl Default for AutomixConfig {
+    fn default() -> Self {
+        Self {
+            crossfade_secs: 6.0,
+            trigger_remaining_secs: 7.0,
+            sync_bpm: true,
+            skip_played: true,
+            loop_playlist: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub audio: AudioConfig,
+    pub automix: AutomixConfig,
+    pub played_threshold_secs: f32,
+    pub music_folders: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            audio: AudioConfig::default(),
+            automix: AutomixConfig::default(),
+            played_threshold_secs: 20.0,
+            music_folders: Vec::new(),
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    let base = dirs::data_local_dir()
+        .map(|d| d.join("rustdj"))
+        .unwrap_or_else(|| PathBuf::from("./rustdj_data"));
+    if let Err(err) = fs::create_dir_all(&base) {
+        log::warn!("Falha ao criar diretório de dados {:?}: {err}", base);
+        let fallback = PathBuf::from("./rustdj_data");
+        let _ = fs::create_dir_all(&fallback);
+        return fallback;
+    }
+    base
+}
+
+pub fn config_path() -> PathBuf {
+    data_dir().join("config.json")
+}
+
+pub fn db_path() -> PathBuf {
+    data_dir().join("library.db")
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        let path = config_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+                log::warn!("Configuração inválida em {:?}, usando padrão: {err}", path);
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+}

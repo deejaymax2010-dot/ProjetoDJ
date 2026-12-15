@@ -1,0 +1,190 @@
+use crate::audio::decode::{decode_audio_file, extract_mono_window_for_bpm};
+use crate::library::db::LibraryDb;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct AnalysisResult {
+    pub track_id: i64,
+    pub bpm: Option<f64>,
+    pub peaks: Vec<u8>,
+    pub duration_secs: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalysisJob {
+    pub track_id: i64,
+    pub path: String,
+    pub force: bool,
+}
+
+pub fn normalize_dj_bpm(raw: f64) -> Option<f64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let mut bpm = raw;
+    while bpm < 60.0 {
+        bpm *= 2.0;
+    }
+    while bpm > 195.0 {
+        bpm *= 0.5;
+    }
+    Some((bpm * 10.0).round() / 10.0)
+}
+
+pub fn analyze_samples_bpm(mono: &[f32], sample_rate: u32) -> Option<f64> {
+    if mono.len() < (sample_rate as usize) * 4 {
+        return None;
+    }
+    let raw = timestretch_analysis::detect_bpm(mono, sample_rate);
+    normalize_dj_bpm(raw)
+}
+
+pub struct AnalysisWorker {
+    job_tx: Sender<AnalysisJob>,
+    pub result_rx: Receiver<AnalysisResult>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl AnalysisWorker {
+    pub fn start(db_path: PathBuf) -> Self {
+        let (job_tx, job_rx) = unbounded::<AnalysisJob>();
+        let (result_tx, result_rx) = unbounded::<AnalysisResult>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let pending_bg = Arc::clone(&pending);
+
+        std::thread::Builder::new()
+            .name("rustdj-analyzer".to_string())
+            .spawn(move || {
+                let db = match LibraryDb::open(&db_path) {
+                    Ok(db) => db,
+                    Err(err) => {
+                        log::error!("Analyzer falhou ao abrir SQLite: {err}");
+                        return;
+                    }
+                };
+                let mut seen_this_run: HashSet<i64> = HashSet::new();
+
+                while let Ok(job) = job_rx.recv() {
+                    if !job.force && !seen_this_run.insert(job.track_id) {
+                        pending_bg.fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    if !job.force
+                        && let Ok(Some(existing)) = db.get_track(job.track_id)
+                        && existing.bpm.is_some()
+                        && !existing.waveform_peaks.is_empty()
+                    {
+                        pending_bg.fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    match decode_audio_file(Path::new(&job.path)) {
+                        Ok(audio) => {
+                            let (mono, sr) = extract_mono_window_for_bpm(&audio, 75.0);
+                            let bpm = analyze_samples_bpm(&mono, sr);
+                            if let Err(err) = db.update_track_analysis(
+                                job.track_id,
+                                bpm,
+                                &audio.waveform_peaks,
+                                Some(audio.duration_secs),
+                            ) {
+                                log::warn!(
+                                    "Falha ao gravar análise da faixa {}: {err}",
+                                    job.track_id
+                                );
+                            }
+                            let _ = result_tx.send(AnalysisResult {
+                                track_id: job.track_id,
+                                bpm,
+                                peaks: audio.waveform_peaks,
+                                duration_secs: audio.duration_secs,
+                            });
+                        }
+                        Err(err) => {
+                            log::warn!("Falha ao decodificar {:?} para BPM: {err}", job.path);
+                        }
+                    }
+
+                    pending_bg.fetch_sub(1, Ordering::Relaxed);
+                }
+            })
+            .expect("Falha ao iniciar thread de análise BPM");
+
+        Self {
+            job_tx,
+            result_rx,
+            pending,
+        }
+    }
+
+    pub fn enqueue(&self, track_id: i64, path: String, force: bool) {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        if self
+            .job_tx
+            .send(AnalysisJob {
+                track_id,
+                path,
+                force,
+            })
+            .is_err()
+        {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn enqueue_batch(&self, items: Vec<(i64, String)>) {
+        for (id, path) in items {
+            self.enqueue(id, path, false);
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_bpm_128() {
+        let sr = 44_100u32;
+        let secs = 16usize;
+        let total = sr as usize * secs;
+        let mut mono = vec![0.0f32; total];
+        let beat_interval = (60.0 / 128.0) * sr as f64;
+        let decay_samples = (0.08 * sr as f64) as usize;
+
+        let mut beat_idx = 0usize;
+        loop {
+            let start = (beat_idx as f64 * beat_interval).round() as usize;
+            if start >= total {
+                break;
+            }
+            for n in 0..decay_samples {
+                if start + n >= total {
+                    break;
+                }
+                let t = n as f64 / sr as f64;
+                // Percussive kick sweep (120 Hz -> 50 Hz) with exponential decay
+                let env = (-t * 35.0).exp() as f32;
+                let freq = 55.0 + 75.0 * (-t * 45.0).exp();
+                let s = (std::f64::consts::TAU * freq * t).sin() as f32 * env * 0.9;
+                mono[start + n] += s;
+            }
+            beat_idx += 1;
+        }
+
+        let detected = analyze_samples_bpm(&mono, sr).expect("BPM deveria ser detectado");
+        assert!(
+            (detected - 128.0).abs() <= 1.5,
+            "Esperado ~128 BPM, detectado {detected}"
+        );
+    }
+}

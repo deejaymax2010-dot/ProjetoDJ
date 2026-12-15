@@ -36,6 +36,25 @@ jobs:
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
 
+      - name: Baixar e configurar Steinberg ASIO SDK
+        shell: pwsh
+        run: |
+          $sdkBase = Join-Path $env:RUNNER_TEMP "asio_sdk_extract"
+          $zipPath = Join-Path $env:RUNNER_TEMP "asio_sdk.zip"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $sdkBase
+          New-Item -ItemType Directory -Force -Path $sdkBase | Out-Null
+          curl.exe -fsSL "https://www.steinberg.net/asiosdk" -o $zipPath
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $sdkBase)
+          $asioHdr = Get-ChildItem -Path $sdkBase -Filter "asiodrivers.h" -Recurse | Select-Object -First 1
+          if (-not $asioHdr) { throw "asiodrivers.h nao encontrado apos extrair ASIO SDK!" }
+          $sdkRoot = $asioHdr.Directory.Parent.FullName
+          if (-not (Test-Path (Join-Path $sdkRoot "common\asio.h"))) {
+            throw "common\asio.h nao encontrado em $sdkRoot"
+          }
+          Write-Host "CPAL_ASIO_DIR=$sdkRoot"
+          "CPAL_ASIO_DIR=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Compilar RustDJ com suporte ASIO
         run: cargo build --release --features asio
 

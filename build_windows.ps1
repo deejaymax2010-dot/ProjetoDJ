@@ -31,7 +31,28 @@ if (-not $env:LIBCLANG_PATH) {
 if ($env:CPAL_ASIO_DIR) {
     Write-Host "Usando ASIO SDK local em CPAL_ASIO_DIR=$($env:CPAL_ASIO_DIR)" -ForegroundColor Green
 } else {
-    Write-Host "CPAL_ASIO_DIR nao definido: o asio-sys baixara automaticamente o Steinberg ASIO SDK durante o build." -ForegroundColor Yellow
+    $sdkBase = Join-Path $env:TEMP "rustdj_asio_sdk"
+    $existingHdr = if (Test-Path $sdkBase) {
+        Get-ChildItem -Path $sdkBase -Filter "asiodrivers.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    } else { $null }
+
+    if (-not $existingHdr) {
+        Write-Host "Baixando Steinberg ASIO SDK..." -ForegroundColor Yellow
+        $zipPath = Join-Path $env:TEMP "asio_sdk.zip"
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $sdkBase
+        New-Item -ItemType Directory -Force -Path $sdkBase | Out-Null
+        curl.exe -fsSL "https://www.steinberg.net/asiosdk" -o $zipPath
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $sdkBase)
+        $existingHdr = Get-ChildItem -Path $sdkBase -Filter "asiodrivers.h" -Recurse | Select-Object -First 1
+    }
+
+    if ($existingHdr) {
+        $env:CPAL_ASIO_DIR = $existingHdr.Directory.Parent.FullName
+        Write-Host "ASIO SDK configurado em CPAL_ASIO_DIR=$($env:CPAL_ASIO_DIR)" -ForegroundColor Green
+    } else {
+        Write-Warning "Nao foi possivel localizar asiodrivers.h; deixando asio-sys tentar o download padrao."
+    }
 }
 
 Write-Host "Compilando rustdj.exe (--release --features asio)..." -ForegroundColor Cyan

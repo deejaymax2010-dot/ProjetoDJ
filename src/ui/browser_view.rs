@@ -117,11 +117,11 @@ pub fn draw_browser_panel(
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(10.0)
-        .inner_margin(10.0)
+        .inner_margin(8.0)
         .show(ui, |ui| {
             let avail_w = ui.available_width().max(600.0);
             let avail_h = ui.available_height().max(220.0);
-            let sidebar_w = (264.0 * font_scale.max(1.0)).min(320.0);
+            let sidebar_w = (244.0 * font_scale.max(1.0)).min(295.0);
             let right_w = (avail_w - sidebar_w - 8.0).max(320.0);
 
             ui.horizontal_top(|ui| {
@@ -794,7 +794,7 @@ fn draw_hd_area(
         .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(8.0)
-        .inner_margin(Vec2::new(10.0, 8.0))
+        .inner_margin(Vec2::new(8.0, 5.0))
         .show(ui, |ui| {
             // Row 1: Navigation buttons + Breadcrumbs + Import Folder CTA
             ui.horizontal_wrapped(|ui| {
@@ -977,7 +977,7 @@ fn draw_hd_area(
             }
         });
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     // Filter folder entries and audio files by tokens in filter_query
     let tokens: Vec<String> = hd
@@ -1390,7 +1390,7 @@ fn draw_library_area(
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     let target_pl = ui_state.target_playlist_id;
     let header_h = scaled(28.0, font_scale);
@@ -1658,7 +1658,7 @@ fn draw_playlist_area(
             },
         ))
         .corner_radius(8.0)
-        .inner_margin(Vec2::new(10.0, 8.0))
+        .inner_margin(Vec2::new(8.0, 6.0))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1758,7 +1758,7 @@ fn draw_playlist_area(
             }
         });
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     let len = entries.len();
     let header_h = scaled(28.0, font_scale);

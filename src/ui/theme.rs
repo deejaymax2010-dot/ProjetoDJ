@@ -162,7 +162,7 @@ pub fn draw_vu_meter(ui: &mut Ui, left: f32, right: f32, width: f32, height: f32
     let inner = rect.shrink(2.5);
     let col_w = ((inner.width() - 2.0) * 0.5).max(2.0);
     let levels = [left.clamp(0.0, 1.0), right.clamp(0.0, 1.0)];
-    let segments = 14;
+    let segments = ((inner.height() / 5.5).floor() as usize).clamp(8, 14);
     let seg_gap = 1.5;
     let seg_h =
         ((inner.height() - (segments as f32 - 1.0) * seg_gap) / segments as f32).max(1.5);
@@ -185,6 +185,49 @@ pub fn draw_vu_meter(ui: &mut Ui, left: f32, right: f32, width: f32, height: f32
                 KEY_LOCK_GREEN
             };
             painter.rect_filled(seg_rect, 1.5, color);
+        }
+    }
+}
+
+pub fn draw_vu_meter_horizontal(ui: &mut Ui, left: f32, right: f32, width: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, BG_INPUT);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(2.0);
+    let row_gap = 1.5;
+    let row_h = ((inner.height() - row_gap) * 0.5).max(2.0);
+    let levels = [left.clamp(0.0, 1.0), right.clamp(0.0, 1.0)];
+    let segments = 12usize;
+    let seg_gap = 1.2;
+    let seg_w =
+        ((inner.width() - (segments as f32 - 1.0) * seg_gap) / segments as f32).max(1.5);
+
+    for (ch_idx, level) in levels.into_iter().enumerate() {
+        let y0 = inner.min.y + ch_idx as f32 * (row_h + row_gap);
+        let y1 = (y0 + row_h).min(inner.max.y);
+        let lit_count = (level * segments as f32).ceil() as usize;
+        for s in 0..segments {
+            let x0 = inner.min.x + s as f32 * (seg_w + seg_gap);
+            let x1 = (x0 + seg_w).min(inner.max.x);
+            let seg_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+            let active = s < lit_count;
+            let color = if !active {
+                Color32::from_rgb(22, 27, 38)
+            } else if s >= segments - 2 {
+                WARN_RED
+            } else if s >= segments - 4 {
+                Color32::from_rgb(255, 200, 48)
+            } else {
+                KEY_LOCK_GREEN
+            };
+            painter.rect_filled(seg_rect, 1.0, color);
         }
     }
 }

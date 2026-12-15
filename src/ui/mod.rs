@@ -350,11 +350,39 @@ impl RustDjApp {
                 &mut self.deck_b_ui
             }
         };
-        ui_state.loading = true;
         ui_state.track = Some(track.clone());
         ui_state.waveform_peaks = track.waveform_peaks.clone();
         ui_state.on_air_secs = 0.0;
         ui_state.marked_played_this_load = false;
+
+        // Instant video path (< 0.3s): open directly in GPU-accelerated mpv without demuxing
+        // hundreds of MB of video frames in Symphonia on CPU.
+        if is_video {
+            ui_state.loading = false;
+            match deck {
+                DeckId::A => self.pending_autoplay_a = false,
+                DeckId::B => self.pending_autoplay_b = false,
+            }
+            match self.video_player.open_for_deck(
+                deck,
+                Path::new(&track.path),
+                false,
+                false,
+            ) {
+                Ok(()) => {
+                    self.set_banner(
+                        format!("Vídeo '{}' aberto na janela flutuante", track.title),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.set_banner(err, true);
+                }
+            }
+            return;
+        }
+
+        ui_state.loading = true;
 
         // Instant 0ms load if this track is already in the small RAM LRU cache
         if let Some(pos) = self.audio_ram_cache.iter().position(|(p, _)| p == &track.path) {
@@ -368,6 +396,9 @@ impl RustDjApp {
             self.finish_deck_load(deck, track, cached_audio, autoplay);
             return;
         }
+
+        // Pause background BPM analysis immediately so 100% of CPU & disk goes to loading this deck
+        self.analyzer.set_paused(true);
 
         let cached_peaks = if track.waveform_peaks.is_empty() {
             None
@@ -1015,6 +1046,8 @@ impl eframe::App for RustDjApp {
 
         self.handle_shortcuts(ctx);
         self.poll_background_events();
+        self.analyzer
+            .set_paused(self.deck_a_ui.loading || self.deck_b_ui.loading);
         if let Some(msg) = self.audio.poll_recovery(&self.config.audio) {
             self.set_banner(msg, !self.audio.status.active);
         }

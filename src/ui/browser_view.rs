@@ -145,159 +145,123 @@ pub fn draw_browser_panel(
                                 ui.set_max_height(inner_h);
 
                                 ui.vertical(|ui| {
-                                    let half_w = ((inner_w - 8.0) * 0.5).floor();
-                                    let btn_h = scaled(28.0, font_scale);
-
-                                    // Source tabs: Biblioteca | Pastas do HD
+                                    ui.spacing_mut().item_spacing.y = 3.0;
                                     let lib_selected =
                                         ui_state.selection == BrowserSelection::Library;
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(format!(
-                                                    "📚 Biblioteca ({} • {}✔)",
-                                                    total_counts.0, total_counts.1
-                                                ))
-                                                .size(scaled(14.0, font_scale))
-                                                .strong()
-                                                .color(if lib_selected {
-                                                    Color32::WHITE
-                                                } else {
-                                                    TEXT_PRIMARY
-                                                }),
-                                            )
-                                            .wrap_mode(TextWrapMode::Truncate)
-                                            .fill(if lib_selected {
-                                                Color32::from_rgba_unmultiplied(0, 210, 255, 58)
-                                            } else {
-                                                BG_PANEL
-                                            })
-                                            .stroke(Stroke::new(
-                                                1.0_f32,
-                                                if lib_selected { DECK_A } else { BORDER_SUBTLE },
-                                            ))
-                                            .min_size(Vec2::new(inner_w, scaled(32.0, font_scale))),
-                                        )
-                                        .clicked()
-                                    {
-                                        ui_state.selection = BrowserSelection::Library;
-                                        actions.push(BrowserAction::SelectLibrary);
-                                    }
-
                                     let hd_selected =
                                         ui_state.selection == BrowserSelection::HardDrive;
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new("📁 Pastas do HD")
-                                                    .size(scaled(14.0, font_scale))
+
+                                    // Clean Windows Explorer-style top row: Biblioteca + compact icon tools
+                                    ui.horizontal(|ui| {
+                                        let lib_resp = ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!(
+                                                        "📚 Biblioteca ({})",
+                                                        total_counts.0
+                                                    ))
+                                                    .size(scaled(13.5, font_scale))
                                                     .strong()
-                                                    .color(if hd_selected {
+                                                    .color(if lib_selected {
                                                         Color32::WHITE
                                                     } else {
                                                         TEXT_PRIMARY
                                                     }),
+                                                )
+                                                .wrap_mode(TextWrapMode::Truncate)
+                                                .fill(if lib_selected {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        31, 168, 224, 52,
+                                                    )
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .frame(lib_selected),
                                             )
-                                            .wrap_mode(TextWrapMode::Truncate)
-                                            .fill(if hd_selected {
-                                                Color32::from_rgba_unmultiplied(0, 210, 255, 58)
-                                            } else {
-                                                BG_PANEL
-                                            })
-                                            .stroke(Stroke::new(
-                                                1.0_f32,
-                                                if hd_selected { DECK_A } else { BORDER_SUBTLE },
+                                            .on_hover_text(format!(
+                                                "{} faixas indexadas • {}✔ tocadas\nBotão direito: Reescanear, BPM ou Nova Sessão",
+                                                total_counts.0, total_counts.1
+                                            ));
+                                        if lib_resp.clicked() {
+                                            ui_state.selection = BrowserSelection::Library;
+                                            actions.push(BrowserAction::SelectLibrary);
+                                        }
+                                        lib_resp.context_menu(|ui| {
+                                            if ui.button("↻ Reescanear pastas salvas").clicked() {
+                                                actions.push(BrowserAction::RescanFolders);
+                                                ui.close();
+                                            }
+                                            if ui.button("♪ Analisar BPM pendentes").clicked() {
+                                                actions.push(BrowserAction::AnalyzePendingBpms);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .button("✔ Nova Sessão (limpar já tocadas)")
+                                                .clicked()
+                                            {
+                                                actions.push(BrowserAction::ResetSessionPlayed);
+                                                ui.close();
+                                            }
+                                        });
+
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new("↻")
+                                                                .size(scaled(13.0, font_scale))
+                                                                .color(TEXT_MUTED),
+                                                        )
+                                                        .frame(false)
+                                                        .min_size(Vec2::new(22.0, 22.0)),
+                                                    )
+                                                    .on_hover_text("Atualizar pastas do HD")
+                                                    .clicked()
+                                                {
+                                                    actions.push(BrowserAction::HdRefresh);
+                                                }
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new("+")
+                                                                .size(scaled(14.5, font_scale))
+                                                                .strong()
+                                                                .color(TEXT_MUTED),
+                                                        )
+                                                        .frame(false)
+                                                        .min_size(Vec2::new(22.0, 22.0)),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Adicionar pasta de músicas à busca",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(BrowserAction::AddMusicFolder);
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    // Show tiny status line ONLY while actively scanning or analyzing BPM
+                                    if analysis_pending > 0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Analisando BPM ({analysis_pending}...) "
                                             ))
-                                            .min_size(Vec2::new(inner_w, scaled(32.0, font_scale))),
-                                        )
-                                        .clicked()
+                                            .size(scaled(11.5, font_scale))
+                                            .color(TEXT_MUTED),
+                                        );
+                                    } else if let Some(status) = &ui_state.scan_status
+                                        && (status.starts_with("Escaneando")
+                                            || status.starts_with("Indexadas"))
                                     {
-                                        ui_state.selection = BrowserSelection::HardDrive;
-                                        actions.push(BrowserAction::SelectHardDrive);
-                                    }
-
-                                    ui.add_space(2.0);
-
-                                    // 2x2 Library Quick Actions
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new("+ Pasta")
-                                                        .size(scaled(12.5, font_scale))
-                                                        .strong(),
-                                                )
-                                                .wrap_mode(TextWrapMode::Truncate)
-                                                .min_size(Vec2::new(half_w, btn_h)),
-                                            )
-                                            .on_hover_text(
-                                                "Escolher pasta no computador e indexar na Biblioteca",
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(BrowserAction::AddMusicFolder);
-                                        }
-                                        if ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new("Reescanear")
-                                                        .size(scaled(12.5, font_scale)),
-                                                )
-                                                .wrap_mode(TextWrapMode::Truncate)
-                                                .min_size(Vec2::new(half_w, btn_h)),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(BrowserAction::RescanFolders);
-                                        }
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        let bpm_btn_text = if analysis_pending > 0 {
-                                            format!("BPM ({analysis_pending}...)")
-                                        } else {
-                                            "Analisar BPM".to_string()
-                                        };
-                                        if ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new(bpm_btn_text)
-                                                        .size(scaled(12.5, font_scale)),
-                                                )
-                                                .wrap_mode(TextWrapMode::Truncate)
-                                                .min_size(Vec2::new(half_w, btn_h)),
-                                            )
-                                            .on_hover_text(
-                                                "Analisar BPM e waveform das faixas pendentes em segundo plano",
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(BrowserAction::AnalyzePendingBpms);
-                                        }
-
-                                        if ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new("Nova Sessão")
-                                                        .size(scaled(12.5, font_scale)),
-                                                )
-                                                .wrap_mode(TextWrapMode::Truncate)
-                                                .min_size(Vec2::new(half_w, btn_h)),
-                                            )
-                                            .on_hover_text(
-                                                "Limpa a marcação verde 'Já tocada' da sessão atual",
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(BrowserAction::ResetSessionPlayed);
-                                        }
-                                    });
-
-                                    if let Some(status) = &ui_state.scan_status {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(status)
-                                                    .size(scaled(12.0, font_scale))
+                                                    .size(scaled(11.5, font_scale))
                                                     .color(DECK_A),
                                             )
                                             .truncate(),
@@ -306,54 +270,24 @@ pub fn draw_browser_panel(
 
                                     ui.separator();
 
-                                    // Scrollable tree & playlists
+                                    // Clean Windows Explorer-style folder tree & playlists
                                     egui::ScrollArea::vertical()
                                         .id_salt("sidebar_tree_and_playlists")
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.set_width((inner_w - 8.0).max(160.0));
+                                            ui.spacing_mut().item_spacing.y = 2.0;
 
-                                            // ACESSO AO HD section
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("ACESSO AO HD")
-                                                        .size(scaled(12.0, font_scale))
-                                                        .strong()
-                                                        .color(TEXT_MUTED),
-                                                );
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if ui
-                                                            .add(
-                                                                Button::new(
-                                                                    RichText::new("↻").size(
-                                                                        scaled(13.0, font_scale),
-                                                                    ),
-                                                                )
-                                                                .min_size(Vec2::new(26.0, 22.0)),
-                                                            )
-                                                            .on_hover_text(
-                                                                "Atualizar unidades e pastas do HD",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            actions.push(BrowserAction::HdRefresh);
-                                                        }
-                                                    },
-                                                );
-                                            });
-
-                                            // Quick shortcuts (Músicas, Vídeos, Downloads, Desktop, Documentos)
+                                            // Quick Explorer folders (Músicas, Vídeos, Downloads, etc.)
                                             for sc in &hd.shortcuts {
                                                 let active = hd_selected
                                                     && hd.current_dir.as_ref() == Some(&sc.path);
                                                 let col =
-                                                    if active { DECK_A } else { TEXT_SECONDARY };
+                                                    if active { DECK_A } else { TEXT_PRIMARY };
                                                 let resp = ui
                                                     .add(
                                                         Button::new(
-                                                            RichText::new(format!("★ {}", sc.name))
+                                                            RichText::new(format!("📁 {}", sc.name))
                                                                 .size(scaled(13.0, font_scale))
                                                                 .color(col),
                                                         )
@@ -368,12 +302,13 @@ pub fn draw_browser_panel(
                                                         .frame(active),
                                                     )
                                                     .on_hover_text(format!(
-                                                        "{}\n(Botão direito: guardar pasta na busca)",
+                                                        "{}\nBotão direito: guardar pasta na busca",
                                                         display_path_string(&sc.path)
                                                     ));
                                                 if resp.clicked() {
                                                     ui_state.selection =
                                                         BrowserSelection::HardDrive;
+                                                    actions.push(BrowserAction::SelectHardDrive);
                                                     actions.push(BrowserAction::HdNavigate(
                                                         sc.path.clone(),
                                                     ));

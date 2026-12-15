@@ -69,6 +69,10 @@ fn extract_metadata(path: &Path) -> (String, String, String, f64, Option<f64>) {
         .unwrap_or("Sem título")
         .to_string();
 
+    if is_supported_video_ext(path) {
+        return (fallback_title, "Vídeo".to_string(), String::new(), 0.0, None);
+    }
+
     let Ok(tagged_file) = lofty::read_from_path(path) else {
         return (fallback_title, String::new(), String::new(), 0.0, None);
     };

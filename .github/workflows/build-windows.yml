@@ -120,7 +120,7 @@ jobs:
             if ($found) { $iscc = $found.Source } else { throw "ISCC.exe nao encontrado!" }
           }
           New-Item -ItemType Directory -Force -Path dist_installer | Out-Null
-          & $iscc "/DMyAppVersion=0.3.1" "installer\rustdj.iss"
+          & $iscc "/DMyAppVersion=0.3.2" "installer\rustdj.iss"
           if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar instalador Inno Setup" }
           Get-ChildItem dist_installer
 

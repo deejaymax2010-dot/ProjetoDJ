@@ -1,10 +1,12 @@
 use crate::audio::decode::{TrackAudio, decode_for_fast_analysis, extract_mono_window_for_bpm};
 use crate::library::db::LibraryDb;
+use crate::library::is_supported_video_ext;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct AnalysisResult {
@@ -48,6 +50,7 @@ pub struct AnalysisWorker {
     job_tx: Sender<AnalysisJob>,
     pub result_rx: Receiver<AnalysisResult>,
     pending: Arc<AtomicUsize>,
+    paused: Arc<AtomicBool>,
 }
 
 impl AnalysisWorker {
@@ -55,105 +58,122 @@ impl AnalysisWorker {
         let (job_tx, job_rx) = unbounded::<AnalysisJob>();
         let (result_tx, result_rx) = unbounded::<AnalysisResult>();
         let pending = Arc::new(AtomicUsize::new(0));
+        let paused = Arc::new(AtomicBool::new(false));
         let seen_this_run: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
 
-        // 2 lightweight background workers: doubles analysis speed while keeping Core i3 smooth
-        let worker_count = 2usize;
-        for worker_idx in 0..worker_count {
-            let rx = job_rx.clone();
-            let tx = result_tx.clone();
-            let pending_bg = Arc::clone(&pending);
-            let seen_bg = Arc::clone(&seen_this_run);
-            let db_p = db_path.clone();
+        // 1 polite background worker: keeps Core i3 CPU & disk free for instant deck loading
+        let rx = job_rx;
+        let tx = result_tx;
+        let pending_bg = Arc::clone(&pending);
+        let paused_bg = Arc::clone(&paused);
+        let seen_bg = Arc::clone(&seen_this_run);
+        let db_p = db_path;
 
-            std::thread::Builder::new()
-                .name(format!("rustdj-analyzer-{worker_idx}"))
-                .spawn(move || {
-                    let db = match LibraryDb::open(&db_p) {
-                        Ok(db) => db,
-                        Err(err) => {
-                            log::error!("Analyzer {worker_idx} falhou ao abrir SQLite: {err}");
-                            return;
+        std::thread::Builder::new()
+            .name("rustdj-analyzer".to_string())
+            .spawn(move || {
+                let db = match LibraryDb::open(&db_p) {
+                    Ok(db) => db,
+                    Err(err) => {
+                        log::error!("Analyzer falhou ao abrir SQLite: {err}");
+                        return;
+                    }
+                };
+
+                while let Ok(job) = rx.recv() {
+                    // Yield CPU & disk immediately whenever a deck is loading a track
+                    while paused_bg.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+
+                    // Never demux huge video files in the background BPM analyzer
+                    if job.predecoded.is_none() && is_supported_video_ext(Path::new(&job.path)) {
+                        pending_bg.fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    if !job.force {
+                        let newly_inserted = seen_bg
+                            .lock()
+                            .map(|mut s| s.insert(job.track_id))
+                            .unwrap_or(true);
+                        if !newly_inserted {
+                            pending_bg.fetch_sub(1, Ordering::Relaxed);
+                            continue;
                         }
-                    };
-
-                    while let Ok(job) = rx.recv() {
-                        if !job.force {
-                            let newly_inserted = seen_bg
-                                .lock()
-                                .map(|mut s| s.insert(job.track_id))
-                                .unwrap_or(true);
-                            if !newly_inserted {
-                                pending_bg.fetch_sub(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            if let Ok(Some(existing)) = db.get_track(job.track_id)
-                                && existing.bpm.is_some()
-                                && !existing.waveform_peaks.is_empty()
-                            {
-                                pending_bg.fetch_sub(1, Ordering::Relaxed);
-                                continue;
-                            }
+                        if let Ok(Some(existing)) = db.get_track(job.track_id)
+                            && existing.bpm.is_some()
+                            && !existing.waveform_peaks.is_empty()
+                        {
+                            pending_bg.fetch_sub(1, Ordering::Relaxed);
+                            continue;
                         }
+                    }
 
-                        if let Some(audio) = job.predecoded {
-                            let (mono, sr) = extract_mono_window_for_bpm(&audio, 32.0);
-                            let bpm = analyze_samples_bpm(&mono, sr);
-                            let _ = db.update_track_analysis(
-                                job.track_id,
-                                bpm,
-                                &audio.waveform_peaks,
-                                Some(audio.duration_secs),
-                            );
-                            let _ = tx.send(AnalysisResult {
-                                track_id: job.track_id,
-                                bpm,
-                                peaks: audio.waveform_peaks.clone(),
-                                duration_secs: audio.duration_secs,
-                            });
-                        } else {
-                            match decode_for_fast_analysis(Path::new(&job.path)) {
-                                Ok(fast) => {
-                                    let bpm =
-                                        analyze_samples_bpm(&fast.mono_window, fast.sample_rate);
-                                    if let Err(err) = db.update_track_analysis(
-                                        job.track_id,
-                                        bpm,
-                                        &fast.waveform_peaks,
-                                        Some(fast.duration_secs),
-                                    ) {
-                                        log::warn!(
-                                            "Falha ao gravar análise da faixa {}: {err}",
-                                            job.track_id
-                                        );
-                                    }
-                                    let _ = tx.send(AnalysisResult {
-                                        track_id: job.track_id,
-                                        bpm,
-                                        peaks: fast.waveform_peaks,
-                                        duration_secs: fast.duration_secs,
-                                    });
-                                }
-                                Err(err) => {
+                    if let Some(audio) = job.predecoded {
+                        let (mono, sr) = extract_mono_window_for_bpm(&audio, 32.0);
+                        let bpm = analyze_samples_bpm(&mono, sr);
+                        let _ = db.update_track_analysis(
+                            job.track_id,
+                            bpm,
+                            &audio.waveform_peaks,
+                            Some(audio.duration_secs),
+                        );
+                        let _ = tx.send(AnalysisResult {
+                            track_id: job.track_id,
+                            bpm,
+                            peaks: audio.waveform_peaks.clone(),
+                            duration_secs: audio.duration_secs,
+                        });
+                    } else {
+                        match decode_for_fast_analysis(Path::new(&job.path)) {
+                            Ok(fast) => {
+                                let bpm =
+                                    analyze_samples_bpm(&fast.mono_window, fast.sample_rate);
+                                if let Err(err) = db.update_track_analysis(
+                                    job.track_id,
+                                    bpm,
+                                    &fast.waveform_peaks,
+                                    Some(fast.duration_secs),
+                                ) {
                                     log::warn!(
-                                        "Falha ao decodificar {:?} para BPM: {err}",
-                                        job.path
+                                        "Falha ao gravar análise da faixa {}: {err}",
+                                        job.track_id
                                     );
                                 }
+                                let _ = tx.send(AnalysisResult {
+                                    track_id: job.track_id,
+                                    bpm,
+                                    peaks: fast.waveform_peaks,
+                                    duration_secs: fast.duration_secs,
+                                });
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "Falha ao decodificar {:?} para BPM: {err}",
+                                    job.path
+                                );
                             }
                         }
-
-                        pending_bg.fetch_sub(1, Ordering::Relaxed);
+                        // Brief polite breath between background files so UI & disk stay snappy
+                        std::thread::sleep(Duration::from_millis(20));
                     }
-                })
-                .expect("Falha ao iniciar thread de análise BPM");
-        }
+
+                    pending_bg.fetch_sub(1, Ordering::Relaxed);
+                }
+            })
+            .expect("Falha ao iniciar thread de análise BPM");
 
         Self {
             job_tx,
             result_rx,
             pending,
+            paused,
         }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
     }
 
     pub fn enqueue(&self, track_id: i64, path: String, force: bool) {

@@ -85,10 +85,20 @@ pub fn compute_waveform_peaks(pcm_i16: &[i16], buckets: usize) -> Vec<u8> {
 }
 
 /// Fast single-allocation decode directly into interleaved stereo i16 PCM.
-/// Pass `cached_peaks` if already stored in SQLite to skip recomputing waveform.
+/// Reads files <= 64 MB into RAM in one sequential OS read to eliminate NTFS
+/// syscall overhead on Windows, and reuses `cached_peaks` when available.
 pub fn decode_audio_file_fast(path: &Path, cached_peaks: Option<&[u8]>) -> Result<TrackAudio> {
-    let file = File::open(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    const IN_MEMORY_READ_LIMIT: u64 = 64 * 1024 * 1024;
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    let mss = if file_len <= IN_MEMORY_READ_LIMIT {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
+        MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default())
+    } else {
+        let file =
+            File::open(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
+        MediaSourceStream::new(Box::new(file), Default::default())
+    };
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {

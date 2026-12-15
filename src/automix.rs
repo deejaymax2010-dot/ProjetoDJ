@@ -131,7 +131,7 @@ impl AutomixController {
             } => {
                 let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as i32;
                 format!(
-                    "Mixando {} → {} ({pct}%)",
+                    "Mixando {} ➡ {} ({pct}%)",
                     from_deck.label(),
                     to_deck.label()
                 )

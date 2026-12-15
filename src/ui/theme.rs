@@ -29,6 +29,8 @@ pub fn scaled(base: f32, scale: f32) -> f32 {
 
 pub fn apply_studio_theme(ctx: &egui::Context, font_scale: f32) {
     let scale = font_scale.clamp(0.85, 1.35);
+    ctx.set_theme(egui::Theme::Dark);
+
     let mut visuals = Visuals::dark();
     visuals.window_fill = BG_PANEL;
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
@@ -72,37 +74,36 @@ pub fn apply_studio_theme(ctx: &egui::Context, font_scale: f32) {
     visuals.selection.bg_fill = Color32::from_rgba_premultiplied(0, 210, 255, 58);
     visuals.selection.stroke = Stroke::new(1.2_f32, DECK_A);
 
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.text_styles = [
-        (
-            TextStyle::Small,
-            FontId::new(12.5 * scale, FontFamily::Proportional),
-        ),
-        (
-            TextStyle::Body,
-            FontId::new(14.5 * scale, FontFamily::Proportional),
-        ),
-        (
-            TextStyle::Button,
-            FontId::new(14.0 * scale, FontFamily::Proportional),
-        ),
-        (
-            TextStyle::Monospace,
-            FontId::new(14.0 * scale, FontFamily::Monospace),
-        ),
-        (
-            TextStyle::Heading,
-            FontId::new(20.0 * scale, FontFamily::Proportional),
-        ),
-    ]
-    .into();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 6.0);
-    style.spacing.interact_size = Vec2::new(36.0, 26.0 * scale);
-    style.spacing.slider_rail_height = 6.0;
-    ctx.set_style(style);
+    ctx.all_styles_mut(|style| {
+        style.visuals = visuals.clone();
+        style.text_styles = [
+            (
+                TextStyle::Small,
+                FontId::new(12.5 * scale, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Body,
+                FontId::new(14.5 * scale, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Button,
+                FontId::new(14.0 * scale, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(14.0 * scale, FontFamily::Monospace),
+            ),
+            (
+                TextStyle::Heading,
+                FontId::new(20.0 * scale, FontFamily::Proportional),
+            ),
+        ]
+        .into();
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.button_padding = Vec2::new(10.0, 6.0);
+        style.spacing.interact_size = Vec2::new(36.0, 26.0 * scale);
+        style.spacing.slider_rail_height = 6.0;
+    });
 }
 
 pub fn draw_pill(

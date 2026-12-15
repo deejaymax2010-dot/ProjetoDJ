@@ -12,7 +12,10 @@ use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
     KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, format_time, scaled,
 };
-use egui::{Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, TextEdit, Ui, Vec2};
+use egui::{
+    Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, TextEdit, TextWrapMode, Ui,
+    Vec2,
+};
 use egui_extras::{Column, TableBuilder};
 use std::path::{Path, PathBuf};
 
@@ -116,492 +119,577 @@ pub fn draw_browser_panel(
         .corner_radius(10.0)
         .inner_margin(10.0)
         .show(ui, |ui| {
+            let avail_w = ui.available_width().max(600.0);
             let avail_h = ui.available_height().max(220.0);
-            let sidebar_w = (262.0 * font_scale.max(1.0)).min(320.0);
+            let sidebar_w = (264.0 * font_scale.max(1.0)).min(320.0);
+            let right_w = (avail_w - sidebar_w - 8.0).max(320.0);
 
             ui.horizontal_top(|ui| {
-                // LEFT SIDEBAR: Biblioteca, Acesso ao HD & Playlists
-                Frame::new()
-                    .fill(BG_ELEVATED)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(8.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.set_width(sidebar_w);
-                        ui.set_min_height(avail_h - 4.0);
-                        ui.set_max_height(avail_h - 4.0);
-
-                        let inner_w = sidebar_w - 16.0;
-                        let half_w = (inner_w - 8.0) * 0.5;
-                        let btn_h = scaled(28.0, font_scale);
-
-                        // Source tabs: Biblioteca | Pastas do HD
-                        let lib_selected = ui_state.selection == BrowserSelection::Library;
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(format!(
-                                        "Biblioteca ({} • {}✓)",
-                                        total_counts.0, total_counts.1
-                                    ))
-                                    .size(scaled(14.0, font_scale))
-                                    .strong()
-                                    .color(if lib_selected {
-                                        Color32::WHITE
-                                    } else {
-                                        TEXT_PRIMARY
-                                    }),
-                                )
-                                .fill(if lib_selected {
-                                    Color32::from_rgba_unmultiplied(0, 210, 255, 58)
-                                } else {
-                                    BG_PANEL
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if lib_selected { DECK_A } else { BORDER_SUBTLE },
-                                ))
-                                .min_size(Vec2::new(inner_w, scaled(32.0, font_scale))),
-                            )
-                            .clicked()
-                        {
-                            ui_state.selection = BrowserSelection::Library;
-                            actions.push(BrowserAction::SelectLibrary);
-                        }
-
-                        let hd_selected = ui_state.selection == BrowserSelection::HardDrive;
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("▸ Pastas do HD")
-                                        .size(scaled(14.0, font_scale))
-                                        .strong()
-                                        .color(if hd_selected {
-                                            Color32::WHITE
-                                        } else {
-                                            TEXT_PRIMARY
-                                        }),
-                                )
-                                .fill(if hd_selected {
-                                    Color32::from_rgba_unmultiplied(0, 210, 255, 58)
-                                } else {
-                                    BG_PANEL
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if hd_selected { DECK_A } else { BORDER_SUBTLE },
-                                ))
-                                .min_size(Vec2::new(inner_w, scaled(32.0, font_scale))),
-                            )
-                            .clicked()
-                        {
-                            ui_state.selection = BrowserSelection::HardDrive;
-                            actions.push(BrowserAction::SelectHardDrive);
-                        }
-
-                        ui.add_space(2.0);
-
-                        // Library quick action buttons
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("+ Pasta")
-                                            .size(scaled(12.5, font_scale))
-                                            .strong(),
-                                    )
-                                    .min_size(Vec2::new(half_w, btn_h)),
-                                )
-                                .on_hover_text(
-                                    "Escolher pasta no computador e indexar na Biblioteca",
-                                )
-                                .clicked()
-                            {
-                                actions.push(BrowserAction::AddMusicFolder);
-                            }
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Reescanear").size(scaled(12.5, font_scale)),
-                                    )
-                                    .min_size(Vec2::new(half_w, btn_h)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(BrowserAction::RescanFolders);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            let bpm_btn_text = if analysis_pending > 0 {
-                                format!("BPM ({analysis_pending}...)")
-                            } else {
-                                "Analisar BPM".to_string()
-                            };
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(bpm_btn_text).size(scaled(12.5, font_scale)),
-                                    )
-                                    .min_size(Vec2::new(half_w, btn_h)),
-                                )
-                                .on_hover_text(
-                                    "Analisar BPM e waveform das faixas pendentes em segundo plano",
-                                )
-                                .clicked()
-                            {
-                                actions.push(BrowserAction::AnalyzePendingBpms);
-                            }
-
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Nova Sessão").size(scaled(12.5, font_scale)),
-                                    )
-                                    .min_size(Vec2::new(half_w, btn_h)),
-                                )
-                                .on_hover_text("Limpa a marcação verde 'Já tocada' da sessão atual")
-                                .clicked()
-                            {
-                                actions.push(BrowserAction::ResetSessionPlayed);
-                            }
-                        });
-
-                        if let Some(status) = &ui_state.scan_status {
-                            ui.label(
-                                RichText::new(status)
-                                    .size(scaled(12.0, font_scale))
-                                    .color(DECK_A),
-                            );
-                        }
-
-                        ui.separator();
-
-                        // Single vertical ScrollArea for both HD Tree and Playlists
-                        egui::ScrollArea::vertical()
-                            .id_salt("sidebar_tree_and_playlists")
-                            .auto_shrink([false, false])
+                // LEFT SIDEBAR: Explicit top-down layout so sections stack cleanly
+                ui.allocate_ui_with_layout(
+                    Vec2::new(sidebar_w, avail_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        Frame::new()
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(8.0)
+                            .inner_margin(8.0)
                             .show(ui, |ui| {
-                                // ACESSO AO HD section
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("ACESSO AO HD")
-                                            .size(scaled(12.0, font_scale))
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let inner_w = sidebar_w - 16.0;
+                                let inner_h = (avail_h - 16.0).max(180.0);
+                                ui.set_width(inner_w);
+                                ui.set_min_height(inner_h);
+                                ui.set_max_height(inner_h);
+
+                                ui.vertical(|ui| {
+                                    let half_w = ((inner_w - 8.0) * 0.5).floor();
+                                    let btn_h = scaled(28.0, font_scale);
+
+                                    // Source tabs: Biblioteca | Pastas do HD
+                                    let lib_selected =
+                                        ui_state.selection == BrowserSelection::Library;
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(format!(
+                                                    "📚 Biblioteca ({} • {}✔)",
+                                                    total_counts.0, total_counts.1
+                                                ))
+                                                .size(scaled(14.0, font_scale))
+                                                .strong()
+                                                .color(if lib_selected {
+                                                    Color32::WHITE
+                                                } else {
+                                                    TEXT_PRIMARY
+                                                }),
+                                            )
+                                            .wrap_mode(TextWrapMode::Truncate)
+                                            .fill(if lib_selected {
+                                                Color32::from_rgba_unmultiplied(0, 210, 255, 58)
+                                            } else {
+                                                BG_PANEL
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if lib_selected { DECK_A } else { BORDER_SUBTLE },
+                                            ))
+                                            .min_size(Vec2::new(inner_w, scaled(32.0, font_scale))),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui_state.selection = BrowserSelection::Library;
+                                        actions.push(BrowserAction::SelectLibrary);
+                                    }
+
+                                    let hd_selected =
+                                        ui_state.selection == BrowserSelection::HardDrive;
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("📁 Pastas do HD")
+                                                    .size(scaled(14.0, font_scale))
+                                                    .strong()
+                                                    .color(if hd_selected {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        TEXT_PRIMARY
+                                                    }),
+                                            )
+                                            .wrap_mode(TextWrapMode::Truncate)
+                                            .fill(if hd_selected {
+                                                Color32::from_rgba_unmultiplied(0, 210, 255, 58)
+                                            } else {
+                                                BG_PANEL
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if hd_selected { DECK_A } else { BORDER_SUBTLE },
+                                            ))
+                                            .min_size(Vec2::new(inner_w, scaled(32.0, font_scale))),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui_state.selection = BrowserSelection::HardDrive;
+                                        actions.push(BrowserAction::SelectHardDrive);
+                                    }
+
+                                    ui.add_space(2.0);
+
+                                    // 2x2 Library Quick Actions
+                                    ui.horizontal(|ui| {
                                         if ui
                                             .add(
                                                 Button::new(
-                                                    RichText::new("↻")
-                                                        .size(scaled(13.0, font_scale)),
+                                                    RichText::new("+ Pasta")
+                                                        .size(scaled(12.5, font_scale))
+                                                        .strong(),
                                                 )
-                                                .min_size(Vec2::new(26.0, 22.0)),
+                                                .wrap_mode(TextWrapMode::Truncate)
+                                                .min_size(Vec2::new(half_w, btn_h)),
                                             )
-                                            .on_hover_text("Atualizar unidades e pastas do HD")
+                                            .on_hover_text(
+                                                "Escolher pasta no computador e indexar na Biblioteca",
+                                            )
                                             .clicked()
                                         {
-                                            actions.push(BrowserAction::HdRefresh);
+                                            actions.push(BrowserAction::AddMusicFolder);
                                         }
-                                    });
-                                });
-
-                                // Quick shortcuts (Músicas, Downloads, Desktop, Documentos)
-                                for sc in &hd.shortcuts {
-                                    let active = hd_selected
-                                        && hd.current_dir.as_ref() == Some(&sc.path);
-                                    let col = if active { DECK_A } else { TEXT_SECONDARY };
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(format!("★ {}", sc.name))
-                                                    .size(scaled(13.0, font_scale))
-                                                    .color(col),
-                                            )
-                                            .fill(if active {
-                                                Color32::from_rgba_unmultiplied(0, 210, 255, 35)
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            })
-                                            .frame(active)
-                                            .min_size(Vec2::new(inner_w - 6.0, 24.0)),
-                                        )
-                                        .on_hover_text(display_path_string(&sc.path))
-                                        .clicked()
-                                    {
-                                        ui_state.selection = BrowserSelection::HardDrive;
-                                        actions.push(BrowserAction::HdNavigate(sc.path.clone()));
-                                    }
-                                }
-
-                                // Saved user folders as quick shortcuts
-                                for folder_str in music_folders {
-                                    let fp = PathBuf::from(folder_str);
-                                    if !fp.is_dir() {
-                                        continue;
-                                    }
-                                    let folder_name = fp
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .map(|s| s.to_string())
-                                        .unwrap_or_else(|| display_path_string(&fp));
-                                    let active =
-                                        hd_selected && hd.current_dir.as_ref() == Some(&fp);
-                                    let col = if active { DECK_A } else { KEY_LOCK_GREEN };
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(format!("● {folder_name}"))
-                                                    .size(scaled(13.0, font_scale))
-                                                    .color(col),
-                                            )
-                                            .fill(if active {
-                                                Color32::from_rgba_unmultiplied(0, 210, 255, 35)
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            })
-                                            .frame(active)
-                                            .min_size(Vec2::new(inner_w - 6.0, 24.0)),
-                                        )
-                                        .on_hover_text(display_path_string(&fp))
-                                        .clicked()
-                                    {
-                                        ui_state.selection = BrowserSelection::HardDrive;
-                                        actions.push(BrowserAction::HdNavigate(fp));
-                                    }
-                                }
-
-                                ui.add_space(4.0);
-
-                                // Expandable Drives & Folders tree
-                                for drive in &hd.drives {
-                                    render_hd_tree_node(
-                                        ui,
-                                        drive,
-                                        0,
-                                        hd,
-                                        hd_selected,
-                                        font_scale,
-                                        &mut ui_state.selection,
-                                        &mut actions,
-                                    );
-                                }
-
-                                ui.add_space(6.0);
-                                ui.separator();
-
-                                // PLAYLISTS section
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("PLAYLISTS")
-                                            .size(scaled(12.0, font_scale))
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui
-                                            .add(Button::new(
-                                                RichText::new("Importar")
-                                                    .size(scaled(12.0, font_scale)),
-                                            ))
-                                            .on_hover_text("Importar playlist M3U / M3U8")
+                                            .add(
+                                                Button::new(
+                                                    RichText::new("Reescanear")
+                                                        .size(scaled(12.5, font_scale)),
+                                                )
+                                                .wrap_mode(TextWrapMode::Truncate)
+                                                .min_size(Vec2::new(half_w, btn_h)),
+                                            )
                                             .clicked()
                                         {
-                                            actions.push(BrowserAction::ImportM3u8);
+                                            actions.push(BrowserAction::RescanFolders);
                                         }
                                     });
-                                });
 
-                                ui.horizontal(|ui| {
-                                    let resp = ui.add(
-                                        TextEdit::singleline(&mut ui_state.new_playlist_name)
-                                            .hint_text("Nova playlist...")
-                                            .desired_width((inner_w - 42.0).max(120.0)),
-                                    );
-                                    let enter = resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    if (ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new("+")
-                                                    .size(scaled(14.0, font_scale))
-                                                    .strong(),
+                                    ui.horizontal(|ui| {
+                                        let bpm_btn_text = if analysis_pending > 0 {
+                                            format!("BPM ({analysis_pending}...)")
+                                        } else {
+                                            "Analisar BPM".to_string()
+                                        };
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(bpm_btn_text)
+                                                        .size(scaled(12.5, font_scale)),
+                                                )
+                                                .wrap_mode(TextWrapMode::Truncate)
+                                                .min_size(Vec2::new(half_w, btn_h)),
                                             )
-                                            .min_size(Vec2::new(30.0, 26.0)),
-                                        )
-                                        .clicked()
-                                        || enter)
-                                        && !ui_state.new_playlist_name.trim().is_empty()
-                                    {
-                                        let name = ui_state.new_playlist_name.trim().to_string();
-                                        ui_state.new_playlist_name.clear();
-                                        actions.push(BrowserAction::CreatePlaylist(name));
+                                            .on_hover_text(
+                                                "Analisar BPM e waveform das faixas pendentes em segundo plano",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(BrowserAction::AnalyzePendingBpms);
+                                        }
+
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new("Nova Sessão")
+                                                        .size(scaled(12.5, font_scale)),
+                                                )
+                                                .wrap_mode(TextWrapMode::Truncate)
+                                                .min_size(Vec2::new(half_w, btn_h)),
+                                            )
+                                            .on_hover_text(
+                                                "Limpa a marcação verde 'Já tocada' da sessão atual",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(BrowserAction::ResetSessionPlayed);
+                                        }
+                                    });
+
+                                    if let Some(status) = &ui_state.scan_status {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(status)
+                                                    .size(scaled(12.0, font_scale))
+                                                    .color(DECK_A),
+                                            )
+                                            .truncate(),
+                                        );
                                     }
-                                });
 
-                                ui.add_space(4.0);
+                                    ui.separator();
 
-                                for pl in playlists {
-                                    let is_selected =
-                                        ui_state.selection == BrowserSelection::Playlist(pl.id);
-                                    let is_auto = automix.is_active()
-                                        && automix.active_playlist_id == Some(pl.id);
+                                    // Scrollable tree & playlists
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("sidebar_tree_and_playlists")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_w - 8.0).max(160.0));
 
-                                    let mut finish_rename = false;
-                                    let is_renaming = if let Some((ren_id, ren_buf)) =
-                                        &mut ui_state.renaming_playlist
-                                        && *ren_id == pl.id
-                                    {
-                                        ui.horizontal(|ui| {
-                                            let r = ui.add(
-                                                TextEdit::singleline(ren_buf)
-                                                    .desired_width((inner_w - 50.0).max(110.0)),
-                                            );
-                                            let commit = ui.button("OK").clicked()
-                                                || (r.lost_focus()
-                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                                            if commit {
-                                                let n = ren_buf.trim().to_string();
-                                                if !n.is_empty() {
-                                                    actions.push(BrowserAction::RenamePlaylist(
-                                                        pl.id, n,
+                                            // ACESSO AO HD section
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("ACESSO AO HD")
+                                                        .size(scaled(12.0, font_scale))
+                                                        .strong()
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                Button::new(
+                                                                    RichText::new("↻").size(
+                                                                        scaled(13.0, font_scale),
+                                                                    ),
+                                                                )
+                                                                .min_size(Vec2::new(26.0, 22.0)),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Atualizar unidades e pastas do HD",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(BrowserAction::HdRefresh);
+                                                        }
+                                                    },
+                                                );
+                                            });
+
+                                            // Quick shortcuts (Músicas, Downloads, Desktop, Documentos)
+                                            for sc in &hd.shortcuts {
+                                                let active = hd_selected
+                                                    && hd.current_dir.as_ref() == Some(&sc.path);
+                                                let col =
+                                                    if active { DECK_A } else { TEXT_SECONDARY };
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(format!("★ {}", sc.name))
+                                                                .size(scaled(13.0, font_scale))
+                                                                .color(col),
+                                                        )
+                                                        .wrap_mode(TextWrapMode::Truncate)
+                                                        .fill(if active {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0, 210, 255, 35,
+                                                            )
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        })
+                                                        .frame(active),
+                                                    )
+                                                    .on_hover_text(display_path_string(&sc.path))
+                                                    .clicked()
+                                                {
+                                                    ui_state.selection =
+                                                        BrowserSelection::HardDrive;
+                                                    actions.push(BrowserAction::HdNavigate(
+                                                        sc.path.clone(),
                                                     ));
                                                 }
-                                                finish_rename = true;
+                                            }
+
+                                            // Saved user folders as quick shortcuts
+                                            for folder_str in music_folders {
+                                                let fp = PathBuf::from(folder_str);
+                                                if !fp.is_dir() {
+                                                    continue;
+                                                }
+                                                let folder_name = fp
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .map(|s| s.to_string())
+                                                    .unwrap_or_else(|| display_path_string(&fp));
+                                                let active = hd_selected
+                                                    && hd.current_dir.as_ref() == Some(&fp);
+                                                let col =
+                                                    if active { DECK_A } else { KEY_LOCK_GREEN };
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(format!(
+                                                                "📁 {folder_name}"
+                                                            ))
+                                                            .size(scaled(13.0, font_scale))
+                                                            .color(col),
+                                                        )
+                                                        .wrap_mode(TextWrapMode::Truncate)
+                                                        .fill(if active {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0, 210, 255, 35,
+                                                            )
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        })
+                                                        .frame(active),
+                                                    )
+                                                    .on_hover_text(display_path_string(&fp))
+                                                    .clicked()
+                                                {
+                                                    ui_state.selection =
+                                                        BrowserSelection::HardDrive;
+                                                    actions.push(BrowserAction::HdNavigate(fp));
+                                                }
+                                            }
+
+                                            ui.add_space(4.0);
+
+                                            // Expandable Drives & Folders tree
+                                            for drive in &hd.drives {
+                                                render_hd_tree_node(
+                                                    ui,
+                                                    drive,
+                                                    0,
+                                                    hd,
+                                                    hd_selected,
+                                                    font_scale,
+                                                    &mut ui_state.selection,
+                                                    &mut actions,
+                                                );
+                                            }
+
+                                            ui.add_space(6.0);
+                                            ui.separator();
+
+                                            // PLAYLISTS section
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("PLAYLISTS")
+                                                        .size(scaled(12.0, font_scale))
+                                                        .strong()
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(Button::new(
+                                                                RichText::new("Importar").size(
+                                                                    scaled(12.0, font_scale),
+                                                                ),
+                                                            ))
+                                                            .on_hover_text(
+                                                                "Importar playlist M3U / M3U8",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(BrowserAction::ImportM3u8);
+                                                        }
+                                                    },
+                                                );
+                                            });
+
+                                            ui.horizontal(|ui| {
+                                                let resp = ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut ui_state.new_playlist_name,
+                                                    )
+                                                    .hint_text("Nova playlist...")
+                                                    .desired_width((inner_w - 50.0).max(115.0)),
+                                                );
+                                                let enter = resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                                if (ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new("+")
+                                                                .size(scaled(14.0, font_scale))
+                                                                .strong(),
+                                                        )
+                                                        .min_size(Vec2::new(30.0, 26.0)),
+                                                    )
+                                                    .clicked()
+                                                    || enter)
+                                                    && !ui_state.new_playlist_name.trim().is_empty()
+                                                {
+                                                    let name = ui_state
+                                                        .new_playlist_name
+                                                        .trim()
+                                                        .to_string();
+                                                    ui_state.new_playlist_name.clear();
+                                                    actions
+                                                        .push(BrowserAction::CreatePlaylist(name));
+                                                }
+                                            });
+
+                                            ui.add_space(4.0);
+
+                                            for pl in playlists {
+                                                let is_selected = ui_state.selection
+                                                    == BrowserSelection::Playlist(pl.id);
+                                                let is_auto = automix.is_active()
+                                                    && automix.active_playlist_id == Some(pl.id);
+
+                                                let mut finish_rename = false;
+                                                let is_renaming = if let Some((ren_id, ren_buf)) =
+                                                    &mut ui_state.renaming_playlist
+                                                    && *ren_id == pl.id
+                                                {
+                                                    ui.horizontal(|ui| {
+                                                        let r = ui.add(
+                                                            TextEdit::singleline(ren_buf)
+                                                                .desired_width(
+                                                                    (inner_w - 58.0).max(105.0),
+                                                                ),
+                                                        );
+                                                        let commit = ui.button("OK").clicked()
+                                                            || (r.lost_focus()
+                                                                && ui.input(|i| {
+                                                                    i.key_pressed(egui::Key::Enter)
+                                                                }));
+                                                        if commit {
+                                                            let n = ren_buf.trim().to_string();
+                                                            if !n.is_empty() {
+                                                                actions.push(
+                                                                    BrowserAction::RenamePlaylist(
+                                                                        pl.id, n,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            finish_rename = true;
+                                                        }
+                                                    });
+                                                    true
+                                                } else {
+                                                    false
+                                                };
+                                                if finish_rename {
+                                                    ui_state.renaming_playlist = None;
+                                                }
+                                                if is_renaming {
+                                                    continue;
+                                                }
+
+                                                let prefix = if is_auto { "▶ " } else { "♪ " };
+                                                let label = format!(
+                                                    "{prefix}{} ({})",
+                                                    pl.name, pl.track_count
+                                                );
+                                                let fill = if is_auto {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        185, 104, 255, 62,
+                                                    )
+                                                } else if is_selected {
+                                                    Color32::from_rgba_unmultiplied(0, 210, 255, 48)
+                                                } else {
+                                                    BG_PANEL
+                                                };
+                                                let stroke_col = if is_auto {
+                                                    AUTOMIX_PURPLE
+                                                } else if is_selected {
+                                                    DECK_A
+                                                } else {
+                                                    BORDER_SUBTLE
+                                                };
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(label)
+                                                                .size(scaled(13.0, font_scale))
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .wrap_mode(TextWrapMode::Truncate)
+                                                        .fill(fill)
+                                                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                                                        .min_size(Vec2::new(
+                                                            (inner_w - 10.0).max(150.0),
+                                                            scaled(26.0, font_scale),
+                                                        )),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ui_state.selection =
+                                                        BrowserSelection::Playlist(pl.id);
+                                                    ui_state.target_playlist_id = Some(pl.id);
+                                                    actions.push(BrowserAction::SelectPlaylist);
+                                                }
+                                            }
+
+                                            // Selected playlist quick tools
+                                            if let BrowserSelection::Playlist(pid) =
+                                                ui_state.selection
+                                                && let Some(pl) =
+                                                    playlists.iter().find(|p| p.id == pid)
+                                            {
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Renomear")
+                                                                .size(scaled(12.0, font_scale)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ui_state.renaming_playlist =
+                                                            Some((pl.id, pl.name.clone()));
+                                                    }
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Exportar")
+                                                                .size(scaled(12.0, font_scale)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions
+                                                            .push(BrowserAction::ExportM3u8(pl.id));
+                                                    }
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Excluir")
+                                                                .size(scaled(12.0, font_scale))
+                                                                .color(WARN_RED),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(BrowserAction::DeletePlaylist(
+                                                            pl.id,
+                                                        ));
+                                                        ui_state.selection =
+                                                            BrowserSelection::Library;
+                                                    }
+                                                });
                                             }
                                         });
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if finish_rename {
-                                        ui_state.renaming_playlist = None;
-                                    }
-                                    if is_renaming {
-                                        continue;
-                                    }
-
-                                    let prefix = if is_auto { "▶ " } else { "♪ " };
-                                    let label = format!("{prefix}{} ({})", pl.name, pl.track_count);
-                                    let fill = if is_auto {
-                                        Color32::from_rgba_unmultiplied(185, 104, 255, 62)
-                                    } else if is_selected {
-                                        Color32::from_rgba_unmultiplied(0, 210, 255, 48)
-                                    } else {
-                                        BG_PANEL
-                                    };
-                                    let stroke_col = if is_auto {
-                                        AUTOMIX_PURPLE
-                                    } else if is_selected {
-                                        DECK_A
-                                    } else {
-                                        BORDER_SUBTLE
-                                    };
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(label)
-                                                    .size(scaled(13.0, font_scale))
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .fill(fill)
-                                            .stroke(Stroke::new(1.0_f32, stroke_col))
-                                            .min_size(Vec2::new(inner_w - 4.0, scaled(26.0, font_scale))),
-                                        )
-                                        .clicked()
-                                    {
-                                        ui_state.selection = BrowserSelection::Playlist(pl.id);
-                                        ui_state.target_playlist_id = Some(pl.id);
-                                        actions.push(BrowserAction::SelectPlaylist);
-                                    }
-                                }
-
-                                // Selected playlist quick tools
-                                if let BrowserSelection::Playlist(pid) = ui_state.selection
-                                    && let Some(pl) = playlists.iter().find(|p| p.id == pid)
-                                {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .button(
-                                                RichText::new("Renomear")
-                                                    .size(scaled(12.0, font_scale)),
-                                            )
-                                            .clicked()
-                                        {
-                                            ui_state.renaming_playlist =
-                                                Some((pl.id, pl.name.clone()));
-                                        }
-                                        if ui
-                                            .button(
-                                                RichText::new("Exportar")
-                                                    .size(scaled(12.0, font_scale)),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(BrowserAction::ExportM3u8(pl.id));
-                                        }
-                                        if ui
-                                            .button(
-                                                RichText::new("Excluir")
-                                                    .size(scaled(12.0, font_scale))
-                                                    .color(WARN_RED),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(BrowserAction::DeletePlaylist(pl.id));
-                                            ui_state.selection = BrowserSelection::Library;
-                                        }
-                                    });
-                                }
+                                });
                             });
-                    });
+                    },
+                );
 
                 ui.add_space(8.0);
 
                 // RIGHT MAIN AREA
-                ui.vertical(|ui| match ui_state.selection {
-                    BrowserSelection::Library => {
-                        draw_library_area(
-                            ui,
-                            ui_state,
-                            filter,
-                            tracks,
-                            playlists,
-                            reference_bpm,
-                            font_scale,
-                            &mut actions,
-                        );
-                    }
-                    BrowserSelection::HardDrive => {
-                        draw_hd_area(
-                            ui,
-                            ui_state,
-                            hd,
-                            playlists,
-                            font_scale,
-                            &mut actions,
-                        );
-                    }
-                    BrowserSelection::Playlist(pid) => {
-                        let pl_name = playlists
-                            .iter()
-                            .find(|p| p.id == pid)
-                            .map(|p| p.name.as_str())
-                            .unwrap_or("Playlist");
-                        draw_playlist_area(
-                            ui,
-                            pid,
-                            pl_name,
-                            playlist_entries,
-                            automix,
-                            automix_cfg,
-                            font_scale,
-                            &mut actions,
-                        );
-                    }
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, avail_h),
+                    Layout::top_down(Align::Min),
+                    |ui| match ui_state.selection {
+                        BrowserSelection::Library => {
+                            draw_library_area(
+                                ui,
+                                ui_state,
+                                filter,
+                                tracks,
+                                playlists,
+                                reference_bpm,
+                                font_scale,
+                                &mut actions,
+                            );
+                        }
+                        BrowserSelection::HardDrive => {
+                            draw_hd_area(
+                                ui,
+                                ui_state,
+                                hd,
+                                playlists,
+                                font_scale,
+                                &mut actions,
+                            );
+                        }
+                        BrowserSelection::Playlist(pid) => {
+                            let pl_name = playlists
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .map(|p| p.name.as_str())
+                                .unwrap_or("Playlist");
+                            draw_playlist_area(
+                                ui,
+                                pid,
+                                pl_name,
+                                playlist_entries,
+                                automix,
+                                automix_cfg,
+                                font_scale,
+                                &mut actions,
+                            );
+                        }
+                    },
+                );
             });
         });
 
@@ -627,12 +715,12 @@ fn render_hd_tree_node(
             ui.add_space(depth as f32 * 13.0);
         }
 
-        let arrow = if is_expanded { "▾" } else { "▸" };
+        let arrow = if is_expanded { "🔽" } else { "▶" };
         if ui
             .add(
                 Button::new(
                     RichText::new(arrow)
-                        .size(scaled(12.5, font_scale))
+                        .size(scaled(11.5, font_scale))
                         .color(TEXT_MUTED),
                 )
                 .frame(false)
@@ -643,13 +731,21 @@ fn render_hd_tree_node(
             actions.push(BrowserAction::HdToggleExpand(node.path.clone()));
         }
 
+        let icon = if depth == 0 {
+            "💾"
+        } else if is_expanded {
+            "📂"
+        } else {
+            "📁"
+        };
         let label_col = if is_current { DECK_A } else { TEXT_PRIMARY };
         let resp = ui.add(
             Button::new(
-                RichText::new(&node.name)
+                RichText::new(format!("{icon} {}", node.name))
                     .size(scaled(13.0, font_scale))
                     .color(label_col),
             )
+            .wrap_mode(TextWrapMode::Truncate)
             .fill(if is_current {
                 Color32::from_rgba_unmultiplied(0, 210, 255, 36)
             } else {
@@ -702,11 +798,11 @@ fn draw_hd_area(
         .show(ui, |ui| {
             // Row 1: Navigation buttons + Breadcrumbs + Import Folder CTA
             ui.horizontal_wrapped(|ui| {
-                let nav_sz = Vec2::new(32.0, scaled(26.0, font_scale));
+                let nav_sz = Vec2::new(34.0, scaled(26.0, font_scale));
                 if ui
                     .add_enabled(
                         !hd.history_back.is_empty(),
-                        Button::new(RichText::new("←").size(scaled(14.5, font_scale)).strong())
+                        Button::new(RichText::new("⬅").size(scaled(14.0, font_scale)).strong())
                             .min_size(nav_sz),
                     )
                     .on_hover_text("Voltar à pasta anterior")
@@ -723,7 +819,7 @@ fn draw_hd_area(
                 if ui
                     .add_enabled(
                         can_up,
-                        Button::new(RichText::new("↑").size(scaled(14.5, font_scale)).strong())
+                        Button::new(RichText::new("⬆").size(scaled(14.0, font_scale)).strong())
                             .min_size(nav_sz),
                     )
                     .on_hover_text("Subir um nível")
@@ -810,7 +906,7 @@ fn draw_hd_area(
                 let path_resp = ui.add(
                     TextEdit::singleline(&mut hd.path_input)
                         .hint_text(r"Ex.: C:\Users\seu_usuario\Music ou D:\Sets")
-                        .desired_width(310.0),
+                        .desired_width(300.0),
                 );
                 let enter =
                     path_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -835,7 +931,7 @@ fn draw_hd_area(
                         .hint_text("Filtrar nesta pasta...")
                         .desired_width(175.0),
                 );
-                if !hd.filter_query.is_empty() && ui.button("✕").clicked() {
+                if !hd.filter_query.is_empty() && ui.button("✖").clicked() {
                     hd.filter_query.clear();
                 }
 
@@ -933,7 +1029,7 @@ fn draw_hd_area(
         .striped(true)
         .resizable(true)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(scaled(38.0, font_scale))) // Tipo / ✓
+        .column(Column::exact(scaled(38.0, font_scale))) // Tipo / ✔
         .column(Column::remainder().at_least(180.0)) // Nome / Título
         .column(Column::initial(155.0).at_least(85.0)) // Artista / Formato
         .column(Column::exact(scaled(68.0, font_scale))) // BPM
@@ -942,7 +1038,7 @@ fn draw_hd_area(
         .header(header_h, |mut header| {
             let hdr_sz = scaled(13.0, font_scale);
             header.col(|ui| {
-                ui.label(RichText::new("✓").size(hdr_sz).strong().color(TEXT_MUTED));
+                ui.label(RichText::new("✔").size(hdr_sz).strong().color(TEXT_MUTED));
             });
             header.col(|ui| {
                 ui.label(
@@ -990,7 +1086,7 @@ fn draw_hd_area(
                 if idx < filtered_dirs.len() {
                     let folder = filtered_dirs[idx];
                     row.col(|ui| {
-                        ui.label(RichText::new("▸").size(item_sz).strong().color(DECK_B));
+                        ui.label(RichText::new("📁").size(item_sz).color(DECK_B));
                     });
                     row.col(|ui| {
                         if ui
@@ -1001,6 +1097,7 @@ fn draw_hd_area(
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 )
+                                .wrap_mode(TextWrapMode::Truncate)
                                 .frame(false),
                             )
                             .on_hover_text(display_path_string(&folder.path))
@@ -1045,7 +1142,7 @@ fn draw_hd_area(
                         .unwrap_or(&file.stem);
 
                     row.col(|ui| {
-                        let badge = if played { "✓" } else { "○" };
+                        let badge = if played { "✔" } else { "○" };
                         let col = if played { KEY_LOCK_GREEN } else { TEXT_MUTED };
                         if ui
                             .add(
@@ -1196,7 +1293,7 @@ fn draw_library_area(
     // Search & Filters toolbar
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("Buscar:")
+            RichText::new("🔍 Buscar:")
                 .size(scaled(13.5, font_scale))
                 .strong()
                 .color(TEXT_MUTED),
@@ -1213,7 +1310,7 @@ fn draw_library_area(
         if search_resp.changed() {
             actions.push(BrowserAction::SearchChanged);
         }
-        if !filter.query.is_empty() && ui.button("✕").clicked() {
+        if !filter.query.is_empty() && ui.button("✖").clicked() {
             filter.query.clear();
             actions.push(BrowserAction::SearchChanged);
         }
@@ -1223,7 +1320,7 @@ fn draw_library_area(
         for (pf, label) in [
             (PlayedFilter::All, "Todas"),
             (PlayedFilter::Unplayed, "Não tocadas"),
-            (PlayedFilter::Played, "Já tocadas ✓"),
+            (PlayedFilter::Played, "Já tocadas ✔"),
         ] {
             let selected = filter.played_filter == pf;
             if ui
@@ -1304,7 +1401,7 @@ fn draw_library_area(
         .striped(true)
         .resizable(true)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(scaled(38.0, font_scale))) // Played ✓
+        .column(Column::exact(scaled(38.0, font_scale))) // Played ✔
         .column(Column::remainder().at_least(170.0)) // Title
         .column(Column::initial(155.0).at_least(85.0)) // Artist
         .column(Column::exact(scaled(68.0, font_scale))) // BPM
@@ -1314,7 +1411,7 @@ fn draw_library_area(
         .header(header_h, |mut header| {
             let hdr_sz = scaled(13.0, font_scale);
             header.col(|ui| {
-                ui.label(RichText::new("✓").size(hdr_sz).strong().color(TEXT_MUTED));
+                ui.label(RichText::new("✔").size(hdr_sz).strong().color(TEXT_MUTED));
             });
             header.col(|ui| {
                 if sort_header_btn(ui, "Título", SortColumn::Title, filter, font_scale) {
@@ -1363,7 +1460,7 @@ fn draw_library_area(
                 let btn_h = scaled(24.0, font_scale);
 
                 row.col(|ui| {
-                    let badge = if track.played_in_session { "✓" } else { "○" };
+                    let badge = if track.played_in_session { "✔" } else { "○" };
                     let col = if track.played_in_session {
                         KEY_LOCK_GREEN
                     } else {
@@ -1507,7 +1604,7 @@ fn sort_header_btn(
 ) -> bool {
     let active = filter.sort_col == col;
     let arrow = if active {
-        if filter.sort_asc { " ▲" } else { " ▼" }
+        if filter.sort_asc { " 🔼" } else { " 🔽" }
     } else {
         ""
     };
@@ -1642,7 +1739,7 @@ fn draw_playlist_area(
                         actions.push(BrowserAction::ClearPlaylist(playlist_id));
                     }
                     if ui
-                        .button(RichText::new("⇄ Embaralhar").size(scaled(12.5, font_scale)))
+                        .button(RichText::new("🔀 Embaralhar").size(scaled(12.5, font_scale)))
                         .clicked()
                     {
                         actions.push(BrowserAction::ShufflePlaylist(playlist_id));
@@ -1673,7 +1770,7 @@ fn draw_playlist_area(
         .resizable(true)
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(34.0, font_scale))) // #
-        .column(Column::exact(scaled(36.0, font_scale))) // ✓
+        .column(Column::exact(scaled(36.0, font_scale))) // ✔
         .column(Column::remainder().at_least(165.0)) // Title
         .column(Column::initial(150.0).at_least(85.0)) // Artist
         .column(Column::exact(scaled(66.0, font_scale))) // BPM
@@ -1685,7 +1782,7 @@ fn draw_playlist_area(
                 ui.label(RichText::new("#").size(hdr_sz).strong().color(TEXT_MUTED));
             });
             header.col(|ui| {
-                ui.label(RichText::new("✓").size(hdr_sz).strong().color(TEXT_MUTED));
+                ui.label(RichText::new("✔").size(hdr_sz).strong().color(TEXT_MUTED));
             });
             header.col(|ui| {
                 ui.label(
@@ -1750,7 +1847,7 @@ fn draw_playlist_area(
                 });
 
                 row.col(|ui| {
-                    let badge = if track.played_in_session { "✓" } else { "○" };
+                    let badge = if track.played_in_session { "✔" } else { "○" };
                     let col = if track.played_in_session {
                         KEY_LOCK_GREEN
                     } else {
@@ -1820,7 +1917,7 @@ fn draw_playlist_area(
                         if ui
                             .add_enabled(
                                 idx > 0,
-                                Button::new(RichText::new("↑").size(meta_sz))
+                                Button::new(RichText::new("⬆").size(meta_sz))
                                     .min_size(Vec2::new(24.0, btn_h)),
                             )
                             .clicked()
@@ -1834,7 +1931,7 @@ fn draw_playlist_area(
                         if ui
                             .add_enabled(
                                 idx + 1 < len,
-                                Button::new(RichText::new("↓").size(meta_sz))
+                                Button::new(RichText::new("⬇").size(meta_sz))
                                     .min_size(Vec2::new(24.0, btn_h)),
                             )
                             .clicked()
@@ -1882,7 +1979,7 @@ fn draw_playlist_area(
                         if ui
                             .add(
                                 Button::new(
-                                    RichText::new("✕").size(meta_sz).color(WARN_RED),
+                                    RichText::new("✖").size(meta_sz).color(WARN_RED),
                                 )
                                 .min_size(Vec2::new(24.0, btn_h)),
                             )

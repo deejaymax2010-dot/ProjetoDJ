@@ -547,7 +547,7 @@ impl RustDjApp {
                         self.deck_a_ui.marked_played_this_load = false;
                         self.deck_b_ui.marked_played_this_load = false;
                         self.refresh_all_views();
-                        self.set_banner("Nova sessão iniciada: marcações ✓ limpas.", false);
+                        self.set_banner("Nova sessão iniciada: marcações ✔ limpas.", false);
                     }
                 }
                 BrowserAction::SelectLibrary | BrowserAction::SearchChanged => {
@@ -849,6 +849,9 @@ impl eframe::App for RustDjApp {
         }
 
         let font_scale = self.config.ui_font_scale.clamp(0.85, 1.35);
+        if ctx.theme() != egui::Theme::Dark {
+            apply_studio_theme(ctx, font_scale);
+        }
 
         // Top bar
         egui::TopBottomPanel::top("top_header")
@@ -859,7 +862,8 @@ impl eframe::App for RustDjApp {
                     .inner_margin(Vec2::new(12.0, 8.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                let top_btn_h = scaled(28.0, font_scale);
+                ui.horizontal_centered(|ui| {
                     draw_pill(
                         ui,
                         "DJ",
@@ -870,13 +874,13 @@ impl eframe::App for RustDjApp {
                     );
                     ui.label(
                         RichText::new("RustDJ")
-                            .size(scaled(19.0, font_scale))
+                            .size(scaled(18.0, font_scale))
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("Key Lock • BPM • Automix • ASIO • HD")
-                            .size(scaled(12.5, font_scale))
+                        RichText::new("v0.2")
+                            .size(scaled(12.0, font_scale))
                             .color(TEXT_MUTED),
                     );
 
@@ -893,48 +897,59 @@ impl eframe::App for RustDjApp {
 
                     if let Some((msg, is_err, _)) = &self.status_banner {
                         let col = if *is_err { WARN_RED } else { KEY_LOCK_GREEN };
-                        ui.label(
-                            RichText::new(msg)
-                                .size(scaled(13.0, font_scale))
-                                .strong()
-                                .color(col),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(msg)
+                                    .size(scaled(13.0, font_scale))
+                                    .strong()
+                                    .color(col),
+                            )
+                            .truncate(),
                         );
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add(Button::new(
-                                RichText::new("⚙ Áudio / ASIO")
-                                    .size(scaled(13.0, font_scale))
-                                    .strong(),
-                            ))
+                            .add(
+                                Button::new(
+                                    RichText::new("⚙ Áudio / ASIO")
+                                        .size(scaled(13.0, font_scale))
+                                        .strong(),
+                                )
+                                .min_size(Vec2::new(0.0, top_btn_h)),
+                            )
                             .clicked()
                         {
                             self.audio_modal.open_with(&self.config.audio);
                         }
 
-                        // Audio driver status pill
+                        // Audio driver status pill (device name truncated cleanly)
                         let st = &self.audio.status;
                         let (pill_col, pill_txt) = if st.active {
+                            let short_dev: String = if st.device_name.chars().count() > 24 {
+                                format!("{}…", st.device_name.chars().take(24).collect::<String>())
+                            } else {
+                                st.device_name.clone()
+                            };
                             if st.is_asio {
                                 (
                                     KEY_LOCK_GREEN,
                                     format!(
-                                        "ASIO: {} ({}Hz • {:.1}ms)",
-                                        st.device_name, st.sample_rate, st.latency_ms
+                                        "ASIO: {short_dev} ({}Hz • {:.1}ms)",
+                                        st.sample_rate, st.latency_ms
                                     ),
                                 )
                             } else {
                                 (
                                     DECK_A,
                                     format!(
-                                        "{}: {} ({}Hz • {:.1}ms)",
-                                        st.host_name, st.device_name, st.sample_rate, st.latency_ms
+                                        "{}: {short_dev} ({}Hz • {:.1}ms)",
+                                        st.host_name, st.sample_rate, st.latency_ms
                                     ),
                                 )
                             }
                         } else {
-                            (WARN_RED, "Áudio Offline (Clique em Áudio/ASIO)".to_string())
+                            (WARN_RED, "Áudio Offline".to_string())
                         };
                         if ui
                             .add(
@@ -943,8 +958,10 @@ impl eframe::App for RustDjApp {
                                         .size(scaled(12.5, font_scale))
                                         .color(pill_col),
                                 )
-                                .fill(BG_ELEVATED),
+                                .fill(BG_ELEVATED)
+                                .min_size(Vec2::new(0.0, top_btn_h)),
                             )
+                            .on_hover_text(&st.device_name)
                             .clicked()
                         {
                             self.audio_modal.open_with(&self.config.audio);
@@ -960,7 +977,7 @@ impl eframe::App for RustDjApp {
                                         .size(scaled(13.0, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(32.0, 26.0)),
+                                .min_size(Vec2::new(34.0, top_btn_h)),
                             )
                             .on_hover_text("Aumentar tamanho das letras")
                             .clicked()
@@ -978,7 +995,7 @@ impl eframe::App for RustDjApp {
                                         .color(TEXT_MUTED),
                                 )
                                 .fill(BG_ELEVATED)
-                                .min_size(Vec2::new(44.0, 26.0)),
+                                .min_size(Vec2::new(46.0, top_btn_h)),
                             )
                             .on_hover_text("Clique para voltar ao tamanho padrão (100%)")
                             .clicked()
@@ -994,7 +1011,7 @@ impl eframe::App for RustDjApp {
                                         .size(scaled(12.5, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(32.0, 26.0)),
+                                .min_size(Vec2::new(34.0, top_btn_h)),
                             )
                             .on_hover_text("Diminuir tamanho das letras")
                             .clicked()
@@ -1036,9 +1053,9 @@ impl eframe::App for RustDjApp {
                 };
 
                 let total_w = ui.available_width();
-                let mixer_w = scaled(330.0, font_scale.max(1.0));
-                let console_h = scaled(286.0, font_scale.max(1.0));
-                let deck_w = ((total_w - mixer_w - 20.0) * 0.5).max(270.0);
+                let mixer_w = scaled(348.0, font_scale.max(1.0)).min(410.0);
+                let console_h = scaled(298.0, font_scale.max(1.0));
+                let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(280.0);
 
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
@@ -1052,6 +1069,7 @@ impl eframe::App for RustDjApp {
                                 b_live,
                                 auto_trig,
                                 font_scale,
+                                console_h,
                             ) {
                                 self.handle_deck_action(DeckId::A, act);
                             }
@@ -1060,9 +1078,15 @@ impl eframe::App for RustDjApp {
 
                     ui.allocate_ui_with_layout(
                         Vec2::new(mixer_w, console_h),
-                        Layout::top_down(Align::Center),
+                        Layout::top_down(Align::Min),
                         |ui| {
-                            draw_mixer_panel(ui, &self.audio, &self.automix.state, font_scale);
+                            draw_mixer_panel(
+                                ui,
+                                &self.audio,
+                                &self.automix.state,
+                                font_scale,
+                                console_h,
+                            );
                         },
                     );
 
@@ -1077,6 +1101,7 @@ impl eframe::App for RustDjApp {
                                 a_live,
                                 auto_trig,
                                 font_scale,
+                                console_h,
                             ) {
                                 self.handle_deck_action(DeckId::B, act);
                             }

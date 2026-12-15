@@ -28,7 +28,7 @@ fn eq_slider(
                 );
             },
         );
-        ui.spacing_mut().slider_width = 74.0;
+        ui.spacing_mut().slider_width = (ui.available_width() - 38.0).clamp(52.0, 82.0);
         let resp = ui.add(
             Slider::new(val, -24.0..=12.0)
                 .show_value(false)
@@ -62,7 +62,7 @@ fn draw_channel_strip(
     let mut vol = shared.volume();
     let (peak_l, peak_r) = shared.peaks();
 
-    ui.vertical_centered(|ui| {
+    ui.vertical(|ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(title)
@@ -70,20 +70,24 @@ fn draw_channel_strip(
                     .strong()
                     .color(accent),
             );
-            if ui
-                .add(
-                    Button::new(RichText::new("EQ 0").size(scaled(11.5, font_scale)))
-                        .min_size(Vec2::new(38.0, scaled(20.0, font_scale))),
-                )
-                .on_hover_text("Resetar EQ para 0 dB")
-                .clicked()
-            {
-                low = 0.0;
-                mid = 0.0;
-                high = 0.0;
-                shared.set_eq_gains(0.0, 0.0, 0.0);
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        Button::new(RichText::new("EQ 0").size(scaled(11.5, font_scale)))
+                            .min_size(Vec2::new(38.0, scaled(20.0, font_scale))),
+                    )
+                    .on_hover_text("Resetar EQ para 0 dB")
+                    .clicked()
+                {
+                    low = 0.0;
+                    mid = 0.0;
+                    high = 0.0;
+                    shared.set_eq_gains(0.0, 0.0, 0.0);
+                }
+            });
         });
+
+        ui.add_space(4.0);
 
         let mut eq_changed = false;
         eq_changed |= eq_slider(ui, "AGD", &mut high, accent, font_scale);
@@ -93,7 +97,7 @@ fn draw_channel_strip(
             shared.set_eq_gains(low, mid, high);
         }
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -117,7 +121,9 @@ fn draw_channel_strip(
                     shared.set_volume(vol);
                 }
             });
-            draw_vu_meter(ui, peak_l, peak_r, 20.0, scaled(102.0, font_scale));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                draw_vu_meter(ui, peak_l, peak_r, 22.0, scaled(102.0, font_scale));
+            });
         });
     });
 }
@@ -127,6 +133,7 @@ pub fn draw_mixer_panel(
     audio: &AudioEngine,
     automix_state: &AutomixState,
     font_scale: f32,
+    card_height: f32,
 ) {
     let mut master_vol = audio.mixer.master_vol();
     let mut cue_vol = audio.mixer.cue_vol();
@@ -139,7 +146,8 @@ pub fn draw_mixer_panel(
         .corner_radius(10.0)
         .inner_margin(10.0)
         .show(ui, |ui| {
-            ui.set_min_width(scaled(324.0, font_scale.max(1.0)));
+            ui.set_width(ui.available_width());
+            ui.set_min_height((card_height - 20.0).max(200.0));
 
             // Master & Headphone Cue top controls
             Frame::new()
@@ -148,16 +156,27 @@ pub fn draw_mixer_panel(
                 .corner_radius(8.0)
                 .inner_margin(Vec2::new(10.0, 6.0))
                 .show(ui, |ui| {
+                    let avail_w = ui.available_width();
+                    let label_w = scaled(58.0, font_scale);
+                    let pct_w = scaled(40.0, font_scale);
+                    let slider_w = (avail_w - label_w - pct_w - 44.0).clamp(80.0, 148.0);
+
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("MASTER")
-                                        .size(scaled(13.0, font_scale))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(label_w, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("MASTER")
+                                                .size(scaled(12.5, font_scale))
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    },
                                 );
-                                ui.spacing_mut().slider_width = 116.0;
+                                ui.spacing_mut().slider_width = slider_w;
                                 if ui
                                     .add(
                                         Slider::new(&mut master_vol, 0.0..=1.25)
@@ -168,24 +187,37 @@ pub fn draw_mixer_panel(
                                 {
                                     audio.mixer.set_master_vol(master_vol);
                                 }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}%",
-                                        (master_vol * 100.0).round() as i32
-                                    ))
-                                    .size(scaled(12.5, font_scale))
-                                    .monospace()
-                                    .color(TEXT_MUTED),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(pct_w, 20.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}%",
+                                                (master_vol * 100.0).round() as i32
+                                            ))
+                                            .size(scaled(12.0, font_scale))
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                        );
+                                    },
                                 );
                             });
+
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("FONE   ")
-                                        .size(scaled(13.0, font_scale))
-                                        .strong()
-                                        .color(TEXT_MUTED),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(label_w, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("FONE")
+                                                .size(scaled(12.5, font_scale))
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                    },
                                 );
-                                ui.spacing_mut().slider_width = 116.0;
+                                ui.spacing_mut().slider_width = slider_w;
                                 if ui
                                     .add(
                                         Slider::new(&mut cue_vol, 0.0..=1.25)
@@ -196,11 +228,20 @@ pub fn draw_mixer_panel(
                                 {
                                     audio.mixer.set_cue_vol(cue_vol);
                                 }
-                                ui.label(
-                                    RichText::new(format!("{}%", (cue_vol * 100.0).round() as i32))
-                                        .size(scaled(12.5, font_scale))
-                                        .monospace()
-                                        .color(TEXT_MUTED),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(pct_w, 20.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}%",
+                                                (cue_vol * 100.0).round() as i32
+                                            ))
+                                            .size(scaled(12.0, font_scale))
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                        );
+                                    },
                                 );
                             });
                         });
@@ -241,6 +282,7 @@ pub fn draw_mixer_panel(
                 .inner_margin(Vec2::new(10.0, 6.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let btn_h = scaled(24.0, font_scale);
                         if ui
                             .add(
                                 Button::new(
@@ -249,7 +291,7 @@ pub fn draw_mixer_panel(
                                         .strong()
                                         .color(DECK_A),
                                 )
-                                .min_size(Vec2::new(28.0, scaled(24.0, font_scale))),
+                                .min_size(Vec2::new(28.0, btn_h)),
                             )
                             .clicked()
                         {
@@ -257,7 +299,7 @@ pub fn draw_mixer_panel(
                             crossfader = -1.0;
                         }
 
-                        let avail = (ui.available_width() - 90.0).max(100.0);
+                        let avail = (ui.available_width() - 96.0).max(90.0);
                         ui.spacing_mut().slider_width = avail;
                         let resp = ui.add(
                             Slider::new(&mut crossfader, -1.0..=1.0)
@@ -273,10 +315,8 @@ pub fn draw_mixer_panel(
 
                         if ui
                             .add(
-                                Button::new(
-                                    RichText::new("50%").size(scaled(12.0, font_scale)),
-                                )
-                                .min_size(Vec2::new(40.0, scaled(24.0, font_scale))),
+                                Button::new(RichText::new("50%").size(scaled(12.0, font_scale)))
+                                    .min_size(Vec2::new(40.0, btn_h)),
                             )
                             .clicked()
                         {
@@ -291,7 +331,7 @@ pub fn draw_mixer_panel(
                                         .strong()
                                         .color(DECK_B),
                                 )
-                                .min_size(Vec2::new(28.0, scaled(24.0, font_scale))),
+                                .min_size(Vec2::new(28.0, btn_h)),
                             )
                             .clicked()
                         {
@@ -307,7 +347,7 @@ pub fn draw_mixer_panel(
                                 .fill(AUTOMIX_PURPLE),
                         );
                     } else {
-                        ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new("CROSSFADER")
                                     .size(scaled(11.5, font_scale))

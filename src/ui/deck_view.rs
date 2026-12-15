@@ -46,6 +46,7 @@ pub fn draw_deck_panel(
     other_live_bpm: Option<f64>,
     automix_trigger_secs: Option<f32>,
     font_scale: f32,
+    card_height: f32,
 ) -> Option<DeckUiAction> {
     let mut action = None;
     let accent = match deck.id {
@@ -75,6 +76,9 @@ pub fn draw_deck_panel(
         .corner_radius(10.0)
         .inner_margin(12.0)
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height((card_height - 24.0).max(200.0));
+
             // Top bar: Deck pill + Played badge + Track Title
             ui.horizontal(|ui| {
                 draw_pill(
@@ -97,7 +101,7 @@ pub fn draw_deck_panel(
                     if track.played_in_session {
                         draw_pill(
                             ui,
-                            "✓ TOCADA",
+                            "✔ TOCADA",
                             KEY_LOCK_GREEN,
                             Color32::from_rgba_unmultiplied(34, 229, 132, 30),
                             Some(KEY_LOCK_GREEN),
@@ -114,7 +118,7 @@ pub fn draw_deck_panel(
                         egui::Label::new(
                             RichText::new(title_text)
                                 .strong()
-                                .size(scaled(16.0, font_scale))
+                                .size(scaled(15.5, font_scale))
                                 .color(TEXT_PRIMARY),
                         )
                         .truncate(),
@@ -132,7 +136,7 @@ pub fn draw_deck_panel(
 
             ui.add_space(6.0);
 
-            // Time + BPM readout row
+            // Time + Compact 2-row BPM card
             ui.horizontal(|ui| {
                 // Time block
                 ui.vertical(|ui| {
@@ -145,159 +149,184 @@ pub fn draw_deck_panel(
                         ui.label(
                             RichText::new(format_time_tenths(pos_secs))
                                 .monospace()
-                                .size(scaled(18.5, font_scale))
+                                .size(scaled(17.5, font_scale))
                                 .strong()
                                 .color(accent),
                         );
                         ui.label(
                             RichText::new("/")
-                                .size(scaled(16.0, font_scale))
+                                .size(scaled(15.0, font_scale))
                                 .color(TEXT_MUTED),
                         );
                         ui.label(
                             RichText::new(format!("-{}", format_time_tenths(rem_secs)))
                                 .monospace()
-                                .size(scaled(18.5, font_scale))
+                                .size(scaled(17.5, font_scale))
                                 .strong()
                                 .color(rem_color),
                         );
                     });
-                    if dur_secs > 0.0 {
-                        ui.label(
-                            RichText::new(format!("Total: {}", format_time_tenths(dur_secs)))
-                                .size(scaled(12.5, font_scale))
-                                .color(TEXT_MUTED),
-                        );
-                    }
+                    let total_txt = if dur_secs > 0.0 {
+                        format!("Total: {}", format_time_tenths(dur_secs))
+                    } else {
+                        "Total: --:--.-".to_string()
+                    };
+                    ui.label(
+                        RichText::new(total_txt)
+                            .size(scaled(12.0, font_scale))
+                            .color(TEXT_MUTED),
+                    );
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let base_bpm = state.track.as_ref().and_then(|t| t.bpm);
                     let live_bpm = base_bpm.map(|b| b * tempo_ratio as f64);
 
-                    // ÷2 / ×2 / TAP / SYNC controls
-                    if let (Some(track), Some(bpm_val)) = (&state.track, base_bpm) {
-                        if ui
-                            .add(
-                                Button::new(RichText::new("×2").size(scaled(13.0, font_scale)))
-                                    .min_size(Vec2::new(32.0, scaled(26.0, font_scale))),
-                            )
-                            .on_hover_text("Dobrar BPM base")
-                            .clicked()
-                        {
-                            let doubled = (bpm_val * 2.0).clamp(40.0, 260.0);
-                            action = Some(DeckUiAction::UpdateTrackBpm {
-                                track_id: track.id,
-                                new_bpm: (doubled * 10.0).round() / 10.0,
-                            });
-                        }
-                        if ui
-                            .add(
-                                Button::new(RichText::new("÷2").size(scaled(13.0, font_scale)))
-                                    .min_size(Vec2::new(32.0, scaled(26.0, font_scale))),
-                            )
-                            .on_hover_text("Dividir BPM base por 2")
-                            .clicked()
-                        {
-                            let halved = (bpm_val * 0.5).clamp(40.0, 260.0);
-                            action = Some(DeckUiAction::UpdateTrackBpm {
-                                track_id: track.id,
-                                new_bpm: (halved * 10.0).round() / 10.0,
-                            });
-                        }
-                    }
-
-                    if ui
-                        .add_enabled(
-                            state.track.is_some(),
-                            Button::new(RichText::new("TAP").size(scaled(13.0, font_scale)))
-                                .min_size(Vec2::new(44.0, scaled(26.0, font_scale))),
-                        )
-                        .on_hover_text("Clique no ritmo da batida (4+ toques) para definir o BPM")
-                        .clicked()
-                    {
-                        let now = Instant::now();
-                        if let Some(last) = state.tap_times.back()
-                            && now.duration_since(*last).as_secs_f64() > 2.5
-                        {
-                            state.tap_times.clear();
-                        }
-                        state.tap_times.push_back(now);
-                        while state.tap_times.len() > 6 {
-                            state.tap_times.pop_front();
-                        }
-                        if state.tap_times.len() >= 3 {
-                            let mut sum = 0.0;
-                            for w in state.tap_times.iter().zip(state.tap_times.iter().skip(1)) {
-                                sum += w.1.duration_since(*w.0).as_secs_f64();
-                            }
-                            let avg_interval = sum / (state.tap_times.len() - 1) as f64;
-                            if avg_interval > 0.2 {
-                                let raw_bpm = (60.0 / avg_interval) / tempo_ratio as f64;
-                                if let Some(track) = &state.track {
-                                    let clamped = (raw_bpm.clamp(40.0, 260.0) * 10.0).round() / 10.0;
-                                    action = Some(DeckUiAction::UpdateTrackBpm {
-                                        track_id: track.id,
-                                        new_bpm: clamped,
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    let can_sync = base_bpm.is_some() && other_live_bpm.is_some();
-                    if ui
-                        .add_enabled(
-                            can_sync,
-                            Button::new(
-                                RichText::new("SYNC")
-                                    .size(scaled(13.0, font_scale))
-                                    .strong()
-                                    .color(if can_sync {
-                                        Color32::WHITE
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                            )
-                            .fill(if can_sync {
-                                Color32::from_rgb(32, 74, 102)
-                            } else {
-                                BG_ELEVATED
-                            })
-                            .min_size(Vec2::new(54.0, scaled(26.0, font_scale))),
-                        )
-                        .on_hover_text("Igualar BPM ao outro deck mantendo o timbre (Key Lock)")
-                        .clicked()
-                    {
-                        action = Some(DeckUiAction::SyncToOtherDeck);
-                    }
-
-                    // BPM Display box
                     Frame::new()
                         .fill(BG_INPUT)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(8.0)
-                        .inner_margin(Vec2::new(10.0, 4.0))
+                        .inner_margin(Vec2::new(8.0, 4.0))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                let bpm_str = live_bpm
-                                    .map(|b| format!("{b:.1} BPM"))
-                                    .unwrap_or_else(|| "---.- BPM".to_string());
-                                ui.label(
-                                    RichText::new(bpm_str)
-                                        .monospace()
-                                        .size(scaled(19.0, font_scale))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                                let orig_str = base_bpm
-                                    .map(|b| format!("Orig: {b:.1}"))
-                                    .unwrap_or_else(|| "Sem BPM".to_string());
-                                ui.label(
-                                    RichText::new(orig_str)
-                                        .size(scaled(12.0, font_scale))
-                                        .color(TEXT_MUTED),
-                                );
+                                ui.horizontal(|ui| {
+                                    let bpm_str = live_bpm
+                                        .map(|b| format!("{b:.1} BPM"))
+                                        .unwrap_or_else(|| "---.- BPM".to_string());
+                                    ui.label(
+                                        RichText::new(bpm_str)
+                                            .monospace()
+                                            .size(scaled(17.5, font_scale))
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    let orig_str = base_bpm
+                                        .map(|b| format!("Orig: {b:.1}"))
+                                        .unwrap_or_else(|| "Sem BPM".to_string());
+                                    ui.label(
+                                        RichText::new(orig_str)
+                                            .size(scaled(11.5, font_scale))
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+
+                                ui.horizontal(|ui| {
+                                    let btn_h = scaled(22.0, font_scale);
+                                    let can_sync = base_bpm.is_some() && other_live_bpm.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            can_sync,
+                                            Button::new(
+                                                RichText::new("SYNC")
+                                                    .size(scaled(12.0, font_scale))
+                                                    .strong()
+                                                    .color(if can_sync {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            )
+                                            .fill(if can_sync {
+                                                Color32::from_rgb(32, 74, 102)
+                                            } else {
+                                                BG_ELEVATED
+                                            })
+                                            .min_size(Vec2::new(48.0, btn_h)),
+                                        )
+                                        .on_hover_text(
+                                            "Igualar BPM ao outro deck mantendo o timbre (Key Lock)",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(DeckUiAction::SyncToOtherDeck);
+                                    }
+
+                                    if ui
+                                        .add_enabled(
+                                            state.track.is_some(),
+                                            Button::new(
+                                                RichText::new("TAP")
+                                                    .size(scaled(12.0, font_scale)),
+                                            )
+                                            .min_size(Vec2::new(40.0, btn_h)),
+                                        )
+                                        .on_hover_text(
+                                            "Clique no ritmo da batida (4+ toques) para definir o BPM",
+                                        )
+                                        .clicked()
+                                    {
+                                        let now = Instant::now();
+                                        if let Some(last) = state.tap_times.back()
+                                            && now.duration_since(*last).as_secs_f64() > 2.5
+                                        {
+                                            state.tap_times.clear();
+                                        }
+                                        state.tap_times.push_back(now);
+                                        while state.tap_times.len() > 6 {
+                                            state.tap_times.pop_front();
+                                        }
+                                        if state.tap_times.len() >= 3 {
+                                            let mut sum = 0.0;
+                                            for w in
+                                                state.tap_times.iter().zip(state.tap_times.iter().skip(1))
+                                            {
+                                                sum += w.1.duration_since(*w.0).as_secs_f64();
+                                            }
+                                            let avg_interval =
+                                                sum / (state.tap_times.len() - 1) as f64;
+                                            if avg_interval > 0.2 {
+                                                let raw_bpm =
+                                                    (60.0 / avg_interval) / tempo_ratio as f64;
+                                                if let Some(track) = &state.track {
+                                                    let clamped =
+                                                        (raw_bpm.clamp(40.0, 260.0) * 10.0).round()
+                                                            / 10.0;
+                                                    action = Some(DeckUiAction::UpdateTrackBpm {
+                                                        track_id: track.id,
+                                                        new_bpm: clamped,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if let (Some(track), Some(bpm_val)) = (&state.track, base_bpm) {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new("÷2")
+                                                        .size(scaled(12.0, font_scale)),
+                                                )
+                                                .min_size(Vec2::new(30.0, btn_h)),
+                                            )
+                                            .on_hover_text("Dividir BPM base por 2")
+                                            .clicked()
+                                        {
+                                            let halved = (bpm_val * 0.5).clamp(40.0, 260.0);
+                                            action = Some(DeckUiAction::UpdateTrackBpm {
+                                                track_id: track.id,
+                                                new_bpm: (halved * 10.0).round() / 10.0,
+                                            });
+                                        }
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new("×2")
+                                                        .size(scaled(12.0, font_scale)),
+                                                )
+                                                .min_size(Vec2::new(30.0, btn_h)),
+                                            )
+                                            .on_hover_text("Dobrar BPM base")
+                                            .clicked()
+                                        {
+                                            let doubled = (bpm_val * 2.0).clamp(40.0, 260.0);
+                                            action = Some(DeckUiAction::UpdateTrackBpm {
+                                                track_id: track.id,
+                                                new_bpm: (doubled * 10.0).round() / 10.0,
+                                            });
+                                        }
+                                    }
+                                });
                             });
                         });
                 });
@@ -339,7 +368,7 @@ pub fn draw_deck_panel(
                 cue_prog,
                 fade_zone,
                 accent,
-                scaled(60.0, font_scale),
+                scaled(58.0, font_scale),
             ) && has_track
                 && total_frames > 0
             {
@@ -374,7 +403,7 @@ pub fn draw_deck_panel(
                                 .color(play_text_col),
                         )
                         .fill(play_fill)
-                        .min_size(Vec2::new(scaled(100.0, font_scale), btn_h)),
+                        .min_size(Vec2::new(scaled(96.0, font_scale), btn_h)),
                     )
                     .clicked()
                 {
@@ -385,7 +414,7 @@ pub fn draw_deck_panel(
                     .add_enabled(
                         has_track,
                         Button::new(RichText::new("CUE").size(scaled(14.0, font_scale)).strong())
-                            .min_size(Vec2::new(scaled(64.0, font_scale), btn_h)),
+                            .min_size(Vec2::new(scaled(60.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Volta para o ponto CUE e pausa")
                     .clicked()
@@ -397,7 +426,7 @@ pub fn draw_deck_panel(
                     .add_enabled(
                         has_track,
                         Button::new(RichText::new("SET CUE").size(scaled(13.0, font_scale)))
-                            .min_size(Vec2::new(scaled(78.0, font_scale), btn_h)),
+                            .min_size(Vec2::new(scaled(74.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Marca o ponto CUE na posição atual")
                     .clicked()
@@ -412,7 +441,7 @@ pub fn draw_deck_panel(
                     } else {
                         TEXT_PRIMARY
                     };
-                    let pfl_label = if pfl { "● FONE" } else { "○ FONE" };
+                    let pfl_label = if pfl { "🎧 FONE" } else { "○ FONE" };
                     if ui
                         .add(
                             Button::new(
@@ -422,7 +451,7 @@ pub fn draw_deck_panel(
                                     .color(pfl_text),
                             )
                             .fill(pfl_fill)
-                            .min_size(Vec2::new(scaled(84.0, font_scale), btn_h)),
+                            .min_size(Vec2::new(scaled(86.0, font_scale), btn_h)),
                         )
                         .on_hover_text("Pré-escuta no fone de ouvido (PFL)")
                         .clicked()
@@ -440,7 +469,7 @@ pub fn draw_deck_panel(
                 .fill(BG_INPUT)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(8.0)
-                .inner_margin(Vec2::new(10.0, 8.0))
+                .inner_margin(Vec2::new(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let kl_fill = if key_lock {
@@ -453,10 +482,11 @@ pub fn draw_deck_panel(
                         } else {
                             TEXT_SECONDARY
                         };
-                        let kl_label = if key_lock {
-                            "✓ KEY LOCK ON • Timbre"
+                        let kl_label = if key_lock { "🔒 KEY LOCK" } else { "🔓 VINIL" };
+                        let kl_tip = if key_lock {
+                            "Key Lock ligado: mantém o tom/timbre original mesmo alterando o BPM/velocidade"
                         } else {
-                            "VINIL • Altera Timbre"
+                            "Modo Vinil: velocidade e tom mudam juntos como num toca-discos"
                         };
                         if ui
                             .add(
@@ -468,9 +498,7 @@ pub fn draw_deck_panel(
                                 )
                                 .fill(kl_fill),
                             )
-                            .on_hover_text(
-                                "Mantém o tom/timbre original mesmo alterando o BPM/velocidade",
-                            )
+                            .on_hover_text(kl_tip)
                             .clicked()
                         {
                             deck.set_tempo(tempo_ratio, !key_lock);

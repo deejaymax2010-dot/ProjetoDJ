@@ -53,7 +53,11 @@ jobs:
             throw "common\asio.h nao encontrado em $sdkRoot"
           }
           Write-Host "CPAL_ASIO_DIR=$sdkRoot"
+          $sdkFwd = $sdkRoot -replace '\\', '/'
           "CPAL_ASIO_DIR=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CXXFLAGS=-I$sdkFwd" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$sdkFwd" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CC_SHELL_ESCAPED_FLAGS=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Compilar RustDJ com suporte ASIO
         run: cargo build --release --features asio

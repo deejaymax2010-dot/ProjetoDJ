@@ -55,6 +55,13 @@ if ($env:CPAL_ASIO_DIR) {
     }
 }
 
+if ($env:CPAL_ASIO_DIR) {
+    $sdkFwd = $env:CPAL_ASIO_DIR -replace '\\', '/'
+    $env:CC_SHELL_ESCAPED_FLAGS = "1"
+    $env:CXXFLAGS = "-I`"$sdkFwd`" $($env:CXXFLAGS)".Trim()
+    $env:BINDGEN_EXTRA_CLANG_ARGS = "-I`"$sdkFwd`" $($env:BINDGEN_EXTRA_CLANG_ARGS)".Trim()
+}
+
 Write-Host "Compilando rustdj.exe (--release --features asio)..." -ForegroundColor Cyan
 cargo build --release --features asio
 

@@ -1,0 +1,78 @@
+name: Publish Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (ex.: v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+        type: string
+      title:
+        description: 'Release title'
+        required: true
+        default: 'RustDJ v0.1.0 (Windows x64 + ASIO)'
+        type: string
+      run_id:
+        description: 'ID da execucao bem-sucedida do workflow Build Windows'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar artefato rustdj.exe do build Windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist_raw dist
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n rustdj-windows-x64-asio -D dist_raw
+          EXE_PATH="$(find dist_raw -type f -name 'rustdj.exe' | head -n 1)"
+          test -n "$EXE_PATH"
+          cp "$EXE_PATH" dist/rustdj.exe
+          (cd dist && zip -9 rustdj-windows-x64-asio.zip rustdj.exe)
+          ls -lh dist/
+
+      - name: Publicar GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > release_notes.md
+          ## RustDJ (Windows x64 + ASIO)
+
+          Executável portátil do **RustDJ** compilado nativamente para Windows 64-bit com suporte a drivers **ASIO** (e fallback WASAPI).
+
+          ### Como usar
+          1. Baixe **`rustdj.exe`** diretamente em **Assets** abaixo (ou baixe **`rustdj-windows-x64-asio.zip`** e extraia).
+          2. Coloque o `rustdj.exe` na sua pasta (ex.: `C:\Users\jailm\Documents\Gemini\ProjetoDJ`).
+          3. Clique duas vezes em `rustdj.exe` para abrir (se o Windows SmartScreen avisar por ser um aplicativo novo sem certificado assinado, clique em **Mais informações** → **Executar assim mesmo**).
+
+          ### Recursos incluídos
+          - **Pitch sem alterar timbre (Key Lock / Master Tempo)** + modo vinil opcional
+          - **BPM automático e manual** (tags ID3/Vorbis, análise em segundo plano com cache SQLite, Sync, Tap BPM, ×2/÷2)
+          - **Pesquisa instantânea** com filtros (não tocadas, tocadas, proximidade de BPM)
+          - **Marcação de músicas já tocadas** (`✓` verde, automático e manual, reset por sessão)
+          - **Playlists + Automix (Modo Auto)** com crossfade equal-power, sync opcional e M3U8
+          - **Reconhecimento de drivers ASIO** + WASAPI, seleção de taxa de amostragem, buffer e roteamento Master/Cue
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/rustdj.exe dist/rustdj-windows-x64-asio.zip --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file release_notes.md
+          else
+            gh release create "$TAG" dist/rustdj.exe dist/rustdj-windows-x64-asio.zip \
+              --repo "$GITHUB_REPOSITORY" \
+              --target main \
+              --title "$TITLE" \
+              --notes-file release_notes.md
+          fi

@@ -427,6 +427,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn path_breadcrumbs_builds_unix_segments() {
         let crumbs = path_breadcrumbs(Path::new("/home/dj/musicas"));
         assert_eq!(crumbs.len(), 4);
@@ -436,6 +437,21 @@ mod tests {
         assert_eq!(crumbs[2].0, "dj");
         assert_eq!(crumbs[3].0, "musicas");
         assert_eq!(crumbs[3].1, PathBuf::from("/home/dj/musicas"));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn path_breadcrumbs_builds_windows_segments() {
+        let crumbs = path_breadcrumbs(Path::new(r"C:\Users\jailm\Documents\Gemini\ProjetoDJ"));
+        assert_eq!(crumbs.len(), 6);
+        assert_eq!(crumbs[0].0, r"C:\");
+        assert_eq!(crumbs[0].1, PathBuf::from(r"C:\"));
+        assert_eq!(crumbs[1].0, "Users");
+        assert_eq!(crumbs[5].0, "ProjetoDJ");
+        assert_eq!(
+            crumbs[5].1,
+            PathBuf::from(r"C:\Users\jailm\Documents\Gemini\ProjetoDJ")
+        );
     }
 
     #[test]

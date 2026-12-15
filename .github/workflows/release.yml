@@ -58,6 +58,8 @@ jobs:
           3. Clique duas vezes em `rustdj.exe` para abrir (se o Windows SmartScreen avisar por ser um aplicativo novo sem certificado assinado, clique em **Mais informações** → **Executar assim mesmo**).
 
           ### Recursos incluídos
+          - **Visual escuro moderno (Obsidian Studio)** com fontes maiores e ajuste rápido `A-` / `A+` no topo
+          - **Acesso direto às pastas do HD** (unidades `C:`, `D:`, atalhos Músicas/Downloads, árvore expansível e carregamento direto para Deck A/B ou playlists)
           - **Pitch sem alterar timbre (Key Lock / Master Tempo)** + modo vinil opcional
           - **BPM automático e manual** (tags ID3/Vorbis, análise em segundo plano com cache SQLite, Sync, Tap BPM, ×2/÷2)
           - **Pesquisa instantânea** com filtros (não tocadas, tocadas, proximidade de BPM)

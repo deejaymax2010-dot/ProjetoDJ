@@ -1,6 +1,7 @@
 pub mod db;
+pub mod fs_browser;
 
-use crate::library::db::{LibraryDb, NewTrack};
+use crate::library::db::{LibraryDb, NewTrack, TrackRecord};
 use crossbeam_channel::Sender;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::{Accessor, ItemKey};
@@ -13,6 +14,18 @@ pub enum ScanProgress {
     Started { total_dirs: usize },
     ScannedFile { count: usize, current_file: String },
     Finished { imported: usize, failed: usize },
+}
+
+pub fn canonical_path_string(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+pub fn display_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
 pub fn is_supported_audio_ext(path: &Path) -> bool {
@@ -92,6 +105,46 @@ fn extract_metadata(path: &Path) -> (String, String, String, f64, Option<f64>) {
     (title, artist, album, duration_secs, bpm)
 }
 
+pub fn index_single_file(db: &LibraryDb, path: &Path) -> anyhow::Result<TrackRecord> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canonical.to_string_lossy().to_string();
+
+    if let Some(existing) = db.get_track_by_path(&path_str)? {
+        return Ok(existing);
+    }
+
+    let filename = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&path_str)
+        .to_string();
+
+    let file_mtime = std::fs::metadata(&canonical)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let (title, artist, album, duration_secs, bpm) = extract_metadata(&canonical);
+    let bpm_source = if bpm.is_some() { "tag" } else { "none" };
+
+    let id = db.upsert_track(&NewTrack {
+        path: &path_str,
+        filename: &filename,
+        title: &title,
+        artist: &artist,
+        album: &album,
+        duration_secs,
+        bpm,
+        bpm_source,
+        file_mtime,
+    })?;
+
+    db.get_track(id)?
+        .ok_or_else(|| anyhow::anyhow!("Faixa não encontrada após indexação"))
+}
+
 pub fn scan_folders_bg(
     db_path: PathBuf,
     folders: Vec<String>,
@@ -134,7 +187,7 @@ pub fn scan_folders_bg(
                     }
 
                     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                    let path_str = canonical.to_string_lossy().to_string();
+                    let path_str = canonical_path_string(&canonical);
                     let filename = canonical
                         .file_name()
                         .and_then(|s| s.to_str())

@@ -2,18 +2,33 @@ use crate::audio::AudioEngine;
 use crate::audio::deck::DeckShared;
 use crate::automix::AutomixState;
 use crate::ui::theme::{
-    AUTOMIX_PURPLE, BG_ELEVATED, BG_PANEL, BORDER_SUBTLE, DECK_A, DECK_B, TEXT_MUTED,
-    TEXT_PRIMARY, draw_vu_meter,
+    AUTOMIX_PURPLE, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DECK_A, DECK_B, TEXT_MUTED, TEXT_PRIMARY,
+    draw_vu_meter, scaled,
 };
 use egui::{Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, Ui, Vec2};
 
-fn eq_slider(ui: &mut Ui, label: &str, val: &mut f32, accent: Color32) -> bool {
+fn eq_slider(
+    ui: &mut Ui,
+    label: &str,
+    val: &mut f32,
+    accent: Color32,
+    font_scale: f32,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(Vec2::new(28.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new(label).small().color(TEXT_MUTED));
-        });
-        ui.spacing_mut().slider_width = 72.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(scaled(34.0, font_scale), scaled(20.0, font_scale)),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(label)
+                        .size(scaled(12.0, font_scale))
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+            },
+        );
+        ui.spacing_mut().slider_width = 74.0;
         let resp = ui.add(
             Slider::new(val, -24.0..=12.0)
                 .show_value(false)
@@ -26,21 +41,40 @@ fn eq_slider(ui: &mut Ui, label: &str, val: &mut f32, accent: Color32) -> bool {
             changed = true;
         }
         let col = if val.abs() < 0.1 { TEXT_MUTED } else { accent };
-        ui.label(RichText::new(format!("{:+.0}", *val)).small().monospace().color(col));
+        ui.label(
+            RichText::new(format!("{:+.0}", *val))
+                .size(scaled(12.0, font_scale))
+                .monospace()
+                .color(col),
+        );
     });
     changed
 }
 
-fn draw_channel_strip(ui: &mut Ui, title: &str, shared: &DeckShared, accent: Color32) {
+fn draw_channel_strip(
+    ui: &mut Ui,
+    title: &str,
+    shared: &DeckShared,
+    accent: Color32,
+    font_scale: f32,
+) {
     let (mut low, mut mid, mut high) = shared.eq_gains();
     let mut vol = shared.volume();
     let (peak_l, peak_r) = shared.peaks();
 
     ui.vertical_centered(|ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).small().strong().color(accent));
+            ui.label(
+                RichText::new(title)
+                    .size(scaled(13.0, font_scale))
+                    .strong()
+                    .color(accent),
+            );
             if ui
-                .add(Button::new(RichText::new("EQ 0").small()).min_size(Vec2::new(34.0, 16.0)))
+                .add(
+                    Button::new(RichText::new("EQ 0").size(scaled(11.5, font_scale)))
+                        .min_size(Vec2::new(38.0, scaled(20.0, font_scale))),
+                )
                 .on_hover_text("Resetar EQ para 0 dB")
                 .clicked()
             {
@@ -52,19 +86,24 @@ fn draw_channel_strip(ui: &mut Ui, title: &str, shared: &DeckShared, accent: Col
         });
 
         let mut eq_changed = false;
-        eq_changed |= eq_slider(ui, "AGD", &mut high, accent);
-        eq_changed |= eq_slider(ui, "MÉD", &mut mid, accent);
-        eq_changed |= eq_slider(ui, "GRV", &mut low, accent);
+        eq_changed |= eq_slider(ui, "AGD", &mut high, accent, font_scale);
+        eq_changed |= eq_slider(ui, "MÉD", &mut mid, accent, font_scale);
+        eq_changed |= eq_slider(ui, "GRV", &mut low, accent, font_scale);
         if eq_changed {
             shared.set_eq_gains(low, mid, high);
         }
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("VOL").small().color(TEXT_MUTED));
-                ui.spacing_mut().slider_width = 86.0;
+                ui.label(
+                    RichText::new("VOL")
+                        .size(scaled(12.0, font_scale))
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.spacing_mut().slider_width = scaled(92.0, font_scale);
                 let resp = ui.add(
                     Slider::new(&mut vol, 0.0..=1.2)
                         .vertical()
@@ -78,12 +117,17 @@ fn draw_channel_strip(ui: &mut Ui, title: &str, shared: &DeckShared, accent: Col
                     shared.set_volume(vol);
                 }
             });
-            draw_vu_meter(ui, peak_l, peak_r, 18.0, 96.0);
+            draw_vu_meter(ui, peak_l, peak_r, 20.0, scaled(102.0, font_scale));
         });
     });
 }
 
-pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &AutomixState) {
+pub fn draw_mixer_panel(
+    ui: &mut Ui,
+    audio: &AudioEngine,
+    automix_state: &AutomixState,
+    font_scale: f32,
+) {
     let mut master_vol = audio.mixer.master_vol();
     let mut cue_vol = audio.mixer.cue_vol();
     let mut crossfader = audio.mixer.crossfader();
@@ -92,22 +136,28 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
     Frame::new()
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(6.0)
-        .inner_margin(8.0)
+        .corner_radius(10.0)
+        .inner_margin(10.0)
         .show(ui, |ui| {
-            ui.set_min_width(300.0);
+            ui.set_min_width(scaled(324.0, font_scale.max(1.0)));
 
             // Master & Headphone Cue top controls
             Frame::new()
-                .fill(BG_ELEVATED)
-                .corner_radius(4.0)
-                .inner_margin(Vec2::new(8.0, 5.0))
+                .fill(BG_INPUT)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(8.0)
+                .inner_margin(Vec2::new(10.0, 6.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("MASTER").small().strong().color(TEXT_PRIMARY));
-                                ui.spacing_mut().slider_width = 115.0;
+                                ui.label(
+                                    RichText::new("MASTER")
+                                        .size(scaled(13.0, font_scale))
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.spacing_mut().slider_width = 116.0;
                                 if ui
                                     .add(
                                         Slider::new(&mut master_vol, 0.0..=1.25)
@@ -119,15 +169,23 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
                                     audio.mixer.set_master_vol(master_vol);
                                 }
                                 ui.label(
-                                    RichText::new(format!("{}%", (master_vol * 100.0).round() as i32))
-                                        .small()
-                                        .monospace()
-                                        .color(TEXT_MUTED),
+                                    RichText::new(format!(
+                                        "{}%",
+                                        (master_vol * 100.0).round() as i32
+                                    ))
+                                    .size(scaled(12.5, font_scale))
+                                    .monospace()
+                                    .color(TEXT_MUTED),
                                 );
                             });
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("FONE   ").small().strong().color(TEXT_MUTED));
-                                ui.spacing_mut().slider_width = 115.0;
+                                ui.label(
+                                    RichText::new("FONE   ")
+                                        .size(scaled(13.0, font_scale))
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.spacing_mut().slider_width = 116.0;
                                 if ui
                                     .add(
                                         Slider::new(&mut cue_vol, 0.0..=1.25)
@@ -140,7 +198,7 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
                                 }
                                 ui.label(
                                     RichText::new(format!("{}%", (cue_vol * 100.0).round() as i32))
-                                        .small()
+                                        .size(scaled(12.5, font_scale))
                                         .monospace()
                                         .color(TEXT_MUTED),
                                 );
@@ -148,7 +206,7 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
                         });
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            draw_vu_meter(ui, m_peak_l, m_peak_r, 18.0, 38.0);
+                            draw_vu_meter(ui, m_peak_l, m_peak_r, 20.0, scaled(44.0, font_scale));
                         });
                     });
                 });
@@ -157,23 +215,41 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
 
             // Dual Channel Strips A | B
             ui.columns(2, |cols| {
-                draw_channel_strip(&mut cols[0], "CANAL A", &audio.deck_a.shared, DECK_A);
-                draw_channel_strip(&mut cols[1], "CANAL B", &audio.deck_b.shared, DECK_B);
+                draw_channel_strip(
+                    &mut cols[0],
+                    "CANAL A",
+                    &audio.deck_a.shared,
+                    DECK_A,
+                    font_scale,
+                );
+                draw_channel_strip(
+                    &mut cols[1],
+                    "CANAL B",
+                    &audio.deck_b.shared,
+                    DECK_B,
+                    font_scale,
+                );
             });
 
             ui.add_space(6.0);
 
             // Crossfader
             Frame::new()
-                .fill(BG_ELEVATED)
-                .corner_radius(4.0)
-                .inner_margin(Vec2::new(8.0, 5.0))
+                .fill(BG_INPUT)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(8.0)
+                .inner_margin(Vec2::new(10.0, 6.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .add(
-                                Button::new(RichText::new("A").small().strong().color(DECK_A))
-                                    .min_size(Vec2::new(26.0, 20.0)),
+                                Button::new(
+                                    RichText::new("A")
+                                        .size(scaled(13.0, font_scale))
+                                        .strong()
+                                        .color(DECK_A),
+                                )
+                                .min_size(Vec2::new(28.0, scaled(24.0, font_scale))),
                             )
                             .clicked()
                         {
@@ -181,7 +257,7 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
                             crossfader = -1.0;
                         }
 
-                        let avail = (ui.available_width() - 78.0).max(100.0);
+                        let avail = (ui.available_width() - 90.0).max(100.0);
                         ui.spacing_mut().slider_width = avail;
                         let resp = ui.add(
                             Slider::new(&mut crossfader, -1.0..=1.0)
@@ -196,7 +272,12 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
                         }
 
                         if ui
-                            .add(Button::new(RichText::new("50%").small()).min_size(Vec2::new(34.0, 20.0)))
+                            .add(
+                                Button::new(
+                                    RichText::new("50%").size(scaled(12.0, font_scale)),
+                                )
+                                .min_size(Vec2::new(40.0, scaled(24.0, font_scale))),
+                            )
                             .clicked()
                         {
                             audio.mixer.set_crossfader(0.0);
@@ -204,8 +285,13 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
 
                         if ui
                             .add(
-                                Button::new(RichText::new("B").small().strong().color(DECK_B))
-                                    .min_size(Vec2::new(26.0, 20.0)),
+                                Button::new(
+                                    RichText::new("B")
+                                        .size(scaled(13.0, font_scale))
+                                        .strong()
+                                        .color(DECK_B),
+                                )
+                                .min_size(Vec2::new(28.0, scaled(24.0, font_scale))),
                             )
                             .clicked()
                         {
@@ -214,15 +300,20 @@ pub fn draw_mixer_panel(ui: &mut Ui, audio: &AudioEngine, automix_state: &Automi
                     });
 
                     if let AutomixState::Crossfading { progress, .. } = automix_state {
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                         ui.add(
                             egui::ProgressBar::new(progress.clamp(0.0, 1.0))
-                                .desired_height(6.0)
+                                .desired_height(7.0)
                                 .fill(AUTOMIX_PURPLE),
                         );
                     } else {
                         ui.centered_and_justified(|ui| {
-                            ui.label(RichText::new("CROSSFADER").small().color(Color32::from_rgb(120, 130, 145)));
+                            ui.label(
+                                RichText::new("CROSSFADER")
+                                    .size(scaled(11.5, font_scale))
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
                         });
                     }
                 });

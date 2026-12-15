@@ -1,10 +1,11 @@
 use crate::audio::deck::{DeckHandle, DeckId};
 use crate::library::db::TrackRecord;
 use crate::ui::theme::{
-    BG_ELEVATED, BG_PANEL, BORDER_SUBTLE, DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED,
-    TEXT_PRIMARY, WARN_RED, draw_waveform, format_time_tenths,
+    BG_ELEVATED, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
+    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, draw_pill, draw_waveform,
+    format_time_tenths, scaled,
 };
-use egui::{Align, Button, Color32, Frame, Layout, RichText, Stroke, Ui, Vec2};
+use egui::{Align, Button, Color32, Frame, Layout, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -44,6 +45,7 @@ pub fn draw_deck_panel(
     state: &mut DeckUiState,
     other_live_bpm: Option<f64>,
     automix_trigger_secs: Option<f32>,
+    font_scale: f32,
 ) -> Option<DeckUiAction> {
     let mut action = None;
     let accent = match deck.id {
@@ -64,43 +66,43 @@ pub fn draw_deck_panel(
     let rem_secs = shared.remaining_secs();
     let mut pfl = shared.pfl_cue.load(Ordering::Acquire);
 
-    Frame::new()
+    let border_col = if is_playing { accent } else { BORDER_SUBTLE };
+    let border_w = if is_playing { 1.4_f32 } else { 1.0_f32 };
+
+    let frame_resp = Frame::new()
         .fill(BG_PANEL)
-        .stroke(Stroke::new(1.0_f32, if is_playing { accent } else { BORDER_SUBTLE }))
-        .corner_radius(6.0)
-        .inner_margin(10.0)
+        .stroke(Stroke::new(border_w, border_col))
+        .corner_radius(10.0)
+        .inner_margin(12.0)
         .show(ui, |ui| {
-            // Top bar: Deck badge + Title/Artist + Time
+            // Top bar: Deck pill + Played badge + Track Title
             ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(accent)
-                    .corner_radius(4.0)
-                    .inner_margin(Vec2::new(7.0, 2.0))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(deck.id.label())
-                                .strong()
-                                .color(Color32::from_rgb(12, 15, 20)),
-                        );
-                    });
+                draw_pill(
+                    ui,
+                    deck.id.label(),
+                    DARK_TEXT_ON_ACCENT,
+                    accent,
+                    None,
+                    scaled(13.0, font_scale),
+                );
 
                 if state.loading {
-                    ui.label(RichText::new("Carregando...").color(accent).italics());
+                    ui.label(
+                        RichText::new("Carregando faixa...")
+                            .size(scaled(14.5, font_scale))
+                            .color(accent)
+                            .italics(),
+                    );
                 } else if let Some(track) = &state.track {
                     if track.played_in_session {
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(46, 204, 113, 35))
-                            .stroke(Stroke::new(1.0_f32, KEY_LOCK_GREEN))
-                            .corner_radius(4.0)
-                            .inner_margin(Vec2::new(5.0, 1.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("✓ TOCADA")
-                                        .small()
-                                        .strong()
-                                        .color(KEY_LOCK_GREEN),
-                                );
-                            });
+                        draw_pill(
+                            ui,
+                            "✓ TOCADA",
+                            KEY_LOCK_GREEN,
+                            Color32::from_rgba_unmultiplied(34, 229, 132, 30),
+                            Some(KEY_LOCK_GREEN),
+                            scaled(12.0, font_scale),
+                        );
                     }
 
                     let title_text = if track.artist.is_empty() {
@@ -112,21 +114,23 @@ pub fn draw_deck_panel(
                         egui::Label::new(
                             RichText::new(title_text)
                                 .strong()
-                                .size(14.0)
+                                .size(scaled(16.0, font_scale))
                                 .color(TEXT_PRIMARY),
                         )
                         .truncate(),
-                    );
+                    )
+                    .on_hover_text(&track.path);
                 } else {
                     ui.label(
                         RichText::new("Nenhuma faixa carregada")
+                            .size(scaled(14.5, font_scale))
                             .color(TEXT_MUTED)
                             .italics(),
                     );
                 }
             });
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             // Time + BPM readout row
             ui.horizontal(|ui| {
@@ -141,15 +145,19 @@ pub fn draw_deck_panel(
                         ui.label(
                             RichText::new(format_time_tenths(pos_secs))
                                 .monospace()
-                                .size(16.0)
+                                .size(scaled(18.5, font_scale))
                                 .strong()
                                 .color(accent),
                         );
-                        ui.label(RichText::new("/").color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new("/")
+                                .size(scaled(16.0, font_scale))
+                                .color(TEXT_MUTED),
+                        );
                         ui.label(
                             RichText::new(format!("-{}", format_time_tenths(rem_secs)))
                                 .monospace()
-                                .size(16.0)
+                                .size(scaled(18.5, font_scale))
                                 .strong()
                                 .color(rem_color),
                         );
@@ -157,7 +165,7 @@ pub fn draw_deck_panel(
                     if dur_secs > 0.0 {
                         ui.label(
                             RichText::new(format!("Total: {}", format_time_tenths(dur_secs)))
-                                .small()
+                                .size(scaled(12.5, font_scale))
                                 .color(TEXT_MUTED),
                         );
                     }
@@ -170,7 +178,10 @@ pub fn draw_deck_panel(
                     // ÷2 / ×2 / TAP / SYNC controls
                     if let (Some(track), Some(bpm_val)) = (&state.track, base_bpm) {
                         if ui
-                            .add(Button::new(RichText::new("×2").small()).min_size(Vec2::new(28.0, 22.0)))
+                            .add(
+                                Button::new(RichText::new("×2").size(scaled(13.0, font_scale)))
+                                    .min_size(Vec2::new(32.0, scaled(26.0, font_scale))),
+                            )
                             .on_hover_text("Dobrar BPM base")
                             .clicked()
                         {
@@ -181,7 +192,10 @@ pub fn draw_deck_panel(
                             });
                         }
                         if ui
-                            .add(Button::new(RichText::new("÷2").small()).min_size(Vec2::new(28.0, 22.0)))
+                            .add(
+                                Button::new(RichText::new("÷2").size(scaled(13.0, font_scale)))
+                                    .min_size(Vec2::new(32.0, scaled(26.0, font_scale))),
+                            )
                             .on_hover_text("Dividir BPM base por 2")
                             .clicked()
                         {
@@ -196,7 +210,8 @@ pub fn draw_deck_panel(
                     if ui
                         .add_enabled(
                             state.track.is_some(),
-                            Button::new(RichText::new("TAP").small()).min_size(Vec2::new(36.0, 22.0)),
+                            Button::new(RichText::new("TAP").size(scaled(13.0, font_scale)))
+                                .min_size(Vec2::new(44.0, scaled(26.0, font_scale))),
                         )
                         .on_hover_text("Clique no ritmo da batida (4+ toques) para definir o BPM")
                         .clicked()
@@ -234,9 +249,22 @@ pub fn draw_deck_panel(
                     if ui
                         .add_enabled(
                             can_sync,
-                            Button::new(RichText::new("SYNC").small().strong())
-                                .fill(if can_sync { Color32::from_rgb(44, 62, 80) } else { BG_ELEVATED })
-                                .min_size(Vec2::new(44.0, 22.0)),
+                            Button::new(
+                                RichText::new("SYNC")
+                                    .size(scaled(13.0, font_scale))
+                                    .strong()
+                                    .color(if can_sync {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if can_sync {
+                                Color32::from_rgb(32, 74, 102)
+                            } else {
+                                BG_ELEVATED
+                            })
+                            .min_size(Vec2::new(54.0, scaled(26.0, font_scale))),
                         )
                         .on_hover_text("Igualar BPM ao outro deck mantendo o timbre (Key Lock)")
                         .clicked()
@@ -246,10 +274,10 @@ pub fn draw_deck_panel(
 
                     // BPM Display box
                     Frame::new()
-                        .fill(BG_ELEVATED)
+                        .fill(BG_INPUT)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .corner_radius(4.0)
-                        .inner_margin(Vec2::new(8.0, 3.0))
+                        .corner_radius(8.0)
+                        .inner_margin(Vec2::new(10.0, 4.0))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 let bpm_str = live_bpm
@@ -258,20 +286,24 @@ pub fn draw_deck_panel(
                                 ui.label(
                                     RichText::new(bpm_str)
                                         .monospace()
-                                        .size(16.0)
+                                        .size(scaled(19.0, font_scale))
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 );
                                 let orig_str = base_bpm
                                     .map(|b| format!("Orig: {b:.1}"))
                                     .unwrap_or_else(|| "Sem BPM".to_string());
-                                ui.label(RichText::new(orig_str).small().color(TEXT_MUTED));
+                                ui.label(
+                                    RichText::new(orig_str)
+                                        .size(scaled(12.0, font_scale))
+                                        .color(TEXT_MUTED),
+                                );
                             });
                         });
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             // Interactive Waveform
             let progress = if total_frames > 0 {
@@ -300,27 +332,34 @@ pub fn draw_deck_panel(
                 &[]
             };
 
-            if let Some(seek_frac) =
-                draw_waveform(ui, peaks, progress, cue_prog, fade_zone, accent, 52.0)
-                && has_track
+            if let Some(seek_frac) = draw_waveform(
+                ui,
+                peaks,
+                progress,
+                cue_prog,
+                fade_zone,
+                accent,
+                scaled(60.0, font_scale),
+            ) && has_track
                 && total_frames > 0
             {
                 let target = (seek_frac as f64 * total_frames as f64).round() as u64;
                 deck.seek(target);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             // Transport row
+            let btn_h = scaled(34.0, font_scale);
             ui.horizontal(|ui| {
                 let play_label = if is_playing { "⏸ PAUSA" } else { "▶ PLAY" };
                 let play_fill = if is_playing {
                     accent
                 } else {
-                    Color32::from_rgb(42, 49, 60)
+                    Color32::from_rgb(35, 45, 62)
                 };
                 let play_text_col = if is_playing {
-                    Color32::from_rgb(12, 15, 20)
+                    DARK_TEXT_ON_ACCENT
                 } else {
                     TEXT_PRIMARY
                 };
@@ -328,9 +367,14 @@ pub fn draw_deck_panel(
                 if ui
                     .add_enabled(
                         has_track,
-                        Button::new(RichText::new(play_label).strong().color(play_text_col))
-                            .fill(play_fill)
-                            .min_size(Vec2::new(86.0, 30.0)),
+                        Button::new(
+                            RichText::new(play_label)
+                                .size(scaled(14.5, font_scale))
+                                .strong()
+                                .color(play_text_col),
+                        )
+                        .fill(play_fill)
+                        .min_size(Vec2::new(scaled(100.0, font_scale), btn_h)),
                     )
                     .clicked()
                 {
@@ -340,8 +384,8 @@ pub fn draw_deck_panel(
                 if ui
                     .add_enabled(
                         has_track,
-                        Button::new(RichText::new("CUE").strong())
-                            .min_size(Vec2::new(56.0, 30.0)),
+                        Button::new(RichText::new("CUE").size(scaled(14.0, font_scale)).strong())
+                            .min_size(Vec2::new(scaled(64.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Volta para o ponto CUE e pausa")
                     .clicked()
@@ -352,8 +396,8 @@ pub fn draw_deck_panel(
                 if ui
                     .add_enabled(
                         has_track,
-                        Button::new(RichText::new("SET CUE").small())
-                            .min_size(Vec2::new(64.0, 30.0)),
+                        Button::new(RichText::new("SET CUE").size(scaled(13.0, font_scale)))
+                            .min_size(Vec2::new(scaled(78.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Marca o ponto CUE na posição atual")
                     .clicked()
@@ -362,21 +406,23 @@ pub fn draw_deck_panel(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let pfl_fill = if pfl {
-                        accent
-                    } else {
-                        BG_ELEVATED
-                    };
+                    let pfl_fill = if pfl { accent } else { BG_ELEVATED };
                     let pfl_text = if pfl {
-                        Color32::from_rgb(12, 15, 20)
+                        DARK_TEXT_ON_ACCENT
                     } else {
                         TEXT_PRIMARY
                     };
+                    let pfl_label = if pfl { "● FONE" } else { "○ FONE" };
                     if ui
                         .add(
-                            Button::new(RichText::new("🎧 FONE").small().strong().color(pfl_text))
-                                .fill(pfl_fill)
-                                .min_size(Vec2::new(72.0, 28.0)),
+                            Button::new(
+                                RichText::new(pfl_label)
+                                    .size(scaled(13.5, font_scale))
+                                    .strong()
+                                    .color(pfl_text),
+                            )
+                            .fill(pfl_fill)
+                            .min_size(Vec2::new(scaled(84.0, font_scale), btn_h)),
                         )
                         .on_hover_text("Pré-escuta no fone de ouvido (PFL)")
                         .clicked()
@@ -387,37 +433,44 @@ pub fn draw_deck_panel(
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             // Pitch & Key Lock row
             Frame::new()
-                .fill(BG_ELEVATED)
+                .fill(BG_INPUT)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(4.0)
-                .inner_margin(Vec2::new(8.0, 6.0))
+                .corner_radius(8.0)
+                .inner_margin(Vec2::new(10.0, 8.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let kl_fill = if key_lock {
                             KEY_LOCK_GREEN
                         } else {
-                            Color32::from_rgb(55, 62, 74)
+                            BG_ELEVATED
                         };
                         let kl_text_col = if key_lock {
-                            Color32::from_rgb(10, 18, 12)
+                            DARK_TEXT_ON_ACCENT
                         } else {
-                            TEXT_MUTED
+                            TEXT_SECONDARY
                         };
                         let kl_label = if key_lock {
-                            "🔒 KEY LOCK ON (Timbre)"
+                            "✓ KEY LOCK ON • Timbre"
                         } else {
-                            "🔓 VINIL (Altera Timbre)"
+                            "VINIL • Altera Timbre"
                         };
                         if ui
                             .add(
-                                Button::new(RichText::new(kl_label).small().strong().color(kl_text_col))
-                                    .fill(kl_fill),
+                                Button::new(
+                                    RichText::new(kl_label)
+                                        .size(scaled(13.0, font_scale))
+                                        .strong()
+                                        .color(kl_text_col),
+                                )
+                                .fill(kl_fill),
                             )
-                            .on_hover_text("Mantém o tom/timbre original mesmo alterando o BPM/velocidade")
+                            .on_hover_text(
+                                "Mantém o tom/timbre original mesmo alterando o BPM/velocidade",
+                            )
                             .clicked()
                         {
                             deck.set_tempo(tempo_ratio, !key_lock);
@@ -425,7 +478,10 @@ pub fn draw_deck_panel(
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add(Button::new(RichText::new("0%").small()).min_size(Vec2::new(32.0, 20.0)))
+                                .add(
+                                    Button::new(RichText::new("0%").size(scaled(12.5, font_scale)))
+                                        .min_size(Vec2::new(36.0, scaled(24.0, font_scale))),
+                                )
                                 .on_hover_text("Resetar pitch para velocidade original")
                                 .clicked()
                             {
@@ -436,13 +492,19 @@ pub fn draw_deck_panel(
                             ui.label(
                                 RichText::new(format!("{pct:+.1}%"))
                                     .monospace()
+                                    .size(scaled(14.0, font_scale))
                                     .strong()
                                     .color(if pct.abs() < 0.05 { TEXT_MUTED } else { accent }),
                             );
 
                             let range_btn = format!("±{}%", state.pitch_range_pct as i32);
                             if ui
-                                .add(Button::new(RichText::new(range_btn).small()).min_size(Vec2::new(42.0, 20.0)))
+                                .add(
+                                    Button::new(
+                                        RichText::new(range_btn).size(scaled(12.5, font_scale)),
+                                    )
+                                    .min_size(Vec2::new(48.0, scaled(24.0, font_scale))),
+                                )
                                 .on_hover_text("Alternar alcance do Pitch (±8%, ±16%, ±50%)")
                                 .clicked()
                             {
@@ -474,6 +536,21 @@ pub fn draw_deck_panel(
                     }
                 });
         });
+
+    let card_rect = frame_resp.response.rect;
+    let stripe_col = if is_playing {
+        accent
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+    };
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            Pos2::new(card_rect.min.x + 12.0, card_rect.min.y + 1.0),
+            Pos2::new(card_rect.max.x - 12.0, card_rect.min.y + 4.0),
+        ),
+        1.5,
+        stripe_col,
+    );
 
     action
 }

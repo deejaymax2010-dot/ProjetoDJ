@@ -12,14 +12,15 @@ use crate::audio::dsp::equal_power_crossfade;
 use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
 use crate::config::{AppConfig, db_path};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
-use crate::library::{ScanProgress, scan_folders_bg};
+use crate::library::fs_browser::HdBrowserState;
+use crate::library::{ScanProgress, display_path_string, index_single_file, scan_folders_bg};
 use crate::ui::audio_settings::AudioSettingsModal;
 use crate::ui::browser_view::{BrowserAction, BrowserSelection, BrowserUiState, draw_browser_panel};
 use crate::ui::deck_view::{DeckUiAction, DeckUiState, draw_deck_panel};
 use crate::ui::mixer_view::draw_mixer_panel;
 use crate::ui::theme::{
-    AUTOMIX_PURPLE, BG_ELEVATED, BG_MAIN, BG_PANEL, BORDER_SUBTLE, DECK_A,
-    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED, apply_studio_theme,
+    AUTOMIX_PURPLE, BG_ELEVATED, BG_MAIN, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A,
+    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED, apply_studio_theme, draw_pill, scaled,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Align, Button, Color32, Frame, Layout, RichText, Stroke, Vec2};
@@ -47,6 +48,7 @@ pub struct RustDjApp {
     pending_autoplay_b: bool,
 
     browser_ui: BrowserUiState,
+    hd_browser: HdBrowserState,
     search_filter: SearchFilter,
     tracks_cache: Vec<TrackRecord>,
     total_counts: (usize, usize),
@@ -65,13 +67,27 @@ pub struct RustDjApp {
 
 impl RustDjApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_studio_theme(&cc.egui_ctx);
-
         let config = AppConfig::load();
+        apply_studio_theme(&cc.egui_ctx, config.ui_font_scale);
+
         let database_path = db_path();
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
         let audio = AudioEngine::start(&config.audio);
         let analyzer = AnalysisWorker::start(database_path.clone());
+
+        let initial_hd_dir = config
+            .last_hd_folder
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                config
+                    .music_folders
+                    .first()
+                    .map(|s| Path::new(s.as_str()))
+                    .filter(|p| p.is_dir())
+            });
+        let hd_browser = HdBrowserState::new(initial_hd_dir, &db);
 
         let (load_tx, load_rx) = unbounded();
         let audio_modal = AudioSettingsModal::new(&config.audio);
@@ -87,6 +103,7 @@ impl RustDjApp {
             pending_autoplay_a: false,
             pending_autoplay_b: false,
             browser_ui: BrowserUiState::default(),
+            hd_browser,
             search_filter: SearchFilter::default(),
             tracks_cache: Vec::new(),
             total_counts: (0, 0),
@@ -113,6 +130,15 @@ impl RustDjApp {
 
     fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_banner = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn save_last_hd_folder(&mut self) {
+        self.config.last_hd_folder = self
+            .hd_browser
+            .current_dir
+            .as_ref()
+            .map(|p| display_path_string(p));
+        let _ = self.config.save();
     }
 
     fn refresh_tracks(&mut self) {
@@ -147,6 +173,7 @@ impl RustDjApp {
     fn refresh_all_views(&mut self) {
         self.refresh_tracks();
         self.refresh_playlists();
+        self.hd_browser.sync_db_tracks(&self.db);
         // Sync played badge & BPM onto currently loaded decks
         for ui in [&mut self.deck_a_ui, &mut self.deck_b_ui] {
             if let Some(t) = &ui.track
@@ -526,8 +553,72 @@ impl RustDjApp {
                 BrowserAction::SelectLibrary | BrowserAction::SearchChanged => {
                     self.refresh_tracks();
                 }
+                BrowserAction::SelectHardDrive => {
+                    self.hd_browser.sync_db_tracks(&self.db);
+                }
                 BrowserAction::SelectPlaylist => {
                     self.refresh_playlists();
+                }
+                BrowserAction::HdNavigate(path) => {
+                    self.hd_browser.navigate_to(path, &self.db, true);
+                    self.save_last_hd_folder();
+                }
+                BrowserAction::HdGoUp => {
+                    self.hd_browser.go_up(&self.db);
+                    self.save_last_hd_folder();
+                }
+                BrowserAction::HdGoBack => {
+                    self.hd_browser.go_back(&self.db);
+                    self.save_last_hd_folder();
+                }
+                BrowserAction::HdRefresh => {
+                    self.hd_browser.refresh(&self.db);
+                }
+                BrowserAction::HdToggleExpand(path) => {
+                    self.hd_browser.toggle_expand(&path);
+                }
+                BrowserAction::HdImportCurrentFolder => {
+                    if let Some(dir) = self.hd_browser.current_dir.clone() {
+                        let s = display_path_string(&dir);
+                        if !self.config.music_folders.contains(&s) {
+                            self.config.music_folders.push(s.clone());
+                            let _ = self.config.save();
+                        }
+                        self.start_folder_scan(vec![s]);
+                    }
+                }
+                BrowserAction::HdLoadFile { deck, path } => {
+                    match index_single_file(&self.db, &path) {
+                        Ok(track) => {
+                            self.refresh_all_views();
+                            self.load_track_to_deck(deck, track, false);
+                        }
+                        Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
+                    }
+                }
+                BrowserAction::HdTogglePlayedFile { path } => {
+                    match index_single_file(&self.db, &path) {
+                        Ok(track) => {
+                            let next_state = !track.played_in_session;
+                            let _ = self.db.set_session_played(track.id, next_state);
+                            self.refresh_all_views();
+                        }
+                        Err(e) => self.set_banner(format!("Erro ao marcar faixa: {e}"), true),
+                    }
+                }
+                BrowserAction::HdAddFileToPlaylist { playlist_id, path } => {
+                    match index_single_file(&self.db, &path) {
+                        Ok(track) => {
+                            if self.db.add_to_playlist(playlist_id, track.id).is_ok() {
+                                self.refresh_all_views();
+                                self.set_banner(
+                                    format!("Adicionada à playlist: {}", track.title),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => self.set_banner(format!("Erro ao adicionar faixa: {e}"), true),
+                    }
                 }
                 BrowserAction::CreatePlaylist(name) => {
                     match self.db.create_playlist(&name) {
@@ -757,52 +848,66 @@ impl eframe::App for RustDjApp {
             self.status_banner = None;
         }
 
+        let font_scale = self.config.ui_font_scale.clamp(0.85, 1.35);
+
         // Top bar
         egui::TopBottomPanel::top("top_header")
             .frame(
                 Frame::new()
                     .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Vec2::new(10.0, 6.0)),
+                    .inner_margin(Vec2::new(12.0, 8.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    draw_pill(
+                        ui,
+                        "DJ",
+                        DARK_TEXT_ON_ACCENT,
+                        DECK_A,
+                        None,
+                        scaled(13.0, font_scale),
+                    );
                     ui.label(
-                        RichText::new("🎧 RustDJ")
-                            .size(17.0)
+                        RichText::new("RustDJ")
+                            .size(scaled(19.0, font_scale))
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("Leve • Key Lock • BPM • Automix • ASIO")
-                            .small()
+                        RichText::new("Key Lock • BPM • Automix • ASIO • HD")
+                            .size(scaled(12.5, font_scale))
                             .color(TEXT_MUTED),
                     );
 
                     if self.automix.is_active() {
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(171, 71, 188, 45))
-                            .stroke(Stroke::new(1.0_f32, AUTOMIX_PURPLE))
-                            .corner_radius(4.0)
-                            .inner_margin(Vec2::new(8.0, 2.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("AUTO: {}", self.automix.status_text()))
-                                        .small()
-                                        .strong()
-                                        .color(AUTOMIX_PURPLE),
-                                );
-                            });
+                        draw_pill(
+                            ui,
+                            &format!("AUTO: {}", self.automix.status_text()),
+                            AUTOMIX_PURPLE,
+                            Color32::from_rgba_unmultiplied(185, 104, 255, 38),
+                            Some(AUTOMIX_PURPLE),
+                            scaled(12.5, font_scale),
+                        );
                     }
 
                     if let Some((msg, is_err, _)) = &self.status_banner {
                         let col = if *is_err { WARN_RED } else { KEY_LOCK_GREEN };
-                        ui.label(RichText::new(msg).small().color(col));
+                        ui.label(
+                            RichText::new(msg)
+                                .size(scaled(13.0, font_scale))
+                                .strong()
+                                .color(col),
+                        );
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add(Button::new(RichText::new("⚙ Áudio / ASIO").small().strong()))
+                            .add(Button::new(
+                                RichText::new("⚙ Áudio / ASIO")
+                                    .size(scaled(13.0, font_scale))
+                                    .strong(),
+                            ))
                             .clicked()
                         {
                             self.audio_modal.open_with(&self.config.audio);
@@ -833,12 +938,74 @@ impl eframe::App for RustDjApp {
                         };
                         if ui
                             .add(
-                                Button::new(RichText::new(pill_txt).small().color(pill_col))
-                                    .fill(BG_ELEVATED),
+                                Button::new(
+                                    RichText::new(pill_txt)
+                                        .size(scaled(12.5, font_scale))
+                                        .color(pill_col),
+                                )
+                                .fill(BG_ELEVATED),
                             )
                             .clicked()
                         {
                             self.audio_modal.open_with(&self.config.audio);
+                        }
+
+                        // Font scale quick control: A- [100%] A+ (rendered right-to-left)
+                        let mut new_scale: Option<f32> = None;
+                        if ui
+                            .add_enabled(
+                                font_scale < 1.34,
+                                Button::new(
+                                    RichText::new("A+")
+                                        .size(scaled(13.0, font_scale))
+                                        .strong(),
+                                )
+                                .min_size(Vec2::new(32.0, 26.0)),
+                            )
+                            .on_hover_text("Aumentar tamanho das letras")
+                            .clicked()
+                        {
+                            new_scale = Some((font_scale + 0.08).clamp(0.85, 1.35));
+                        }
+
+                        let pct_label = format!("{}%", (font_scale * 100.0).round() as i32);
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(pct_label)
+                                        .size(scaled(12.0, font_scale))
+                                        .monospace()
+                                        .color(TEXT_MUTED),
+                                )
+                                .fill(BG_ELEVATED)
+                                .min_size(Vec2::new(44.0, 26.0)),
+                            )
+                            .on_hover_text("Clique para voltar ao tamanho padrão (100%)")
+                            .clicked()
+                        {
+                            new_scale = Some(1.0);
+                        }
+
+                        if ui
+                            .add_enabled(
+                                font_scale > 0.86,
+                                Button::new(
+                                    RichText::new("A-")
+                                        .size(scaled(12.5, font_scale))
+                                        .strong(),
+                                )
+                                .min_size(Vec2::new(32.0, 26.0)),
+                            )
+                            .on_hover_text("Diminuir tamanho das letras")
+                            .clicked()
+                        {
+                            new_scale = Some((font_scale - 0.08).clamp(0.85, 1.35));
+                        }
+
+                        if let Some(s) = new_scale {
+                            self.config.ui_font_scale = (s * 100.0).round() / 100.0;
+                            apply_studio_theme(ctx, self.config.ui_font_scale);
+                            let _ = self.config.save();
                         }
                     });
                 });
@@ -846,7 +1013,7 @@ impl eframe::App for RustDjApp {
 
         // Main central workspace
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_MAIN).inner_margin(8.0))
+            .frame(Frame::new().fill(BG_MAIN).inner_margin(10.0))
             .show(ctx, |ui| {
                 // Upper DJ Console: Deck A | Mixer | Deck B
                 let a_live = self
@@ -869,12 +1036,13 @@ impl eframe::App for RustDjApp {
                 };
 
                 let total_w = ui.available_width();
-                let mixer_w = 308.0;
-                let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(260.0);
+                let mixer_w = scaled(330.0, font_scale.max(1.0));
+                let console_h = scaled(286.0, font_scale.max(1.0));
+                let deck_w = ((total_w - mixer_w - 20.0) * 0.5).max(270.0);
 
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(deck_w, 250.0),
+                        Vec2::new(deck_w, console_h),
                         Layout::top_down(Align::Min),
                         |ui| {
                             if let Some(act) = draw_deck_panel(
@@ -883,6 +1051,7 @@ impl eframe::App for RustDjApp {
                                 &mut self.deck_a_ui,
                                 b_live,
                                 auto_trig,
+                                font_scale,
                             ) {
                                 self.handle_deck_action(DeckId::A, act);
                             }
@@ -890,15 +1059,15 @@ impl eframe::App for RustDjApp {
                     );
 
                     ui.allocate_ui_with_layout(
-                        Vec2::new(mixer_w, 250.0),
+                        Vec2::new(mixer_w, console_h),
                         Layout::top_down(Align::Center),
                         |ui| {
-                            draw_mixer_panel(ui, &self.audio, &self.automix.state);
+                            draw_mixer_panel(ui, &self.audio, &self.automix.state, font_scale);
                         },
                     );
 
                     ui.allocate_ui_with_layout(
-                        Vec2::new(deck_w, 250.0),
+                        Vec2::new(deck_w, console_h),
                         Layout::top_down(Align::Min),
                         |ui| {
                             if let Some(act) = draw_deck_panel(
@@ -907,6 +1076,7 @@ impl eframe::App for RustDjApp {
                                 &mut self.deck_b_ui,
                                 a_live,
                                 auto_trig,
+                                font_scale,
                             ) {
                                 self.handle_deck_action(DeckId::B, act);
                             }
@@ -914,23 +1084,26 @@ impl eframe::App for RustDjApp {
                     );
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                // Lower Browser: Library Search & Playlists + Automix
+                // Lower Browser: Library Search, HD Explorer & Playlists + Automix
                 let ref_bpm = self.reference_bpm_for_filter();
                 let pending_bpm = self.analyzer.pending_count();
                 let browser_actions = draw_browser_panel(
                     ui,
                     &mut self.browser_ui,
+                    &mut self.hd_browser,
                     &mut self.search_filter,
                     &self.tracks_cache,
                     self.total_counts,
                     &self.playlists_cache,
                     &self.playlist_entries_cache,
+                    &self.config.music_folders,
                     &self.automix,
                     &mut self.config.automix,
                     ref_bpm,
                     pending_bpm,
+                    font_scale,
                 );
                 self.handle_browser_actions(browser_actions);
             });

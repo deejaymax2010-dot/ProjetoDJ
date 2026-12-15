@@ -91,12 +91,20 @@ impl Default for AutomixConfig {
     }
 }
 
+fn default_ui_font_scale() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub audio: AudioConfig,
     pub automix: AutomixConfig,
     pub played_threshold_secs: f32,
     pub music_folders: Vec<String>,
+    #[serde(default = "default_ui_font_scale")]
+    pub ui_font_scale: f32,
+    #[serde(default)]
+    pub last_hd_folder: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -106,6 +114,8 @@ impl Default for AppConfig {
             automix: AutomixConfig::default(),
             played_threshold_secs: 20.0,
             music_folders: Vec::new(),
+            ui_font_scale: default_ui_font_scale(),
+            last_hd_folder: None,
         }
     }
 }
@@ -151,5 +161,37 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self)?;
         fs::write(path, json)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_json_uses_new_defaults() {
+        let legacy_json = r#"{
+            "audio": {
+                "preferred_host": "ASIO",
+                "device_id": null,
+                "sample_rate": 48000,
+                "buffer_size": 256,
+                "routing": { "StereoMaster": { "left": 0, "right": 1 } }
+            },
+            "automix": {
+                "crossfade_secs": 6.0,
+                "trigger_remaining_secs": 7.0,
+                "sync_bpm": true,
+                "skip_played": true,
+                "loop_playlist": false
+            },
+            "played_threshold_secs": 20.0,
+            "music_folders": ["C:\\Musicas"]
+        }"#;
+
+        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy json");
+        assert!((cfg.ui_font_scale - 1.0).abs() < f32::EPSILON);
+        assert!(cfg.last_hd_folder.is_none());
+        assert_eq!(cfg.music_folders, vec!["C:\\Musicas"]);
     }
 }

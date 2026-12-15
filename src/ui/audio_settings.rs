@@ -2,9 +2,9 @@ use crate::audio::AudioEngine;
 use crate::audio::devices::asio_compiled_in;
 use crate::config::{AudioConfig, ChannelRouting};
 use crate::ui::theme::{
-    BG_ELEVATED, DECK_A, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED,
+    BG_INPUT, DARK_TEXT_ON_ACCENT, DECK_A, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED,
 };
-use egui::{Align, Button, Color32, Frame, Layout, RichText, Stroke, Vec2};
+use egui::{Align, Button, Frame, Layout, RichText, Stroke, Vec2};
 use std::collections::BTreeSet;
 
 pub struct AudioSettingsModal {
@@ -41,11 +41,11 @@ impl AudioSettingsModal {
             .open(&mut keep_open)
             .resizable(false)
             .collapsible(false)
-            .default_width(470.0)
+            .default_width(540.0)
             .show(ctx, |ui| {
                 // Active status banner
                 Frame::new()
-                    .fill(BG_ELEVATED)
+                    .fill(BG_INPUT)
                     .stroke(Stroke::new(
                         1.0_f32,
                         if audio.status.active {
@@ -58,10 +58,10 @@ impl AudioSettingsModal {
                             WARN_RED
                         },
                     ))
-                    .corner_radius(4.0)
-                    .inner_margin(8.0)
+                    .corner_radius(8.0)
+                    .inner_margin(10.0)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if audio.status.active {
                                 let badge = if audio.status.is_asio {
                                     "ASIO ATIVO"
@@ -83,23 +83,22 @@ impl AudioSettingsModal {
                                         audio.status.latency_ms,
                                         audio.status.channels
                                     ))
-                                    .small()
                                     .color(TEXT_PRIMARY),
                                 );
                             } else {
                                 ui.label(RichText::new("ÁUDIO OFFLINE").strong().color(WARN_RED));
                                 if let Some(err) = &audio.status.error_message {
-                                    ui.label(RichText::new(err).small().color(TEXT_MUTED));
+                                    ui.label(RichText::new(err).color(TEXT_MUTED));
                                 }
                             }
                         });
                     });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
                     if ui
-                        .button("🔄 Atualizar Drivers (Rescan)")
+                        .button("↻ Atualizar Drivers (Rescan)")
                         .on_hover_text("Procura placas de som e drivers ASIO conectados")
                         .clicked()
                     {
@@ -113,7 +112,7 @@ impl AudioSettingsModal {
                     } else {
                         "Modo Linux/macOS (ASIO ativo no build Windows)".to_string()
                     };
-                    ui.label(RichText::new(info).small().color(TEXT_MUTED));
+                    ui.label(RichText::new(info).color(TEXT_MUTED));
                 });
 
                 ui.add_space(6.0);
@@ -303,28 +302,27 @@ impl AudioSettingsModal {
                         });
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(
                         "Dica: no Windows, use o driver ASIO nativo da sua interface ou ASIO4ALL \
                          para menor latência. Com interfaces de 4+ saídas, selecione Multicanal ASIO \
                          para ter Master (1/2) e Fone (3/4) separados.",
                     )
-                    .small()
                     .color(TEXT_MUTED),
                 );
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
                             Button::new(
                                 RichText::new("Aplicar e Salvar")
                                     .strong()
-                                    .color(Color32::from_rgb(12, 15, 20)),
+                                    .color(DARK_TEXT_ON_ACCENT),
                             )
                             .fill(KEY_LOCK_GREEN)
-                            .min_size(Vec2::new(120.0, 26.0)),
+                            .min_size(Vec2::new(140.0, 30.0)),
                         )
                         .clicked()
                     {
@@ -332,7 +330,10 @@ impl AudioSettingsModal {
                         applied = Some(self.draft.clone());
                         close_modal = true;
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if ui
+                        .add(Button::new("Cancelar").min_size(Vec2::new(90.0, 30.0)))
+                        .clicked()
+                    {
                         close_modal = true;
                     }
                 });

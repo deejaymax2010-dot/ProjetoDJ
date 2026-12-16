@@ -95,6 +95,40 @@ fn default_ui_font_scale() -> f32 {
     1.0
 }
 
+fn default_vh_pad_gain() -> f32 {
+    1.0
+}
+
+fn default_vh_volume() -> f32 {
+    1.0
+}
+
+fn default_vh_auto_duck() -> bool {
+    true
+}
+
+fn default_lufs_target() -> f32 {
+    -14.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VhPadConfig {
+    pub label: String,
+    pub path: Option<String>,
+    #[serde(default = "default_vh_pad_gain")]
+    pub gain: f32,
+}
+
+pub fn default_vh_pads() -> Vec<VhPadConfig> {
+    (1..=8)
+        .map(|idx| VhPadConfig {
+            label: format!("VH {idx}"),
+            path: None,
+            gain: 1.0,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub audio: AudioConfig,
@@ -107,6 +141,16 @@ pub struct AppConfig {
     pub last_hd_folder: Option<String>,
     #[serde(default)]
     pub cache_dir: Option<String>,
+    #[serde(default = "default_vh_pads")]
+    pub vh_pads: Vec<VhPadConfig>,
+    #[serde(default = "default_vh_volume")]
+    pub vh_volume: f32,
+    #[serde(default = "default_vh_auto_duck")]
+    pub vh_auto_duck: bool,
+    #[serde(default)]
+    pub auto_lufs_normalize: bool,
+    #[serde(default = "default_lufs_target")]
+    pub lufs_target: f32,
 }
 
 impl Default for AppConfig {
@@ -119,6 +163,11 @@ impl Default for AppConfig {
             ui_font_scale: default_ui_font_scale(),
             last_hd_folder: None,
             cache_dir: None,
+            vh_pads: default_vh_pads(),
+            vh_volume: default_vh_volume(),
+            vh_auto_duck: default_vh_auto_duck(),
+            auto_lufs_normalize: false,
+            lufs_target: default_lufs_target(),
         }
     }
 }

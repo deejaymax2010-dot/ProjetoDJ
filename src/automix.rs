@@ -505,6 +505,12 @@ mod tests {
                 last_played_at: None,
                 file_mtime: 0,
                 played_in_session: played,
+                saved_pitch_semitones: None,
+                saved_formant_semitones: None,
+                saved_formant_auto: true,
+                quality_rating: 0,
+                stage_note: String::new(),
+                lufs_integrated: None,
             },
         }
     }

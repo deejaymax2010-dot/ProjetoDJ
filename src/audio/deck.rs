@@ -59,6 +59,8 @@ pub struct DeckShared {
     pub peak_r_bits: AtomicU32,
     pub track_finished: AtomicBool,
     pub has_track: AtomicBool,
+    pub fade_out_active: AtomicBool,
+    pub lufs_gain_bits: AtomicU32,
 }
 
 impl DeckShared {
@@ -84,7 +86,30 @@ impl DeckShared {
             peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
             track_finished: AtomicBool::new(false),
             has_track: AtomicBool::new(false),
+            fade_out_active: AtomicBool::new(false),
+            lufs_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
         }
+    }
+
+    #[inline]
+    pub fn lufs_gain(&self) -> f32 {
+        f32::from_bits(self.lufs_gain_bits.load(Ordering::Relaxed)).clamp(0.2, 3.0)
+    }
+
+    #[inline]
+    pub fn set_lufs_gain(&self, gain: f32) {
+        self.lufs_gain_bits
+            .store(gain.clamp(0.2, 3.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn trigger_fade_out(&self) {
+        if self.playing.load(Ordering::Acquire) {
+            self.fade_out_active.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn cancel_fade_out(&self) {
+        self.fade_out_active.store(false, Ordering::Release);
     }
 
     #[inline]

@@ -5,15 +5,18 @@ pub mod dsp;
 pub mod formant;
 
 use crate::audio::deck::{AudioFrame, DeckHandle, DeckId, DeckShared};
+use crate::audio::decode::TrackAudio;
 use crate::audio::devices::{
     ActiveAudioStatus, AudioDeviceInfo, enumerate_audio_devices, open_output_stream,
 };
-use crate::audio::dsp::{ThreeBandEq, equal_power_crossfade, soft_limit};
+use crate::audio::dsp::{LiveLufsMeter, ThreeBandEq, equal_power_crossfade, soft_limit};
 use crate::config::{AudioConfig, ChannelRouting};
 use cpal::Stream;
 use rtrb::Consumer;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub const VH_PAD_COUNT: usize = 8;
 
 pub struct MixerShared {
     pub crossfader_bits: AtomicU32,
@@ -21,11 +24,23 @@ pub struct MixerShared {
     pub cue_vol_bits: AtomicU32,
     pub master_peak_l_bits: AtomicU32,
     pub master_peak_r_bits: AtomicU32,
+    pub master_lufs_momentary_bits: AtomicU32,
+    pub master_lufs_short_bits: AtomicU32,
     pub routing_mode: AtomicU8,
     pub master_ch_l: AtomicU8,
     pub master_ch_r: AtomicU8,
     pub cue_ch_l: AtomicU8,
     pub cue_ch_r: AtomicU8,
+    // Independent Audio Preview controls
+    pub preview_playing: AtomicBool,
+    pub preview_vol_bits: AtomicU32,
+    pub preview_pos_frames: AtomicU64,
+    pub preview_total_frames: AtomicU64,
+    pub preview_sr: AtomicU32,
+    // VH / Carimbo Sampler controls
+    pub vh_vol_bits: AtomicU32,
+    pub vh_auto_duck: AtomicBool,
+    pub vh_active_mask: AtomicU8,
 }
 
 impl MixerShared {
@@ -36,11 +51,21 @@ impl MixerShared {
             cue_vol_bits: AtomicU32::new(0.85_f32.to_bits()),
             master_peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             master_peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
+            master_lufs_momentary_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            master_lufs_short_bits: AtomicU32::new((-60.0_f32).to_bits()),
             routing_mode: AtomicU8::new(0),
             master_ch_l: AtomicU8::new(0),
             master_ch_r: AtomicU8::new(1),
             cue_ch_l: AtomicU8::new(2),
             cue_ch_r: AtomicU8::new(3),
+            preview_playing: AtomicBool::new(false),
+            preview_vol_bits: AtomicU32::new(0.90_f32.to_bits()),
+            preview_pos_frames: AtomicU64::new(0),
+            preview_total_frames: AtomicU64::new(0),
+            preview_sr: AtomicU32::new(44_100),
+            vh_vol_bits: AtomicU32::new(1.0_f32.to_bits()),
+            vh_auto_duck: AtomicBool::new(true),
+            vh_active_mask: AtomicU8::new(0),
         };
         s.apply_routing(routing);
         s
@@ -111,11 +136,49 @@ impl MixerShared {
     }
 
     #[inline]
+    pub fn preview_vol(&self) -> f32 {
+        f32::from_bits(self.preview_vol_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5)
+    }
+
+    #[inline]
+    pub fn set_preview_vol(&self, vol: f32) {
+        self.preview_vol_bits
+            .store(vol.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn vh_vol(&self) -> f32 {
+        f32::from_bits(self.vh_vol_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5)
+    }
+
+    #[inline]
+    pub fn set_vh_vol(&self, vol: f32) {
+        self.vh_vol_bits
+            .store(vol.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn master_peaks(&self) -> (f32, f32) {
         (
             f32::from_bits(self.master_peak_l_bits.load(Ordering::Relaxed)),
             f32::from_bits(self.master_peak_r_bits.load(Ordering::Relaxed)),
         )
+    }
+
+    #[inline]
+    pub fn master_lufs(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.master_lufs_momentary_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.master_lufs_short_bits.load(Ordering::Relaxed)),
+        )
+    }
+
+    #[inline]
+    pub fn is_vh_playing(&self, index: usize) -> bool {
+        if index >= VH_PAD_COUNT {
+            return false;
+        }
+        (self.vh_active_mask.load(Ordering::Relaxed) & (1u8 << index)) != 0
     }
 }
 
@@ -124,6 +187,7 @@ struct DeckAudioSlot {
     cons: Consumer<AudioFrame>,
     eq: ThreeBandEq,
     ramp: f32,
+    fade_gain: f32,
     peak_l: f32,
     peak_r: f32,
 }
@@ -135,6 +199,7 @@ impl DeckAudioSlot {
             cons,
             eq: ThreeBandEq::new(sample_rate),
             ramp: 0.0,
+            fade_gain: 1.0,
             peak_l: 0.0,
             peak_r: 0.0,
         }
@@ -162,7 +227,21 @@ impl DeckAudioSlot {
         let current_epoch = self.shared.epoch.load(Ordering::Acquire);
         self.drain_stale_epochs(current_epoch);
 
-        let is_playing = self.shared.playing.load(Ordering::Acquire);
+        let mut is_playing = self.shared.playing.load(Ordering::Acquire);
+        let fade_out = self.shared.fade_out_active.load(Ordering::Acquire);
+        if is_playing && fade_out {
+            let step = 1.0 / (3.0 * sample_rate.max(8_000) as f32);
+            self.fade_gain = (self.fade_gain - step).max(0.0);
+            if self.fade_gain <= 0.0001 {
+                self.fade_gain = 1.0;
+                self.shared.playing.store(false, Ordering::Release);
+                self.shared.fade_out_active.store(false, Ordering::Release);
+                is_playing = false;
+            }
+        } else if !fade_out && self.fade_gain < 1.0 {
+            self.fade_gain = (self.fade_gain + 1.0 / 256.0).min(1.0);
+        }
+
         let mut raw_l = 0.0f32;
         let mut raw_r = 0.0f32;
 
@@ -185,7 +264,7 @@ impl DeckAudioSlot {
             self.ramp = (self.ramp - step).max(0.0);
         }
 
-        let vol = self.shared.volume() * self.ramp;
+        let vol = self.shared.volume() * self.shared.lufs_gain() * self.ramp * self.fade_gain;
         let (el, er) = self.eq.process_frame(raw_l, raw_r);
         let out_l = el * vol;
         let out_r = er * vol;
@@ -208,9 +287,144 @@ impl DeckAudioSlot {
     }
 }
 
+#[inline]
+fn sample_track_linear(audio: &TrackAudio, pos_f: f64) -> (f32, f32) {
+    let total = audio.total_frames();
+    if total == 0 || pos_f < 0.0 {
+        return (0.0, 0.0);
+    }
+    let idx = pos_f.floor() as usize;
+    if idx >= total {
+        return (0.0, 0.0);
+    }
+    let frac = (pos_f - idx as f64) as f32;
+    let next_idx = (idx + 1).min(total - 1);
+    let inv = 1.0_f32 / 32768.0_f32;
+    let l0 = audio.samples_i16[idx * 2] as f32 * inv;
+    let r0 = audio.samples_i16[idx * 2 + 1] as f32 * inv;
+    let l1 = audio.samples_i16[next_idx * 2] as f32 * inv;
+    let r1 = audio.samples_i16[next_idx * 2 + 1] as f32 * inv;
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+}
+
+struct PreviewSlot {
+    audio: Option<Arc<TrackAudio>>,
+    pos: f64,
+}
+
+impl PreviewSlot {
+    fn new() -> Self {
+        Self {
+            audio: None,
+            pos: 0.0,
+        }
+    }
+
+    #[inline]
+    fn next_frame(&mut self, output_sr: u32, mixer: &MixerShared) -> (f32, f32) {
+        if !mixer.preview_playing.load(Ordering::Relaxed) {
+            return (0.0, 0.0);
+        }
+        let Some(audio) = &self.audio else {
+            mixer.preview_playing.store(false, Ordering::Relaxed);
+            return (0.0, 0.0);
+        };
+        let total = audio.total_frames();
+        if total == 0 || self.pos >= total as f64 {
+            self.pos = 0.0;
+            mixer.preview_pos_frames.store(0, Ordering::Relaxed);
+            mixer.preview_playing.store(false, Ordering::Relaxed);
+            return (0.0, 0.0);
+        }
+        let (l, r) = sample_track_linear(audio, self.pos);
+        let step = (audio.sample_rate.max(8_000) as f64) / (output_sr.max(8_000) as f64);
+        self.pos += step;
+        mixer
+            .preview_pos_frames
+            .store(self.pos as u64, Ordering::Relaxed);
+        let vol = mixer.preview_vol();
+        (l * vol, r * vol)
+    }
+}
+
+struct VhPadSlot {
+    audio: Option<Arc<TrackAudio>>,
+    pos: Option<f64>,
+    gain: f32,
+}
+
+impl Default for VhPadSlot {
+    fn default() -> Self {
+        Self {
+            audio: None,
+            pos: None,
+            gain: 1.0,
+        }
+    }
+}
+
+struct VhSamplerState {
+    pads: [VhPadSlot; VH_PAD_COUNT],
+    duck_gain: f32,
+}
+
+impl VhSamplerState {
+    fn new() -> Self {
+        Self {
+            pads: std::array::from_fn(|_| VhPadSlot::default()),
+            duck_gain: 1.0,
+        }
+    }
+
+    #[inline]
+    fn next_frame(&mut self, output_sr: u32, mixer: &MixerShared) -> (f32, f32, f32) {
+        let mut sum_l = 0.0f32;
+        let mut sum_r = 0.0f32;
+        let mut mask = 0u8;
+        let sr_out = output_sr.max(8_000) as f64;
+
+        for (i, pad) in self.pads.iter_mut().enumerate() {
+            if let (Some(audio), Some(pos)) = (&pad.audio, &mut pad.pos) {
+                let total = audio.total_frames();
+                if total > 0 && *pos < total as f64 {
+                    let (l, r) = sample_track_linear(audio, *pos);
+                    sum_l += l * pad.gain;
+                    sum_r += r * pad.gain;
+                    let step = (audio.sample_rate.max(8_000) as f64) / sr_out;
+                    *pos += step;
+                    mask |= 1u8 << i;
+                } else {
+                    pad.pos = None;
+                }
+            }
+        }
+
+        mixer.vh_active_mask.store(mask, Ordering::Relaxed);
+
+        let any_active = mask != 0;
+        let target_duck = if any_active && mixer.vh_auto_duck.load(Ordering::Relaxed) {
+            0.56 // ~-5 dB gentle ducking so carimbo/vinheta cuts cleanly
+        } else {
+            1.0
+        };
+        let coeff = if target_duck < self.duck_gain {
+            1.0 / (0.04 * sr_out as f32) // fast 40ms attack
+        } else {
+            1.0 / (0.35 * sr_out as f32) // smooth 350ms release
+        };
+        self.duck_gain += (target_duck - self.duck_gain) * coeff.min(1.0);
+
+        let vh_vol = mixer.vh_vol();
+        (sum_l * vh_vol, sum_r * vh_vol, self.duck_gain)
+    }
+}
+
 struct CallbackState {
     deck_a: DeckAudioSlot,
     deck_b: DeckAudioSlot,
+    preview: PreviewSlot,
+    vh: VhSamplerState,
+    lufs_meter: LiveLufsMeter,
     mixer: Arc<MixerShared>,
     master_peak_l: f32,
     master_peak_r: f32,
@@ -221,6 +435,7 @@ impl CallbackState {
         if channels == 0 {
             return;
         }
+        self.lufs_meter.set_sample_rate(sample_rate);
         let crossfader = self.mixer.crossfader();
         let (gain_a, gain_b) = equal_power_crossfade(crossfader);
         let master_vol = self.mixer.master_vol();
@@ -235,33 +450,43 @@ impl CallbackState {
         for frame in output.chunks_exact_mut(channels) {
             let (al, ar, pfl_a) = self.deck_a.next_processed_frame(sample_rate);
             let (bl, br, pfl_b) = self.deck_b.next_processed_frame(sample_rate);
+            let (vhl, vhr, duck_gain) = self.vh.next_frame(sample_rate, &self.mixer);
+            let (prl, prr) = self.preview.next_frame(sample_rate, &self.mixer);
 
-            let ml = soft_limit((al * gain_a + bl * gain_b) * master_vol);
-            let mr = soft_limit((ar * gain_a + br * gain_b) * master_vol);
+            let decks_l = (al * gain_a + bl * gain_b) * duck_gain;
+            let decks_r = (ar * gain_a + br * gain_b) * duck_gain;
 
-            self.master_peak_l = (self.master_peak_l * 0.9992).max(ml.abs());
-            self.master_peak_r = (self.master_peak_r * 0.9992).max(mr.abs());
+            let ml_main = soft_limit((decks_l + vhl) * master_vol);
+            let mr_main = soft_limit((decks_r + vhr) * master_vol);
 
-            let cl_raw = (if pfl_a { al } else { 0.0 } + if pfl_b { bl } else { 0.0 }) * cue_vol;
-            let cr_raw = (if pfl_a { ar } else { 0.0 } + if pfl_b { br } else { 0.0 }) * cue_vol;
+            self.master_peak_l = (self.master_peak_l * 0.9992).max(ml_main.abs());
+            self.master_peak_r = (self.master_peak_r * 0.9992).max(mr_main.abs());
+            self.lufs_meter.process_frame(ml_main, mr_main);
+
+            let cl_raw =
+                (if pfl_a { al } else { 0.0 } + if pfl_b { bl } else { 0.0 }) * cue_vol + prl;
+            let cr_raw =
+                (if pfl_a { ar } else { 0.0 } + if pfl_b { br } else { 0.0 }) * cue_vol + prr;
             let cl = soft_limit(cl_raw);
             let cr = soft_limit(cr_raw);
 
             match routing_mode {
-                // MultiChannel Master + Cue
+                // MultiChannel Master + Cue (Preview goes strictly to Cue/Headphones)
                 1 if channels >= 4 => {
-                    frame[m_l_ch] = ml;
-                    frame[m_r_ch] = mr;
+                    frame[m_l_ch] = ml_main;
+                    frame[m_r_ch] = mr_main;
                     frame[c_l_ch] = cl;
                     frame[c_r_ch] = cr;
                 }
-                // Split Mono Master / Cue
+                // Split Mono Master / Cue (Preview goes strictly to Cue channel)
                 2 if channels >= 2 => {
-                    frame[m_l_ch] = soft_limit((ml + mr) * 0.5);
+                    frame[m_l_ch] = soft_limit((ml_main + mr_main) * 0.5);
                     frame[c_l_ch] = soft_limit((cl + cr) * 0.5);
                 }
-                // Stereo Master (default)
+                // Stereo Master (2ch fallback: mix preview softly so user can still audition)
                 _ => {
+                    let ml = soft_limit(ml_main + prl);
+                    let mr = soft_limit(mr_main + prr);
                     if channels == 1 {
                         frame[0] = soft_limit((ml + mr) * 0.5);
                     } else if m_l_ch == m_r_ch {
@@ -283,6 +508,12 @@ impl CallbackState {
         self.mixer
             .master_peak_r_bits
             .store(self.master_peak_r.to_bits(), Ordering::Relaxed);
+        self.mixer
+            .master_lufs_momentary_bits
+            .store(self.lufs_meter.momentary_lufs().to_bits(), Ordering::Relaxed);
+        self.mixer
+            .master_lufs_short_bits
+            .store(self.lufs_meter.short_term_lufs().to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -291,7 +522,7 @@ pub struct AudioEngine {
     pub deck_b: DeckHandle,
     pub mixer: Arc<MixerShared>,
     cb_state: Arc<Mutex<CallbackState>>,
-    stream_failed: Arc<std::sync::atomic::AtomicBool>,
+    stream_failed: Arc<AtomicBool>,
     stream: Option<Stream>,
     pub status: ActiveAudioStatus,
     pub cached_devices: Vec<AudioDeviceInfo>,
@@ -308,6 +539,9 @@ impl AudioEngine {
         let cb_state = Arc::new(Mutex::new(CallbackState {
             deck_a: DeckAudioSlot::new(Arc::clone(&deck_a.shared), cons_a, initial_sr),
             deck_b: DeckAudioSlot::new(Arc::clone(&deck_b.shared), cons_b, initial_sr),
+            preview: PreviewSlot::new(),
+            vh: VhSamplerState::new(),
+            lufs_meter: LiveLufsMeter::new(initial_sr),
             mixer: Arc::clone(&mixer),
             master_peak_l: 0.0,
             master_peak_r: 0.0,
@@ -318,13 +552,95 @@ impl AudioEngine {
             deck_b,
             mixer,
             cb_state,
-            stream_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stream_failed: Arc::new(AtomicBool::new(false)),
             stream: None,
             status: ActiveAudioStatus::default(),
             cached_devices,
         };
         engine.reconfigure(cfg);
         engine
+    }
+
+    pub fn load_preview(&self, audio: Arc<TrackAudio>, autoplay: bool) {
+        let total = audio.total_frames() as u64;
+        let sr = audio.sample_rate;
+        if let Ok(mut st) = self.cb_state.lock() {
+            st.preview.audio = Some(audio);
+            st.preview.pos = 0.0;
+        }
+        self.mixer.preview_total_frames.store(total, Ordering::Release);
+        self.mixer.preview_sr.store(sr, Ordering::Release);
+        self.mixer.preview_pos_frames.store(0, Ordering::Release);
+        self.mixer.preview_playing.store(autoplay, Ordering::Release);
+    }
+
+    pub fn seek_preview_fraction(&self, frac: f32) {
+        let total = self.mixer.preview_total_frames.load(Ordering::Acquire);
+        let target = ((total as f64) * (frac.clamp(0.0, 1.0) as f64)) as u64;
+        if let Ok(mut st) = self.cb_state.lock() {
+            st.preview.pos = target as f64;
+        }
+        self.mixer.preview_pos_frames.store(target, Ordering::Release);
+    }
+
+    pub fn toggle_preview_play(&self) {
+        let has_audio = self.mixer.preview_total_frames.load(Ordering::Acquire) > 0;
+        if !has_audio {
+            return;
+        }
+        let prev = self.mixer.preview_playing.load(Ordering::Acquire);
+        self.mixer.preview_playing.store(!prev, Ordering::Release);
+    }
+
+    pub fn stop_preview(&self) {
+        self.mixer.preview_playing.store(false, Ordering::Release);
+        if let Ok(mut st) = self.cb_state.lock() {
+            st.preview.pos = 0.0;
+        }
+        self.mixer.preview_pos_frames.store(0, Ordering::Release);
+    }
+
+    pub fn load_vh_pad(&self, index: usize, audio: Arc<TrackAudio>, gain: f32) {
+        if index >= VH_PAD_COUNT {
+            return;
+        }
+        if let Ok(mut st) = self.cb_state.lock() {
+            st.vh.pads[index].audio = Some(audio);
+            st.vh.pads[index].pos = None;
+            st.vh.pads[index].gain = gain.clamp(0.1, 2.0);
+        }
+    }
+
+    pub fn clear_vh_pad(&self, index: usize) {
+        if index >= VH_PAD_COUNT {
+            return;
+        }
+        if let Ok(mut st) = self.cb_state.lock() {
+            st.vh.pads[index].audio = None;
+            st.vh.pads[index].pos = None;
+        }
+    }
+
+    pub fn trigger_vh_pad(&self, index: usize) -> bool {
+        if index >= VH_PAD_COUNT {
+            return false;
+        }
+        if let Ok(mut st) = self.cb_state.lock()
+            && st.vh.pads[index].audio.is_some()
+        {
+            st.vh.pads[index].pos = Some(0.0);
+            return true;
+        }
+        false
+    }
+
+    pub fn stop_all_vh(&self) {
+        if let Ok(mut st) = self.cb_state.lock() {
+            for pad in &mut st.vh.pads {
+                pad.pos = None;
+            }
+        }
+        self.mixer.vh_active_mask.store(0, Ordering::Release);
     }
 
     pub fn rescan_devices(&mut self, cfg: &AudioConfig) {

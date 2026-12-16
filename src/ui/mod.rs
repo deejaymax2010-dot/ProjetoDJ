@@ -5,12 +5,12 @@ pub mod mixer_view;
 pub mod theme;
 
 use crate::analysis::{AnalysisResult, AnalysisWorker};
-use crate::audio::AudioEngine;
 use crate::audio::deck::DeckId;
 use crate::audio::decode::{TrackAudio, decode_audio_file_fast};
-use crate::audio::dsp::equal_power_crossfade;
-use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
-use crate::config::{AppConfig, db_path_for};
+use crate::audio::dsp::{equal_power_crossfade, lufs_gain_multiplier};
+use crate::audio::{AudioEngine, VH_PAD_COUNT};
+use crate::automix::{AutomixAction, AutomixController, DeckSnapshot};
+use crate::config::{AppConfig, db_path_for, default_vh_pads};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
 use crate::library::fs_browser::HdBrowserState;
 use crate::library::{
@@ -22,13 +22,13 @@ use crate::ui::deck_view::{DeckUiAction, DeckUiState, draw_deck_panel};
 use crate::ui::mixer_view::draw_mixer_panel;
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BG_MAIN, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT,
-    DECK_A, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED, apply_studio_theme, draw_pill,
-    draw_vu_meter_horizontal, scaled,
+    DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER, WARN_RED,
+    apply_studio_theme, draw_pill, draw_vu_meter_horizontal, format_time, scaled,
 };
-use crate::video::FloatingVideoPlayer;
+use crate::video::{FloatingVideoPlayer, VideoPreviewPlayer};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, Vec2};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -36,6 +36,17 @@ use std::time::{Duration, Instant};
 struct LoadedTrackMsg {
     deck: DeckId,
     track: TrackRecord,
+    audio: Result<Arc<TrackAudio>, String>,
+}
+
+struct LoadedPreviewMsg {
+    title: String,
+    audio: Result<Arc<TrackAudio>, String>,
+}
+
+struct LoadedVhMsg {
+    index: usize,
+    label: String,
     audio: Result<Arc<TrackAudio>, String>,
 }
 
@@ -74,6 +85,7 @@ pub struct RustDjApp {
     analyzer: AnalysisWorker,
     automix: AutomixController,
     video_player: FloatingVideoPlayer,
+    video_preview: VideoPreviewPlayer,
 
     deck_a_ui: DeckUiState,
     deck_b_ui: DeckUiState,
@@ -83,6 +95,17 @@ pub struct RustDjApp {
     pending_autoplay_b: bool,
     last_loaded_deck: Option<DeckId>,
     audio_ram_cache: Vec<(String, Arc<TrackAudio>)>,
+
+    // Independent Headphone Audio Preview state
+    preview_title: Option<String>,
+    preview_loading: bool,
+    preview_tx: Sender<LoadedPreviewMsg>,
+    preview_rx: Receiver<LoadedPreviewMsg>,
+
+    // VH / Carimbo 8-Pad Sampler state
+    vh_loaded: [bool; VH_PAD_COUNT],
+    vh_tx: Sender<LoadedVhMsg>,
+    vh_rx: Receiver<LoadedVhMsg>,
 
     browser_ui: BrowserUiState,
     hd_browser: HdBrowserState,
@@ -104,12 +127,23 @@ pub struct RustDjApp {
 
 impl RustDjApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
+        if config.vh_pads.len() < VH_PAD_COUNT {
+            let defaults = default_vh_pads();
+            for i in config.vh_pads.len()..VH_PAD_COUNT {
+                config.vh_pads.push(defaults[i].clone());
+            }
+        }
         apply_studio_theme(&cc.egui_ctx, config.ui_font_scale);
 
         let database_path = db_path_for(&config);
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
         let audio = AudioEngine::start(&config.audio);
+        audio.mixer.set_vh_vol(config.vh_volume);
+        audio
+            .mixer
+            .vh_auto_duck
+            .store(config.vh_auto_duck, Ordering::Release);
         let analyzer = AnalysisWorker::start(database_path.clone());
 
         let initial_hd_dir = config
@@ -127,6 +161,8 @@ impl RustDjApp {
         let hd_browser = HdBrowserState::new(initial_hd_dir, &db);
 
         let (load_tx, load_rx) = unbounded();
+        let (preview_tx, preview_rx) = unbounded();
+        let (vh_tx, vh_rx) = unbounded();
         let audio_modal = AudioSettingsModal::new(&config.audio);
 
         let mut app = Self {
@@ -136,6 +172,7 @@ impl RustDjApp {
             analyzer,
             automix: AutomixController::new(),
             video_player: FloatingVideoPlayer::new(),
+            video_preview: VideoPreviewPlayer::new(),
             deck_a_ui: DeckUiState::default(),
             deck_b_ui: DeckUiState::default(),
             deck_a_is_video: false,
@@ -144,6 +181,13 @@ impl RustDjApp {
             pending_autoplay_b: false,
             last_loaded_deck: None,
             audio_ram_cache: Vec::new(),
+            preview_title: None,
+            preview_loading: false,
+            preview_tx,
+            preview_rx,
+            vh_loaded: [false; VH_PAD_COUNT],
+            vh_tx,
+            vh_rx,
             browser_ui: BrowserUiState::default(),
             hd_browser,
             search_filter: SearchFilter::default(),
@@ -159,6 +203,14 @@ impl RustDjApp {
             status_banner: None,
             last_frame_at: Instant::now(),
         };
+
+        // Preload any configured VH / Carimbo pads in the background for 0ms latency live triggering
+        for idx in 0..VH_PAD_COUNT {
+            if let Some(path_str) = app.config.vh_pads[idx].path.clone() {
+                let label = app.config.vh_pads[idx].label.clone();
+                app.spawn_load_vh_pad(idx, label, PathBuf::from(path_str));
+            }
+        }
 
         if app.audio.status.fallback_used {
             let dev = app.audio.status.device_name.clone();
@@ -313,15 +365,47 @@ impl RustDjApp {
                 Some(audio.duration_secs),
             );
         }
-        if track.bpm.is_none() {
+        if track.lufs_integrated.is_none() || track.bpm.is_none() {
             self.analyzer
                 .enqueue_with_audio(track.id, track.path.clone(), Arc::clone(&audio));
         }
 
         let deck_handle = self.audio.deck(deck);
+        deck_handle.shared.cancel_fade_out();
         deck_handle.load_track(audio, out_sr);
+
+        // Auto-apply saved Pitch / Formant for this playback (or reset cleanly to 0.0 st)
+        let saved_pitch = track.saved_pitch_semitones.unwrap_or(0.0);
+        let saved_auto = track.saved_formant_auto;
+        let saved_formant = track
+            .saved_formant_semitones
+            .unwrap_or(if saved_auto { -saved_pitch } else { 0.0 });
+        deck_handle.set_pitch_formant(saved_pitch, saved_formant, saved_auto);
+
+        // Apply optional LUFS Auto-Gain normalization
+        let lufs_mult = if self.config.auto_lufs_normalize {
+            lufs_gain_multiplier(track.lufs_integrated, self.config.lufs_target)
+        } else {
+            1.0
+        };
+        deck_handle.shared.set_lufs_gain(lufs_mult);
+
         if autoplay {
             deck_handle.play();
+        }
+
+        if let Some(sp) = track.saved_pitch_semitones
+            && sp.abs() >= 0.05
+        {
+            self.set_banner(
+                format!(
+                    "{}: '{}' carregada no tom salvo ({:+.1} st)",
+                    deck.label(),
+                    track.title,
+                    sp
+                ),
+                false,
+            );
         }
 
         if is_video {
@@ -336,6 +420,114 @@ impl RustDjApp {
         } else if self.video_player.active_deck() == Some(deck) {
             self.video_player.close();
         }
+    }
+
+    fn apply_lufs_gain_to_decks(&self) {
+        for (deck, ui) in [
+            (&self.audio.deck_a, &self.deck_a_ui),
+            (&self.audio.deck_b, &self.deck_b_ui),
+        ] {
+            let mult = if self.config.auto_lufs_normalize {
+                let lufs = ui.track.as_ref().and_then(|t| t.lufs_integrated);
+                lufs_gain_multiplier(lufs, self.config.lufs_target)
+            } else {
+                1.0
+            };
+            deck.shared.set_lufs_gain(mult);
+        }
+    }
+
+    fn start_preview_path(&mut self, path: PathBuf, title: String) {
+        if is_supported_video_ext(&path) {
+            // Independent Video Preview window (never touches on-air FloatingVideoPlayer!)
+            match self.video_preview.preview_file(&path, false) {
+                Ok(()) => {
+                    self.set_banner(format!("Preview de Vídeo: {title}"), false);
+                }
+                Err(err) => self.set_banner(err, true),
+            }
+            return;
+        }
+
+        // Audio Preview in independent Headphone / Preview player
+        self.preview_title = Some(title.clone());
+        let path_str = path.to_string_lossy().to_string();
+        if let Some((_, cached)) = self.audio_ram_cache.iter().find(|(p, _)| p == &path_str) {
+            self.preview_loading = false;
+            self.audio.load_preview(Arc::clone(cached), true);
+            return;
+        }
+
+        self.preview_loading = true;
+        let tx = self.preview_tx.clone();
+        std::thread::Builder::new()
+            .name("stageplay-preview-load".to_string())
+            .spawn(move || {
+                let res = decode_audio_file_fast(&path, None)
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(LoadedPreviewMsg { title, audio: res });
+            })
+            .ok();
+    }
+
+    fn spawn_load_vh_pad(&mut self, index: usize, label: String, path: PathBuf) {
+        if index >= VH_PAD_COUNT {
+            return;
+        }
+        let tx = self.vh_tx.clone();
+        std::thread::Builder::new()
+            .name(format!("stageplay-vh-load-{index}"))
+            .spawn(move || {
+                let res = decode_audio_file_fast(&path, None)
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(LoadedVhMsg {
+                    index,
+                    label,
+                    audio: res,
+                });
+            })
+            .ok();
+    }
+
+    fn assign_vh_pad_dialog(&mut self, index: usize) {
+        if index >= VH_PAD_COUNT {
+            return;
+        }
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title(format!("Escolher áudio de VH / Carimbo (Pad F{})", index + 1))
+            .add_filter(
+                "Áudio (MP3, WAV, FLAC, OGG, M4A)",
+                &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"],
+            )
+            .pick_file()
+        {
+            let label = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("VH")
+                .chars()
+                .take(18)
+                .collect::<String>();
+            let path_str = display_path_string(&file);
+            self.config.vh_pads[index].label = label.clone();
+            self.config.vh_pads[index].path = Some(path_str);
+            let _ = self.config.save();
+            self.spawn_load_vh_pad(index, label.clone(), file);
+            self.set_banner(format!("Carregando VH F{}: {label}...", index + 1), false);
+        }
+    }
+
+    fn clear_vh_pad(&mut self, index: usize) {
+        if index >= VH_PAD_COUNT {
+            return;
+        }
+        self.audio.clear_vh_pad(index);
+        self.vh_loaded[index] = false;
+        self.config.vh_pads[index].label = format!("VH {}", index + 1);
+        self.config.vh_pads[index].path = None;
+        let _ = self.config.save();
     }
 
     fn load_track_to_deck(&mut self, deck: DeckId, track: TrackRecord, autoplay: bool) {
@@ -523,13 +715,52 @@ impl RustDjApp {
             self.enqueue_pending_analysis(200);
         }
 
-        // BPM analysis results
+        // Audio Preview load completions
+        while let Ok(msg) = self.preview_rx.try_recv() {
+            self.preview_loading = false;
+            match msg.audio {
+                Ok(audio) => {
+                    self.preview_title = Some(msg.title);
+                    self.audio.load_preview(audio, true);
+                }
+                Err(err) => {
+                    self.set_banner(format!("Erro no Preview '{}': {err}", msg.title), true);
+                }
+            }
+        }
+
+        // VH / Carimbo pad load completions
+        while let Ok(msg) = self.vh_rx.try_recv() {
+            if msg.index < VH_PAD_COUNT {
+                match msg.audio {
+                    Ok(audio) => {
+                        let gain = self.config.vh_pads[msg.index].gain;
+                        self.audio.load_vh_pad(msg.index, audio, gain);
+                        self.vh_loaded[msg.index] = true;
+                        self.set_banner(
+                            format!("VH F{} '{}' pronto para disparo!", msg.index + 1, msg.label),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.vh_loaded[msg.index] = false;
+                        self.set_banner(
+                            format!("Erro ao carregar VH F{}: {err}", msg.index + 1),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Analysis results (BPM + Waveform + Integrated LUFS)
         let mut any_analysis = false;
         while let Ok(AnalysisResult {
             track_id,
             bpm,
             peaks,
             duration_secs,
+            lufs_integrated,
         }) = self.analyzer.result_rx.try_recv()
         {
             any_analysis = true;
@@ -542,6 +773,9 @@ impl RustDjApp {
                     {
                         t.bpm = Some(b);
                     }
+                    if let Some(lufs) = lufs_integrated {
+                        t.lufs_integrated = Some(lufs);
+                    }
                     if ui.waveform_peaks.is_empty() {
                         ui.waveform_peaks = peaks.clone();
                     }
@@ -553,6 +787,7 @@ impl RustDjApp {
         }
         if any_analysis {
             self.refresh_all_views();
+            self.apply_lufs_gain_to_decks();
         }
     }
 
@@ -681,43 +916,42 @@ impl RustDjApp {
 
     fn handle_deck_action(&mut self, deck: DeckId, act: DeckUiAction) {
         match act {
-            DeckUiAction::UpdateTrackBpm { track_id, new_bpm } => {
-                if self.db.update_track_bpm(track_id, Some(new_bpm), "manual").is_ok() {
-                    for ui in [&mut self.deck_a_ui, &mut self.deck_b_ui] {
-                        if let Some(t) = &mut ui.track
-                            && t.id == track_id
-                        {
-                            t.bpm = Some(new_bpm);
-                            t.bpm_source = "manual".to_string();
-                        }
-                    }
+            DeckUiAction::SaveTrackKey {
+                track_id,
+                pitch_st,
+                formant_st,
+                formant_auto,
+            } => {
+                if self
+                    .db
+                    .save_track_key(track_id, pitch_st, formant_st, formant_auto)
+                    .is_ok()
+                {
                     self.refresh_all_views();
+                    self.set_banner(
+                        format!("Tom salvo ({pitch_st:+.1} st) — será aplicado automaticamente!"),
+                        false,
+                    );
                 }
             }
-            DeckUiAction::SyncToOtherDeck => {
-                let (my_base, other_live) = match deck {
-                    DeckId::A => (
-                        self.deck_a_ui.track.as_ref().and_then(|t| t.bpm),
-                        self.deck_b_ui
-                            .track
-                            .as_ref()
-                            .and_then(|t| t.bpm)
-                            .map(|b| b * self.audio.deck_b.shared.tempo_ratio() as f64),
-                    ),
-                    DeckId::B => (
-                        self.deck_b_ui.track.as_ref().and_then(|t| t.bpm),
-                        self.deck_a_ui
-                            .track
-                            .as_ref()
-                            .and_then(|t| t.bpm)
-                            .map(|b| b * self.audio.deck_a.shared.tempo_ratio() as f64),
-                    ),
-                };
-                if let (Some(src), Some(target)) = (my_base, other_live) {
-                    let ratio = compute_sync_ratio(target, src);
-                    let handle = self.audio.deck(deck);
-                    let kl = handle.shared.key_lock.load(Ordering::Acquire);
-                    handle.set_tempo(ratio, kl);
+            DeckUiAction::SetTrackQuality { track_id, rating } => {
+                if self.db.set_track_quality(track_id, rating).is_ok() {
+                    self.refresh_all_views();
+                    let label = TrackRecord::quality_label(rating);
+                    self.set_banner(
+                        if rating == 0 {
+                            "Qualificação removida.".to_string()
+                        } else {
+                            format!("Qualidade salva: {rating}★ ({label})")
+                        },
+                        false,
+                    );
+                }
+            }
+            DeckUiAction::SetTrackStageNote { track_id, note } => {
+                if self.db.set_track_stage_note(track_id, &note).is_ok() {
+                    self.refresh_all_views();
+                    self.set_banner("Nota de palco salva!", false);
                 }
             }
             DeckUiAction::Seeked(secs) => {
@@ -958,6 +1192,23 @@ impl RustDjApp {
                 BrowserAction::LoadTrackAuto { track } => {
                     self.load_track_auto_deck(*track);
                 }
+                BrowserAction::PreviewTrack { track } => {
+                    let path = PathBuf::from(&track.path);
+                    self.start_preview_path(path, track.title.clone());
+                }
+                BrowserAction::HdPreviewFile { path } => {
+                    let title = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Preview")
+                        .to_string();
+                    self.start_preview_path(path, title);
+                }
+                BrowserAction::SetTrackQuality { track_id, rating } => {
+                    if self.db.set_track_quality(track_id, rating).is_ok() {
+                        self.refresh_all_views();
+                    }
+                }
                 BrowserAction::AddToPlaylist {
                     playlist_id,
                     track_id,
@@ -1039,20 +1290,82 @@ impl RustDjApp {
         if ctx.wants_keyboard_input() {
             return;
         }
+
+        let mut fired_vh: Option<usize> = None;
         ctx.input(|i| {
+            // Space: Play / Pause active deck (prefers playing deck, else last loaded / A / B)
+            if i.key_pressed(egui::Key::Space) {
+                let a_play = self.audio.deck_a.shared.playing.load(Ordering::Acquire);
+                let b_play = self.audio.deck_b.shared.playing.load(Ordering::Acquire);
+                let a_has = self.audio.deck_a.shared.has_track.load(Ordering::Acquire);
+                let b_has = self.audio.deck_b.shared.has_track.load(Ordering::Acquire);
+                if a_play {
+                    self.audio.deck_a.shared.cancel_fade_out();
+                    self.audio.deck_a.toggle_play();
+                } else if b_play {
+                    self.audio.deck_b.shared.cancel_fade_out();
+                    self.audio.deck_b.toggle_play();
+                } else if self.last_loaded_deck == Some(DeckId::B) && b_has {
+                    self.audio.deck_b.shared.cancel_fade_out();
+                    self.audio.deck_b.toggle_play();
+                } else if a_has {
+                    self.audio.deck_a.shared.cancel_fade_out();
+                    self.audio.deck_a.toggle_play();
+                } else if b_has {
+                    self.audio.deck_b.shared.cancel_fade_out();
+                    self.audio.deck_b.toggle_play();
+                }
+            }
+
+            // Esc: Emergency smooth Fade-Out (3s) on any playing deck
+            if i.key_pressed(egui::Key::Escape) {
+                self.audio.deck_a.shared.trigger_fade_out();
+                self.audio.deck_b.shared.trigger_fade_out();
+            }
+
             if i.key_pressed(egui::Key::Q) {
+                self.audio.deck_a.shared.cancel_fade_out();
                 self.audio.deck_a.toggle_play();
             }
             if i.key_pressed(egui::Key::W) {
+                self.audio.deck_a.shared.cancel_fade_out();
                 self.audio.deck_a.jump_to_cue_and_pause();
             }
             if i.key_pressed(egui::Key::P) {
+                self.audio.deck_b.shared.cancel_fade_out();
                 self.audio.deck_b.toggle_play();
             }
             if i.key_pressed(egui::Key::O) {
+                self.audio.deck_b.shared.cancel_fade_out();
                 self.audio.deck_b.jump_to_cue_and_pause();
             }
+
+            // F1..F8: Instant VH / Carimbo triggers
+            let f_keys = [
+                egui::Key::F1,
+                egui::Key::F2,
+                egui::Key::F3,
+                egui::Key::F4,
+                egui::Key::F5,
+                egui::Key::F6,
+                egui::Key::F7,
+                egui::Key::F8,
+            ];
+            for (idx, k) in f_keys.into_iter().enumerate() {
+                if i.key_pressed(k) {
+                    fired_vh = Some(idx);
+                }
+            }
         });
+
+        if let Some(idx) = fired_vh {
+            if !self.audio.trigger_vh_pad(idx) {
+                self.set_banner(
+                    format!("Pad VH F{} vazio — clique nele para escolher o áudio.", idx + 1),
+                    false,
+                );
+            }
+        }
     }
 
     fn reference_bpm_for_filter(&self) -> Option<f64> {
@@ -1153,23 +1466,44 @@ impl eframe::App for RustDjApp {
                 ui.horizontal_centered(|ui| {
                     draw_pill(
                         ui,
-                        "DJ",
+                        "LIVE",
                         DARK_TEXT_ON_ACCENT,
                         DECK_A,
                         None,
-                        scaled(12.5, font_scale),
+                        scaled(11.5, font_scale),
                     );
                     ui.label(
-                        RichText::new("RustDJ")
-                            .size(scaled(17.5, font_scale))
+                        RichText::new("StagePlay")
+                            .size(scaled(17.0, font_scale))
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("v0.4")
+                        RichText::new("Console Pro")
                             .size(scaled(11.5, font_scale))
-                            .color(TEXT_MUTED),
+                            .color(DECK_A),
                     );
+
+                    // Auto-LUFS Normalize toggle (-14 LUFS)
+                    let auto_lufs = self.config.auto_lufs_normalize;
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("Auto {:.0} LUFS", self.config.lufs_target))
+                                    .size(scaled(11.0, font_scale))
+                                    .strong()
+                                    .color(if auto_lufs { DARK_TEXT_ON_ACCENT } else { TEXT_MUTED }),
+                            )
+                            .fill(if auto_lufs { KEY_LOCK_GREEN } else { BG_ELEVATED })
+                            .min_size(Vec2::new(0.0, top_btn_h)),
+                        )
+                        .on_hover_text("Normalizar automaticamente o volume dos playbacks para o alvo LUFS")
+                        .clicked()
+                    {
+                        self.config.auto_lufs_normalize = !auto_lufs;
+                        let _ = self.config.save();
+                        self.apply_lufs_gain_to_decks();
+                    }
 
                     // Master & Headphone Cue controls moved to top bar
                     Frame::new()
@@ -1391,24 +1725,178 @@ impl eframe::App for RustDjApp {
                 });
             });
 
+        // Bottom Bar: Independent Headphone Audio Preview + Video Preview status
+        egui::TopBottomPanel::bottom("preview_bar")
+            .frame(
+                Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Vec2::new(10.0, 5.0)),
+            )
+            .show(ctx, |ui| {
+                let bar_h = scaled(24.0, font_scale);
+                let prev_playing = self.audio.mixer.preview_playing.load(Ordering::Relaxed);
+                let prev_pos = self.audio.mixer.preview_pos_frames.load(Ordering::Relaxed);
+                let prev_total = self.audio.mixer.preview_total_frames.load(Ordering::Relaxed);
+                let prev_sr = self.audio.mixer.preview_sr.load(Ordering::Relaxed).max(8_000);
+                let prev_pos_secs = prev_pos as f64 / prev_sr as f64;
+                let prev_dur_secs = prev_total as f64 / prev_sr as f64;
+                let mut prev_vol = self.audio.mixer.preview_vol();
+                let has_prev = prev_total > 0;
+                let vid_prev_open = self.video_preview.is_open();
+
+                ui.horizontal_centered(|ui| {
+                    draw_pill(
+                        ui,
+                        "🎧 PREVIEW",
+                        DARK_TEXT_ON_ACCENT,
+                        if prev_playing { DECK_B } else { TEXT_MUTED },
+                        None,
+                        scaled(10.5, font_scale),
+                    );
+
+                    if self.preview_loading {
+                        ui.label(
+                            RichText::new("Carregando pré-escuta...")
+                                .size(scaled(12.0, font_scale))
+                                .color(DECK_B)
+                                .italics(),
+                        );
+                    } else if let Some(title) = &self.preview_title {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .size(scaled(12.0, font_scale))
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Clique em 🎧 ou 🎬 em qualquer música/vídeo para pré-visualizar sem mexer nos decks")
+                                .size(scaled(11.5, font_scale))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    if has_prev {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(if prev_playing { "⏸" } else { "▶" })
+                                        .size(scaled(12.0, font_scale))
+                                        .color(DECK_B),
+                                )
+                                .min_size(Vec2::new(28.0, bar_h)),
+                            )
+                            .clicked()
+                        {
+                            self.audio.toggle_preview_play();
+                        }
+                        if ui
+                            .add(
+                                Button::new(RichText::new("■").size(scaled(12.0, font_scale)).color(WARN_RED))
+                                    .min_size(Vec2::new(26.0, bar_h)),
+                            )
+                            .clicked()
+                        {
+                            self.audio.stop_preview();
+                        }
+
+                        let mut frac = if prev_total > 0 {
+                            (prev_pos as f64 / prev_total as f64).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        ui.spacing_mut().slider_width = 160.0;
+                        let scrub = ui.add(Slider::new(&mut frac, 0.0..=1.0).show_value(false));
+                        if scrub.changed() {
+                            self.audio.seek_preview_fraction(frac);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                format_time(prev_pos_secs),
+                                format_time(prev_dur_secs)
+                            ))
+                            .size(scaled(11.0, font_scale))
+                            .monospace()
+                            .color(TEXT_MUTED),
+                        );
+                    }
+
+                    // Independent Video Preview indicator
+                    if vid_prev_open {
+                        ui.separator();
+                        let vname = self
+                            .video_preview
+                            .active_file()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Vídeo");
+                        ui.label(
+                            RichText::new(format!("🎬 Vídeo: {vname}"))
+                                .size(scaled(11.5, font_scale))
+                                .color(DECK_B),
+                        );
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("Fechar ✖")
+                                        .size(scaled(11.0, font_scale))
+                                        .color(WARN_RED),
+                                )
+                                .min_size(Vec2::new(66.0, bar_h)),
+                            )
+                            .clicked()
+                        {
+                            self.video_preview.close();
+                        }
+                    }
+
+                    // Right side: Preview Volume (double-click = 100%) + Keyboard shortcut hints
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Espaço: Play/Pausa • Esc: Fade Out • F1–F8: VH")
+                                .size(scaled(10.5, font_scale))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("{:>3}%", (prev_vol * 100.0).round() as i32))
+                                .size(scaled(11.0, font_scale))
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.spacing_mut().slider_width = 72.0;
+                        let pv_resp = ui
+                            .add(
+                                Slider::new(&mut prev_vol, 0.0..=1.25)
+                                    .show_value(false)
+                                    .step_by(0.01),
+                            )
+                            .on_hover_text("Volume do Preview (duplo clique = 100%)");
+                        if pv_resp.double_clicked() {
+                            prev_vol = 1.0;
+                            self.audio.mixer.set_preview_vol(1.0);
+                        } else if pv_resp.changed() {
+                            self.audio.mixer.set_preview_vol(prev_vol);
+                        }
+                        ui.label(
+                            RichText::new("Vol")
+                                .size(scaled(11.0, font_scale))
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                });
+            });
+
         // Main central workspace
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_MAIN).inner_margin(8.0))
             .show(ctx, |ui| {
-                // Upper DJ Console: Deck A | Mixer | Deck B
-                let a_live = self
-                    .deck_a_ui
-                    .track
-                    .as_ref()
-                    .and_then(|t| t.bpm)
-                    .map(|b| b * self.audio.deck_a.shared.tempo_ratio() as f64);
-                let b_live = self
-                    .deck_b_ui
-                    .track
-                    .as_ref()
-                    .and_then(|t| t.bpm)
-                    .map(|b| b * self.audio.deck_b.shared.tempo_ratio() as f64);
-
+                // Upper Stage Console Pro: Deck A | Center Console (EQ + LUFS) | Deck B
                 let auto_trig = if self.automix.is_active() {
                     Some(self.config.automix.trigger_remaining_secs)
                 } else {
@@ -1416,8 +1904,8 @@ impl eframe::App for RustDjApp {
                 };
 
                 let total_w = ui.available_width();
-                let mixer_w = scaled(308.0, font_scale.max(1.0)).min(370.0);
-                let console_h = scaled(248.0, font_scale.max(1.0));
+                let mixer_w = scaled(348.0, font_scale.max(1.0)).min(410.0);
+                let console_h = scaled(236.0, font_scale.max(1.0));
                 let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(280.0);
 
                 ui.horizontal_top(|ui| {
@@ -1429,7 +1917,6 @@ impl eframe::App for RustDjApp {
                                 ui,
                                 &self.audio.deck_a,
                                 &mut self.deck_a_ui,
-                                b_live,
                                 auto_trig,
                                 font_scale,
                                 console_h,
@@ -1447,6 +1934,7 @@ impl eframe::App for RustDjApp {
                                 ui,
                                 &self.audio,
                                 &self.automix.state,
+                                self.config.lufs_target,
                                 font_scale,
                                 console_h,
                             );
@@ -1461,7 +1949,6 @@ impl eframe::App for RustDjApp {
                                 ui,
                                 &self.audio.deck_b,
                                 &mut self.deck_b_ui,
-                                a_live,
                                 auto_trig,
                                 font_scale,
                                 console_h,
@@ -1472,9 +1959,171 @@ impl eframe::App for RustDjApp {
                     );
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(5.0);
 
-                // Lower Browser: Library Search, HD Explorer & Playlists + Automix
+                // VH / Carimbo Instant 8-Pad Strip (F1..F8)
+                Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(8.0)
+                    .inner_margin(Vec2::new(8.0, 4.0))
+                    .show(ui, |ui| {
+                        let pad_h = scaled(26.0, font_scale);
+                        let mut pad_to_assign: Option<usize> = None;
+                        let mut pad_to_clear: Option<usize> = None;
+                        let mut vh_vol = self.audio.mixer.vh_vol();
+
+                        ui.horizontal(|ui| {
+                            draw_pill(
+                                ui,
+                                "VH / CARIMBO",
+                                DARK_TEXT_ON_ACCENT,
+                                WARN_AMBER,
+                                None,
+                                scaled(10.0, font_scale),
+                            );
+
+                            let pads_avail = (ui.available_width() - 230.0).max(320.0);
+                            let pad_w = ((pads_avail - (VH_PAD_COUNT as f32 - 1.0) * 6.0)
+                                / VH_PAD_COUNT as f32)
+                                .clamp(56.0, 145.0);
+
+                            for idx in 0..VH_PAD_COUNT {
+                                let loaded = self.vh_loaded[idx];
+                                let playing = self.audio.mixer.is_vh_playing(idx);
+                                let lbl = &self.config.vh_pads[idx].label;
+                                let text = if loaded {
+                                    format!("F{} {lbl}", idx + 1)
+                                } else {
+                                    format!("+ F{}", idx + 1)
+                                };
+                                let (fill, fg, stroke_col) = if playing {
+                                    (DECK_A, DARK_TEXT_ON_ACCENT, DECK_A)
+                                } else if loaded {
+                                    (
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 24),
+                                        TEXT_PRIMARY,
+                                        DECK_A,
+                                    )
+                                } else {
+                                    (BG_INPUT, TEXT_MUTED, BORDER_SUBTLE)
+                                };
+                                let resp = ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(text)
+                                                .size(scaled(11.0, font_scale))
+                                                .strong()
+                                                .color(fg),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .fill(fill)
+                                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                                        .min_size(Vec2::new(pad_w, pad_h)),
+                                    )
+                                    .on_hover_text(if loaded {
+                                        format!(
+                                            "Disparar VH '{}' (Tecla F{})\nBotão direito: trocar ou limpar",
+                                            lbl,
+                                            idx + 1
+                                        )
+                                    } else {
+                                        format!("Clique para carregar um áudio de VH / Carimbo no Pad F{}", idx + 1)
+                                    });
+                                if resp.clicked() {
+                                    if loaded {
+                                        self.audio.trigger_vh_pad(idx);
+                                    } else {
+                                        pad_to_assign = Some(idx);
+                                    }
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("📂 Escolher áudio de VH / Carimbo...").clicked() {
+                                        pad_to_assign = Some(idx);
+                                        ui.close();
+                                    }
+                                    if loaded && ui.button("✖ Limpar Pad").clicked() {
+                                        pad_to_clear = Some(idx);
+                                        ui.close();
+                                    }
+                                });
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Stop all VH
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("■ VH")
+                                                .size(scaled(10.5, font_scale))
+                                                .strong()
+                                                .color(WARN_RED),
+                                        )
+                                        .min_size(Vec2::new(40.0, pad_h)),
+                                    )
+                                    .on_hover_text("Parar todos os VHs / Carimbos")
+                                    .clicked()
+                                {
+                                    self.audio.stop_all_vh();
+                                }
+
+                                // Auto-Duck toggle
+                                let duck = self.config.vh_auto_duck;
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("DUCK")
+                                                .size(scaled(10.5, font_scale))
+                                                .strong()
+                                                .color(if duck { DARK_TEXT_ON_ACCENT } else { TEXT_MUTED }),
+                                        )
+                                        .fill(if duck { KEY_LOCK_GREEN } else { BG_ELEVATED })
+                                        .min_size(Vec2::new(44.0, pad_h)),
+                                    )
+                                    .on_hover_text("Abaixa suavemente o playback enquanto o VH/Carimbo fala")
+                                    .clicked()
+                                {
+                                    self.config.vh_auto_duck = !duck;
+                                    self.audio
+                                        .mixer
+                                        .vh_auto_duck
+                                        .store(self.config.vh_auto_duck, Ordering::Release);
+                                    let _ = self.config.save();
+                                }
+
+                                // VH Volume (double-click = 100%)
+                                ui.spacing_mut().slider_width = 64.0;
+                                let v_resp = ui
+                                    .add(
+                                        Slider::new(&mut vh_vol, 0.0..=1.25)
+                                            .show_value(false)
+                                            .step_by(0.01),
+                                    )
+                                    .on_hover_text("Volume dos VHs / Carimbos (duplo clique = 100%)");
+                                if v_resp.double_clicked() {
+                                    vh_vol = 1.0;
+                                    self.audio.mixer.set_vh_vol(1.0);
+                                    self.config.vh_volume = 1.0;
+                                    let _ = self.config.save();
+                                } else if v_resp.changed() {
+                                    self.audio.mixer.set_vh_vol(vh_vol);
+                                    self.config.vh_volume = vh_vol;
+                                    let _ = self.config.save();
+                                }
+                            });
+                        });
+
+                        if let Some(idx) = pad_to_assign {
+                            self.assign_vh_pad_dialog(idx);
+                        }
+                        if let Some(idx) = pad_to_clear {
+                            self.clear_vh_pad(idx);
+                        }
+                    });
+
+                ui.add_space(5.0);
+
+                // Lower Browser: Pastas do HD Explorer (ALWAYS visible!), Biblioteca & Playlists
                 let ref_bpm = self.reference_bpm_for_filter();
                 let pending_bpm = self.analyzer.pending_count();
                 let browser_actions = draw_browser_panel(
@@ -1516,8 +2165,11 @@ impl eframe::App for RustDjApp {
         // Low-CPU repaint budget for Core i3: 30 FPS when active, 0% CPU when idle
         let is_active = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
             || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
+            || self.audio.mixer.preview_playing.load(Ordering::Relaxed)
+            || self.audio.mixer.vh_active_mask.load(Ordering::Relaxed) != 0
             || self.deck_a_ui.loading
             || self.deck_b_ui.loading
+            || self.preview_loading
             || self.automix.is_active()
             || self.scan_rx.is_some()
             || self.analyzer.pending_count() > 0;

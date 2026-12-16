@@ -251,6 +251,162 @@ impl Drop for FloatingVideoPlayer {
     }
 }
 
+/// Independent compact video preview window (mpv) so the operator can audition
+/// video playbacks/clips from the library without interrupting the on-air video.
+pub struct VideoPreviewPlayer {
+    child: Option<Child>,
+    ipc_path: String,
+    active_file: Option<PathBuf>,
+    mpv_binary: Option<PathBuf>,
+}
+
+impl VideoPreviewPlayer {
+    pub fn new() -> Self {
+        let pid = std::process::id();
+        #[cfg(target_os = "windows")]
+        let ipc_path = format!(r"\\.\pipe\stageplay-mpv-preview-{pid}");
+        #[cfg(not(target_os = "windows"))]
+        let ipc_path = std::env::temp_dir()
+            .join(format!("stageplay-mpv-preview-{pid}.sock"))
+            .to_string_lossy()
+            .to_string();
+
+        Self {
+            child: None,
+            ipc_path,
+            active_file: None,
+            mpv_binary: find_mpv_binary(),
+        }
+    }
+
+    pub fn is_open(&mut self) -> bool {
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    self.child = None;
+                    self.active_file = None;
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    pub fn active_file(&self) -> Option<&Path> {
+        self.active_file.as_deref()
+    }
+
+    pub fn preview_file(&mut self, path: &Path, mute_audio: bool) -> Result<(), String> {
+        if self.mpv_binary.is_none() {
+            self.mpv_binary = find_mpv_binary();
+        }
+        let Some(mpv_exe) = self.mpv_binary.clone() else {
+            return Err(
+                "Player de vídeo 'mpv' não encontrado para Preview de Vídeo. Coloque mpv.exe na pasta do app."
+                    .to_string(),
+            );
+        };
+
+        if !self.is_open() {
+            self.spawn_preview(&mpv_exe, path, mute_audio)?;
+        } else {
+            let path_str = path.to_string_lossy().to_string();
+            let cmd = serde_json::json!({
+                "command": ["loadfile", path_str, "replace"]
+            });
+            if !self.send_ipc(&cmd.to_string()) {
+                self.close();
+                self.spawn_preview(&mpv_exe, path, mute_audio)?;
+            } else {
+                let _ = self.send_ipc(r#"{"command":["set_property","pause",false]}"#);
+            }
+        }
+        self.active_file = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    fn spawn_preview(
+        &mut self,
+        mpv_exe: &Path,
+        path: &Path,
+        mute_audio: bool,
+    ) -> Result<(), String> {
+        #[cfg(not(target_os = "windows"))]
+        let _ = std::fs::remove_file(&self.ipc_path);
+
+        let mut cmd = Command::new(mpv_exe);
+        cmd.arg("--ontop")
+            .arg("--keep-open=yes")
+            .arg("--hwdec=auto-safe")
+            .arg("--force-window=yes")
+            .arg("--geometry=400x225-24-56")
+            .arg("--title=StagePlay — Preview de Vídeo")
+            .arg(format!("--input-ipc-server={}", self.ipc_path))
+            .arg("--osc=yes")
+            .arg("--osd-level=1");
+
+        if mute_audio {
+            cmd.arg("--audio=no");
+        }
+
+        cmd.arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir Preview de Vídeo (mpv): {e}"))?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn send_ipc(&self, json_line: &str) -> bool {
+        use std::fs::OpenOptions;
+        if let Ok(mut pipe) = OpenOptions::new().write(true).open(&self.ipc_path) {
+            return writeln!(pipe, "{json_line}").is_ok() && pipe.flush().is_ok();
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn send_ipc(&self, json_line: &str) -> bool {
+        use std::os::unix::net::UnixStream;
+        if let Ok(mut stream) = UnixStream::connect(&self.ipc_path) {
+            return writeln!(stream, "{json_line}").is_ok() && stream.flush().is_ok();
+        }
+        false
+    }
+
+    pub fn close(&mut self) {
+        if self.child.is_some() {
+            let _ = self.send_ipc(r#"{"command":["quit"]}"#);
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.active_file = None;
+        #[cfg(not(target_os = "windows"))]
+        let _ = std::fs::remove_file(&self.ipc_path);
+    }
+}
+
+impl Drop for VideoPreviewPlayer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 pub fn find_mpv_binary() -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") {
         "mpv.exe"

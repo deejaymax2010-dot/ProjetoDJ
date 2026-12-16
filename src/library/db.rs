@@ -18,6 +18,9 @@ pub enum SortColumn {
     Bpm,
     Duration,
     PlayCount,
+    Quality,
+    SavedKey,
+    Lufs,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +29,8 @@ pub struct SearchFilter {
     pub played_filter: PlayedFilter,
     pub bpm_center: Option<f64>,
     pub bpm_tolerance: f64,
+    pub min_quality: u8,
+    pub only_saved_key: bool,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
 }
@@ -37,6 +42,8 @@ impl Default for SearchFilter {
             played_filter: PlayedFilter::All,
             bpm_center: None,
             bpm_tolerance: 8.0,
+            min_quality: 0,
+            only_saved_key: false,
             sort_col: SortColumn::Title,
             sort_asc: true,
         }
@@ -60,6 +67,25 @@ pub struct TrackRecord {
     pub last_played_at: Option<i64>,
     pub file_mtime: i64,
     pub played_in_session: bool,
+    pub saved_pitch_semitones: Option<f32>,
+    pub saved_formant_semitones: Option<f32>,
+    pub saved_formant_auto: bool,
+    pub quality_rating: u8,
+    pub stage_note: String,
+    pub lufs_integrated: Option<f32>,
+}
+
+impl TrackRecord {
+    pub fn quality_label(rating: u8) -> &'static str {
+        match rating {
+            5 => "Estúdio",
+            4 => "Ótima",
+            3 => "Boa",
+            2 => "Regular",
+            1 => "Ruim",
+            _ => "—",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -148,7 +174,13 @@ impl LibraryDb {
                 waveform_peaks BLOB,
                 play_count INTEGER NOT NULL DEFAULT 0,
                 last_played_at INTEGER,
-                file_mtime INTEGER NOT NULL DEFAULT 0
+                file_mtime INTEGER NOT NULL DEFAULT 0,
+                saved_pitch_semitones REAL,
+                saved_formant_semitones REAL,
+                saved_formant_auto INTEGER NOT NULL DEFAULT 1,
+                quality_rating INTEGER NOT NULL DEFAULT 0,
+                stage_note TEXT NOT NULL DEFAULT '',
+                lufs_integrated REAL
             );
 
             CREATE TABLE IF NOT EXISTS session_played (
@@ -175,6 +207,18 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_playlist_items_pos ON playlist_items(playlist_id, position);
             "#,
         )?;
+        // Safe migration for existing databases created by earlier versions
+        let migrations = [
+            "ALTER TABLE tracks ADD COLUMN saved_pitch_semitones REAL",
+            "ALTER TABLE tracks ADD COLUMN saved_formant_semitones REAL",
+            "ALTER TABLE tracks ADD COLUMN saved_formant_auto INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE tracks ADD COLUMN quality_rating INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tracks ADD COLUMN stage_note TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tracks ADD COLUMN lufs_integrated REAL",
+        ];
+        for sql in migrations {
+            let _ = self.conn.execute(sql, []);
+        }
         Ok(())
     }
 
@@ -287,7 +331,9 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.saved_pitch_semitones, t.saved_formant_semitones, t.saved_formant_auto,
+                   t.quality_rating, t.stage_note, t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE t.id = ?1
@@ -301,7 +347,9 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.saved_pitch_semitones, t.saved_formant_semitones, t.saved_formant_auto,
+                   t.quality_rating, t.stage_note, t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE t.path = ?1
@@ -315,7 +363,9 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.saved_pitch_semitones, t.saved_formant_semitones, t.saved_formant_auto,
+                   t.quality_rating, t.stage_note, t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE 1 = 1
@@ -335,9 +385,10 @@ impl LibraryDb {
                  OR LOWER(t.artist) LIKE ? ESCAPE '\\' \
                  OR LOWER(t.album) LIKE ? ESCAPE '\\' \
                  OR LOWER(t.filename) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.path) LIKE ? ESCAPE '\\')",
+                 OR LOWER(t.path) LIKE ? ESCAPE '\\' \
+                 OR LOWER(t.stage_note) LIKE ? ESCAPE '\\')",
             );
-            for _ in 0..5 {
+            for _ in 0..6 {
                 bind_values.push(Value::Text(pattern.clone()));
             }
         }
@@ -359,12 +410,24 @@ impl LibraryDb {
             bind_values.push(Value::Real(center + tol));
         }
 
+        if filter.min_quality > 0 {
+            sql.push_str(" AND t.quality_rating >= ?");
+            bind_values.push(Value::Integer(filter.min_quality as i64));
+        }
+
+        if filter.only_saved_key {
+            sql.push_str(" AND t.saved_pitch_semitones IS NOT NULL");
+        }
+
         let order_col = match filter.sort_col {
             SortColumn::Title => "LOWER(t.title)",
             SortColumn::Artist => "LOWER(t.artist)",
             SortColumn::Bpm => "COALESCE(t.bpm, 9999.0)",
             SortColumn::Duration => "t.duration_secs",
             SortColumn::PlayCount => "t.play_count",
+            SortColumn::Quality => "t.quality_rating",
+            SortColumn::SavedKey => "COALESCE(t.saved_pitch_semitones, 999.0)",
+            SortColumn::Lufs => "COALESCE(t.lufs_integrated, -999.0)",
         };
         let order_dir = if filter.sort_asc { "ASC" } else { "DESC" };
         sql.push_str(&format!(" ORDER BY {order_col} {order_dir}, t.id ASC"));
@@ -380,6 +443,12 @@ impl LibraryDb {
 
     fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
         let peaks: Option<Vec<u8>> = row.get(9)?;
+        let saved_pitch: Option<f64> = row.get(14)?;
+        let saved_formant: Option<f64> = row.get(15)?;
+        let saved_formant_auto: i64 = row.get(16)?;
+        let quality: i64 = row.get(17)?;
+        let stage_note: Option<String> = row.get(18)?;
+        let lufs: Option<f64> = row.get(19)?;
         Ok(TrackRecord {
             id: row.get(0)?,
             path: row.get(1)?,
@@ -395,7 +464,76 @@ impl LibraryDb {
             last_played_at: row.get(11)?,
             file_mtime: row.get(12)?,
             played_in_session: row.get::<_, i64>(13)? != 0,
+            saved_pitch_semitones: saved_pitch.map(|v| v as f32),
+            saved_formant_semitones: saved_formant.map(|v| v as f32),
+            saved_formant_auto: saved_formant_auto != 0,
+            quality_rating: quality.clamp(0, 5) as u8,
+            stage_note: stage_note.unwrap_or_default(),
+            lufs_integrated: lufs.map(|v| v as f32),
         })
+    }
+
+    pub fn save_track_key(
+        &self,
+        track_id: i64,
+        pitch_semitones: f32,
+        formant_semitones: f32,
+        formant_auto: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET saved_pitch_semitones = ?1, saved_formant_semitones = ?2, saved_formant_auto = ?3 WHERE id = ?4",
+            params![
+                pitch_semitones.clamp(-12.0, 12.0) as f64,
+                formant_semitones.clamp(-12.0, 12.0) as f64,
+                if formant_auto { 1i64 } else { 0i64 },
+                track_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_track_key(&self, track_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET saved_pitch_semitones = NULL, saved_formant_semitones = NULL, saved_formant_auto = 1 WHERE id = ?1",
+            params![track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_track_quality(&self, track_id: i64, rating: u8) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET quality_rating = ?1 WHERE id = ?2",
+            params![rating.min(5) as i64, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_track_stage_note(&self, track_id: i64, note: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET stage_note = ?1 WHERE id = ?2",
+            params![note.trim(), track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_track_lufs(&self, track_id: i64, lufs: f32) -> Result<()> {
+        if !lufs.is_finite() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE tracks SET lufs_integrated = ?1 WHERE id = ?2",
+            params![lufs as f64, track_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_track_play_count(&self, track_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET play_count = 0 WHERE id = ?1",
+            params![track_id],
+        )?;
+        Ok(())
     }
 
     pub fn count_tracks(&self) -> Result<(usize, usize)> {
@@ -510,7 +648,9 @@ impl LibraryDb {
             SELECT pi.id, pi.playlist_id, pi.position,
                    t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.saved_pitch_semitones, t.saved_formant_semitones, t.saved_formant_auto,
+                   t.quality_rating, t.stage_note, t.lufs_integrated
             FROM playlist_items pi
             JOIN tracks t ON t.id = pi.track_id
             LEFT JOIN session_played sp ON sp.track_id = t.id
@@ -520,6 +660,12 @@ impl LibraryDb {
         )?;
         let rows = stmt.query_map(params![playlist_id], |row| {
             let peaks: Option<Vec<u8>> = row.get(12)?;
+            let saved_pitch: Option<f64> = row.get(17)?;
+            let saved_formant: Option<f64> = row.get(18)?;
+            let saved_formant_auto: i64 = row.get(19)?;
+            let quality: i64 = row.get(20)?;
+            let stage_note: Option<String> = row.get(21)?;
+            let lufs: Option<f64> = row.get(22)?;
             Ok(PlaylistEntry {
                 item_id: row.get(0)?,
                 playlist_id: row.get(1)?,
@@ -539,6 +685,12 @@ impl LibraryDb {
                     last_played_at: row.get(14)?,
                     file_mtime: row.get(15)?,
                     played_in_session: row.get::<_, i64>(16)? != 0,
+                    saved_pitch_semitones: saved_pitch.map(|v| v as f32),
+                    saved_formant_semitones: saved_formant.map(|v| v as f32),
+                    saved_formant_auto: saved_formant_auto != 0,
+                    quality_rating: quality.clamp(0, 5) as u8,
+                    stage_note: stage_note.unwrap_or_default(),
+                    lufs_integrated: lufs.map(|v| v as f32),
                 },
             })
         })?;

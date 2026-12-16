@@ -3,25 +3,27 @@ use egui::{
     TextStyle, Ui, Vec2, Visuals,
 };
 
-pub const BG_MAIN: Color32 = Color32::from_rgb(13, 13, 15);
-pub const BG_PANEL: Color32 = Color32::from_rgb(24, 24, 27);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(38, 38, 43);
-pub const BG_HOVER: Color32 = Color32::from_rgb(52, 52, 58);
-pub const BG_ACTIVE: Color32 = Color32::from_rgb(64, 64, 72);
-pub const BG_INPUT: Color32 = Color32::from_rgb(16, 16, 19);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(50, 50, 56);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(76, 76, 84);
+// Stage Console Pro Palette (Obsidian Matte + Warm Amber Deck A + Electric Cyan Deck B)
+pub const BG_MAIN: Color32 = Color32::from_rgb(14, 16, 20);
+pub const BG_PANEL: Color32 = Color32::from_rgb(22, 26, 34);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(31, 37, 48);
+pub const BG_HOVER: Color32 = Color32::from_rgb(42, 50, 65);
+pub const BG_ACTIVE: Color32 = Color32::from_rgb(52, 62, 82);
+pub const BG_INPUT: Color32 = Color32::from_rgb(11, 13, 17);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(40, 48, 64);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(61, 73, 96);
 
-pub const DECK_A: Color32 = Color32::from_rgb(31, 168, 224);
-pub const DECK_B: Color32 = Color32::from_rgb(224, 59, 59);
-pub const KEY_LOCK_GREEN: Color32 = Color32::from_rgb(46, 204, 113);
-pub const AUTOMIX_PURPLE: Color32 = Color32::from_rgb(176, 102, 238);
-pub const WARN_RED: Color32 = Color32::from_rgb(235, 77, 75);
+pub const DECK_A: Color32 = Color32::from_rgb(245, 158, 11); // Warm Amber Gold (ON AIR)
+pub const DECK_B: Color32 = Color32::from_rgb(6, 182, 212);  // Electric Cyan (STANDBY)
+pub const KEY_LOCK_GREEN: Color32 = Color32::from_rgb(16, 185, 129);
+pub const AUTOMIX_PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
+pub const WARN_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+pub const WARN_RED: Color32 = Color32::from_rgb(239, 68, 68);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(196, 196, 202);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(144, 144, 152);
-pub const DARK_TEXT_ON_ACCENT: Color32 = Color32::from_rgb(12, 12, 14);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(196, 205, 218);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(132, 144, 166);
+pub const DARK_TEXT_ON_ACCENT: Color32 = Color32::from_rgb(12, 14, 18);
 
 pub fn scaled(base: f32, scale: f32) -> f32 {
     (base * scale).round()
@@ -231,6 +233,74 @@ pub fn draw_vu_meter_horizontal(ui: &mut Ui, left: f32, right: f32, width: f32, 
             painter.rect_filled(seg_rect, 1.0, color);
         }
     }
+}
+
+/// Vertical segmented LED LUFS loudness meter (-48 to 0 LUFS) with target reference line (e.g. -14 LUFS).
+pub fn draw_lufs_meter_vertical(
+    ui: &mut Ui,
+    momentary_lufs: f32,
+    short_term_lufs: f32,
+    target_lufs: f32,
+    width: f32,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 5.0, BG_INPUT);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(3.0);
+    let min_lufs = -48.0_f32;
+    let max_lufs = 0.0_f32;
+    let norm = |v: f32| ((v - min_lufs) / (max_lufs - min_lufs)).clamp(0.0, 1.0);
+
+    let m_level = norm(momentary_lufs);
+    let s_level = norm(short_term_lufs);
+    let target_norm = norm(target_lufs);
+
+    let col_w = ((inner.width() - 3.0) * 0.5).max(4.0);
+    let segments = ((inner.height() / 5.5).floor() as usize).clamp(12, 22);
+    let seg_gap = 1.5;
+    let seg_h =
+        ((inner.height() - (segments as f32 - 1.0) * seg_gap) / segments as f32).max(1.5);
+
+    let levels = [m_level, s_level];
+    for (ch_idx, level) in levels.into_iter().enumerate() {
+        let x0 = inner.min.x + ch_idx as f32 * (col_w + 3.0);
+        let lit = (level * segments as f32).ceil() as usize;
+        for s in 0..segments {
+            let y1 = inner.max.y - s as f32 * (seg_h + seg_gap);
+            let y0 = (y1 - seg_h).max(inner.min.y);
+            let seg_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + col_w, y1));
+            let frac = (s as f32 + 0.5) / segments as f32;
+            let seg_lufs = min_lufs + frac * (max_lufs - min_lufs);
+            let color = if s >= lit {
+                Color32::from_rgb(20, 24, 33)
+            } else if seg_lufs >= -6.0 {
+                WARN_RED
+            } else if seg_lufs >= -11.0 {
+                WARN_AMBER
+            } else {
+                KEY_LOCK_GREEN
+            };
+            painter.rect_filled(seg_rect, 1.5, color);
+        }
+    }
+
+    // Crisp horizontal reference marker at target LUFS (e.g. -14 LUFS)
+    let target_y = inner.max.y - target_norm * inner.height();
+    painter.line_segment(
+        [
+            Pos2::new(rect.min.x + 1.0, target_y),
+            Pos2::new(rect.max.x - 1.0, target_y),
+        ],
+        Stroke::new(1.5_f32, Color32::WHITE),
+    );
 }
 
 pub fn draw_waveform(

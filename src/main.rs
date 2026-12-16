@@ -15,15 +15,15 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RustDJ — Studio Dark • Key Lock • ASIO • HD")
-            .with_inner_size([1320.0, 800.0])
+            .with_title("StagePlay — Console Pro • Live Playback • Tom • LUFS • VH • ASIO")
+            .with_inner_size([1340.0, 820.0])
             .with_min_inner_size([1024.0, 660.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 
     eframe::run_native(
-        "RustDJ",
+        "StagePlay",
         native_options,
         Box::new(|cc| Ok(Box::new(ui::RustDjApp::new(cc)))),
     )

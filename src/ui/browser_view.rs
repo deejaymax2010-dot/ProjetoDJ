@@ -10,7 +10,8 @@ use crate::library::fs_browser::{
 };
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
-    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, format_time, scaled,
+    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER, WARN_RED, format_time,
+    scaled,
 };
 use egui::{
     Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, TextEdit, TextWrapMode, Ui,
@@ -32,6 +33,7 @@ pub struct BrowserUiState {
     pub new_playlist_name: String,
     pub renaming_playlist: Option<(i64, String)>,
     pub focus_search_requested: bool,
+    #[allow(dead_code)]
     pub bpm_filter_enabled: bool,
     pub scan_status: Option<String>,
 }
@@ -66,6 +68,8 @@ pub enum BrowserAction {
     SearchChanged,
     LoadTrack { deck: DeckId, track: Box<TrackRecord> },
     LoadTrackAuto { track: Box<TrackRecord> },
+    PreviewTrack { track: Box<TrackRecord> },
+    SetTrackQuality { track_id: i64, rating: u8 },
     AddToPlaylist { playlist_id: i64, track_id: i64 },
     RemovePlaylistItem(i64),
     MovePlaylistItem { playlist_id: i64, from_idx: usize, to_idx: usize },
@@ -84,6 +88,7 @@ pub enum BrowserAction {
     HdRemoveSavedFolder(String),
     HdLoadFile { deck: DeckId, path: PathBuf },
     HdLoadFileAuto { path: PathBuf },
+    HdPreviewFile { path: PathBuf },
     HdAddFileToPlaylist { playlist_id: i64, path: PathBuf },
 }
 
@@ -1035,10 +1040,10 @@ fn draw_hd_area(
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(38.0, font_scale))) // Tipo / ✔
         .column(Column::remainder().at_least(180.0)) // Nome / Título
-        .column(Column::initial(155.0).at_least(85.0)) // Artista / Formato
-        .column(Column::exact(scaled(68.0, font_scale))) // BPM
-        .column(Column::exact(scaled(84.0, font_scale))) // Tempo / Tam.
-        .column(Column::exact(scaled(146.0, font_scale))) // Ações
+        .column(Column::initial(150.0).at_least(85.0)) // Artista / Formato
+        .column(Column::exact(scaled(64.0, font_scale))) // Tom
+        .column(Column::exact(scaled(78.0, font_scale))) // Tempo / Tam.
+        .column(Column::exact(scaled(168.0, font_scale))) // Ações (Preview + A + B + PL)
         .header(header_h, |mut header| {
             let hdr_sz = scaled(13.0, font_scale);
             header.col(|ui| {
@@ -1061,7 +1066,7 @@ fn draw_hd_area(
                 );
             });
             header.col(|ui| {
-                ui.label(RichText::new("BPM").size(hdr_sz).strong().color(TEXT_MUTED));
+                ui.label(RichText::new("Tom").size(hdr_sz).strong().color(TEXT_MUTED));
             });
             header.col(|ui| {
                 ui.label(
@@ -1073,7 +1078,7 @@ fn draw_hd_area(
             });
             header.col(|ui| {
                 ui.label(
-                    RichText::new("Carregar")
+                    RichText::new("Preview / Carregar")
                         .size(hdr_sz)
                         .strong()
                         .color(TEXT_MUTED),
@@ -1233,17 +1238,18 @@ fn draw_hd_area(
                     });
 
                     row.col(|ui| {
-                        let bpm_txt = file
+                        let key_txt = file
                             .db_track
                             .as_ref()
-                            .and_then(|t| t.bpm)
-                            .map(|b| format!("{b:.1}"))
+                            .and_then(|t| t.saved_pitch_semitones)
+                            .map(|st| format!("{st:+.1}st"))
                             .unwrap_or_else(|| "—".to_string());
+                        let key_col = if key_txt == "—" { TEXT_MUTED } else { DECK_A };
                         ui.label(
-                            RichText::new(bpm_txt)
+                            RichText::new(key_txt)
                                 .monospace()
                                 .size(meta_sz)
-                                .color(TEXT_PRIMARY),
+                                .color(key_col),
                         );
                     });
 
@@ -1264,6 +1270,30 @@ fn draw_hd_area(
 
                     row.col(|ui| {
                         ui.horizontal(|ui| {
+                            let is_vid = is_supported_video_ext(&file.path);
+                            let prv_ico = if is_vid { "🎬" } else { "🎧" };
+                            let prv_tip = if is_vid {
+                                "Preview de Vídeo (janela separada sem interromper o telão)"
+                            } else {
+                                "Preview no fone (sem mexer nos decks)"
+                            };
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(prv_ico)
+                                            .size(scaled(12.5, font_scale))
+                                            .color(DECK_B),
+                                    )
+                                    .min_size(Vec2::new(28.0, btn_h)),
+                                )
+                                .on_hover_text(prv_tip)
+                                .clicked()
+                            {
+                                action_btn_clicked = true;
+                                actions.push(BrowserAction::HdPreviewFile {
+                                    path: file.path.clone(),
+                                });
+                            }
                             if ui
                                 .add(
                                     Button::new(
@@ -1272,7 +1302,7 @@ fn draw_hd_area(
                                             .strong()
                                             .color(DECK_A),
                                     )
-                                    .min_size(Vec2::new(30.0, btn_h)),
+                                    .min_size(Vec2::new(28.0, btn_h)),
                                 )
                                 .on_hover_text("Carregar diretamente no Deck A")
                                 .clicked()
@@ -1291,7 +1321,7 @@ fn draw_hd_area(
                                             .strong()
                                             .color(DECK_B),
                                     )
-                                    .min_size(Vec2::new(30.0, btn_h)),
+                                    .min_size(Vec2::new(28.0, btn_h)),
                                 )
                                 .on_hover_text("Carregar diretamente no Deck B")
                                 .clicked()
@@ -1306,9 +1336,9 @@ fn draw_hd_area(
                                 && ui
                                     .add(
                                         Button::new(
-                                            RichText::new("+PL").size(scaled(12.5, font_scale)),
+                                            RichText::new("+PL").size(scaled(12.0, font_scale)),
                                         )
-                                        .min_size(Vec2::new(40.0, btn_h)),
+                                        .min_size(Vec2::new(36.0, btn_h)),
                                     )
                                     .on_hover_text("Adicionar à playlist selecionada")
                                     .clicked()
@@ -1340,22 +1370,22 @@ fn draw_library_area(
     filter: &mut SearchFilter,
     tracks: &[TrackRecord],
     playlists: &[PlaylistRecord],
-    reference_bpm: Option<f64>,
+    _reference_bpm: Option<f64>,
     font_scale: f32,
     actions: &mut Vec<BrowserAction>,
 ) {
-    // Search & Filters toolbar
+    // Search & Playback Filters toolbar
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new("🔍 Buscar:")
-                .size(scaled(13.5, font_scale))
+                .size(scaled(13.0, font_scale))
                 .strong()
                 .color(TEXT_MUTED),
         );
         let search_resp = ui.add(
             TextEdit::singleline(&mut filter.query)
-                .hint_text("Título, artista, pasta... (Ctrl+F)")
-                .desired_width(250.0),
+                .hint_text("Título, artista, pasta, nota... (Ctrl+F)")
+                .desired_width(240.0),
         );
         if ui_state.focus_search_requested {
             search_resp.request_focus();
@@ -1374,13 +1404,13 @@ fn draw_library_area(
         for (pf, label) in [
             (PlayedFilter::All, "Todas"),
             (PlayedFilter::Unplayed, "Não tocadas"),
-            (PlayedFilter::Played, "Já tocadas ✔"),
+            (PlayedFilter::Played, "Tocadas ✔"),
         ] {
             let selected = filter.played_filter == pf;
             if ui
                 .selectable_label(
                     selected,
-                    RichText::new(label).size(scaled(13.0, font_scale)),
+                    RichText::new(label).size(scaled(12.5, font_scale)),
                 )
                 .clicked()
                 && !selected
@@ -1390,29 +1420,39 @@ fn draw_library_area(
             }
         }
 
-        let bpm_label = match reference_bpm {
-            Some(b) => format!("BPM ≈ {:.0} (±8)", b),
-            None => "BPM próximo".to_string(),
-        };
+        // Filter: Quality 4+ stars
+        let q4_active = filter.min_quality >= 4;
         if ui
-            .add_enabled(
-                reference_bpm.is_some(),
-                Button::new(RichText::new(bpm_label).size(scaled(13.0, font_scale))).fill(
-                    if ui_state.bpm_filter_enabled {
-                        Color32::from_rgba_unmultiplied(0, 210, 255, 55)
-                    } else {
-                        BG_ELEVATED
-                    },
-                ),
+            .add(
+                Button::new(
+                    RichText::new("★ 4+")
+                        .size(scaled(12.0, font_scale))
+                        .color(if q4_active { DARK_TEXT_ON_ACCENT } else { WARN_AMBER }),
+                )
+                .fill(if q4_active { WARN_AMBER } else { BG_ELEVATED }),
             )
+            .on_hover_text("Mostrar apenas playbacks qualificados como Ótima/Estúdio (4★ ou 5★)")
             .clicked()
         {
-            ui_state.bpm_filter_enabled = !ui_state.bpm_filter_enabled;
-            filter.bpm_center = if ui_state.bpm_filter_enabled {
-                reference_bpm
-            } else {
-                None
-            };
+            filter.min_quality = if q4_active { 0 } else { 4 };
+            actions.push(BrowserAction::SearchChanged);
+        }
+
+        // Filter: Saved Key only
+        let key_active = filter.only_saved_key;
+        if ui
+            .add(
+                Button::new(
+                    RichText::new("Tom Salvo")
+                        .size(scaled(12.0, font_scale))
+                        .color(if key_active { DARK_TEXT_ON_ACCENT } else { DECK_A }),
+                )
+                .fill(if key_active { DECK_A } else { BG_ELEVATED }),
+            )
+            .on_hover_text("Mostrar apenas playbacks com tonalidade salva")
+            .clicked()
+        {
+            filter.only_saved_key = !key_active;
             actions.push(BrowserAction::SearchChanged);
         }
 
@@ -1425,7 +1465,7 @@ fn draw_library_area(
                     .unwrap_or("Playlist");
                 egui::ComboBox::from_id_salt("target_pl_combo")
                     .selected_text(format!("+PL: {target_name}"))
-                    .width(126.0)
+                    .width(120.0)
                     .show_ui(ui, |ui| {
                         for pl in playlists {
                             ui.selectable_value(
@@ -1438,7 +1478,7 @@ fn draw_library_area(
             }
             ui.label(
                 RichText::new(format!("{} faixas", tracks.len()))
-                    .size(scaled(13.0, font_scale))
+                    .size(scaled(12.5, font_scale))
                     .color(TEXT_MUTED),
             );
         });
@@ -1456,40 +1496,50 @@ fn draw_library_area(
         .resizable(true)
         .sense(egui::Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(scaled(38.0, font_scale))) // Played ✔
-        .column(Column::remainder().at_least(170.0)) // Title
-        .column(Column::initial(155.0).at_least(85.0)) // Artist
-        .column(Column::exact(scaled(68.0, font_scale))) // BPM
-        .column(Column::exact(scaled(64.0, font_scale))) // Duration
-        .column(Column::exact(scaled(46.0, font_scale))) // Play count
-        .column(Column::exact(scaled(136.0, font_scale))) // Actions
+        .column(Column::exact(scaled(34.0, font_scale))) // Preview 🎧/🎬
+        .column(Column::exact(scaled(28.0, font_scale))) // Played ✔
+        .column(Column::remainder().at_least(170.0)) // Title + Artist + Note
+        .column(Column::exact(scaled(64.0, font_scale))) // Tom Salvo
+        .column(Column::exact(scaled(122.0, font_scale))) // Qualidade ★
+        .column(Column::exact(scaled(46.0, font_scale))) // Tocadas
+        .column(Column::exact(scaled(54.0, font_scale))) // LUFS
+        .column(Column::exact(scaled(54.0, font_scale))) // Duração
+        .column(Column::exact(scaled(122.0, font_scale))) // Ações
         .header(header_h, |mut header| {
-            let hdr_sz = scaled(13.0, font_scale);
+            let hdr_sz = scaled(12.5, font_scale);
+            header.col(|ui| {
+                ui.label(RichText::new("🎧").size(hdr_sz).color(DECK_B));
+            });
             header.col(|ui| {
                 ui.label(RichText::new("✔").size(hdr_sz).strong().color(TEXT_MUTED));
             });
             header.col(|ui| {
-                if sort_header_btn(ui, "Título", SortColumn::Title, filter, font_scale) {
+                if sort_header_btn(ui, "Título / Playback", SortColumn::Title, filter, font_scale) {
                     actions.push(BrowserAction::SearchChanged);
                 }
             });
             header.col(|ui| {
-                if sort_header_btn(ui, "Artista", SortColumn::Artist, filter, font_scale) {
+                if sort_header_btn(ui, "Tom", SortColumn::SavedKey, filter, font_scale) {
                     actions.push(BrowserAction::SearchChanged);
                 }
             });
             header.col(|ui| {
-                if sort_header_btn(ui, "BPM", SortColumn::Bpm, filter, font_scale) {
-                    actions.push(BrowserAction::SearchChanged);
-                }
-            });
-            header.col(|ui| {
-                if sort_header_btn(ui, "Duração", SortColumn::Duration, filter, font_scale) {
+                if sort_header_btn(ui, "Qualidade", SortColumn::Quality, filter, font_scale) {
                     actions.push(BrowserAction::SearchChanged);
                 }
             });
             header.col(|ui| {
                 if sort_header_btn(ui, "Toc.", SortColumn::PlayCount, filter, font_scale) {
+                    actions.push(BrowserAction::SearchChanged);
+                }
+            });
+            header.col(|ui| {
+                if sort_header_btn(ui, "LUFS", SortColumn::Lufs, filter, font_scale) {
+                    actions.push(BrowserAction::SearchChanged);
+                }
+            });
+            header.col(|ui| {
+                if sort_header_btn(ui, "Tempo", SortColumn::Duration, filter, font_scale) {
                     actions.push(BrowserAction::SearchChanged);
                 }
             });
@@ -1511,17 +1561,43 @@ fn draw_library_area(
                 } else {
                     TEXT_PRIMARY
                 };
-                let item_sz = scaled(14.5, font_scale);
-                let meta_sz = scaled(13.5, font_scale);
-                let btn_h = scaled(24.0, font_scale);
+                let item_sz = scaled(13.5, font_scale);
+                let meta_sz = scaled(12.5, font_scale);
+                let btn_h = scaled(23.0, font_scale);
                 let mut action_btn_clicked = false;
                 let mut label_dbl_clicked = false;
 
+                // Preview 🎧 / 🎬
+                row.col(|ui| {
+                    let ico = if is_video { "🎬" } else { "🎧" };
+                    let tip = if is_video {
+                        "Preview de Vídeo (janela separada sem interromper o telão)"
+                    } else {
+                        "Pré-escuta no fone (sem mexer nos decks)"
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(ico).size(scaled(12.5, font_scale)).color(DECK_B))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(26.0, btn_h)),
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        action_btn_clicked = true;
+                        actions.push(BrowserAction::PreviewTrack {
+                            track: Box::new(track.clone()),
+                        });
+                    }
+                });
+
+                // Played ✔
                 row.col(|ui| {
                     let (badge, col, tip) = if track.played_in_session {
-                        ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
+                        ("✔", KEY_LOCK_GREEN, "Já tocada nesta sessão")
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
+                        ("▶", DECK_B, "Vídeo")
                     } else {
                         ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
@@ -1529,16 +1605,23 @@ fn draw_library_area(
                         .on_hover_text(tip);
                 });
 
+                // Title + Artist + Stage Note indicator
                 row.col(|ui| {
-                    let title_text = if is_video {
+                    let mut display = if is_video {
                         format!("[VID] {}", track.title)
                     } else {
                         track.title.clone()
                     };
+                    if !track.artist.is_empty() {
+                        display.push_str(&format!(" — {}", track.artist));
+                    }
+                    if !track.stage_note.is_empty() {
+                        display.push_str(&format!("  [● {}]", track.stage_note));
+                    }
                     let r = ui
                         .add(
                             egui::Label::new(
-                                RichText::new(title_text).size(item_sz).color(text_col),
+                                RichText::new(display).size(item_sz).color(text_col),
                             )
                             .truncate()
                             .sense(egui::Sense::click()),
@@ -1552,34 +1635,119 @@ fn draw_library_area(
                     }
                 });
 
+                // Saved Key (Tom Salvo)
                 row.col(|ui| {
-                    let r = ui.add(
-                        egui::Label::new(
-                            RichText::new(&track.artist)
+                    if let Some(st) = track.saved_pitch_semitones {
+                        let col = if st.abs() < 0.05 {
+                            TEXT_SECONDARY
+                        } else if st > 0.0 {
+                            DECK_B
+                        } else {
+                            DECK_A
+                        };
+                        ui.label(
+                            RichText::new(format!("{st:+.1} st"))
+                                .monospace()
+                                .strong()
                                 .size(meta_sz)
-                                .color(TEXT_SECONDARY),
-                        )
-                        .truncate()
-                        .sense(egui::Sense::click()),
-                    );
-                    if r.double_clicked() {
-                        label_dbl_clicked = true;
+                                .color(col),
+                        );
+                    } else {
+                        ui.label(RichText::new("—").size(meta_sz).color(TEXT_MUTED));
                     }
                 });
 
+                // Quality stars (clickable directly in the library!)
                 row.col(|ui| {
-                    let bpm_txt = track
-                        .bpm
-                        .map(|b| format!("{b:.1}"))
-                        .unwrap_or_else(|| "...".to_string());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let cur_q = track.quality_rating;
+                        for star in 1..=5u8 {
+                            let lit = star <= cur_q;
+                            let star_col = if lit {
+                                WARN_AMBER
+                            } else {
+                                Color32::from_rgb(56, 65, 82)
+                            };
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("★")
+                                            .size(scaled(12.0, font_scale))
+                                            .color(star_col),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(13.0, 18.0)),
+                                )
+                                .on_hover_text(format!(
+                                    "Definir qualidade: {star}★ ({})",
+                                    TrackRecord::quality_label(star)
+                                ))
+                                .clicked()
+                            {
+                                action_btn_clicked = true;
+                                let next_q = if cur_q == star { 0 } else { star };
+                                actions.push(BrowserAction::SetTrackQuality {
+                                    track_id: track.id,
+                                    rating: next_q,
+                                });
+                            }
+                        }
+                        if cur_q > 0 {
+                            ui.add_space(3.0);
+                            let lbl_col = match cur_q {
+                                5 => KEY_LOCK_GREEN,
+                                4 => WARN_AMBER,
+                                3 => TEXT_SECONDARY,
+                                _ => WARN_RED,
+                            };
+                            ui.label(
+                                RichText::new(TrackRecord::quality_label(cur_q))
+                                    .size(scaled(10.0, font_scale))
+                                    .color(lbl_col),
+                            );
+                        }
+                    });
+                });
+
+                // Play count
+                row.col(|ui| {
+                    let pc_col = if track.play_count > 0 {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
                     ui.label(
-                        RichText::new(bpm_txt)
+                        RichText::new(format!("{}x", track.play_count))
                             .monospace()
                             .size(meta_sz)
-                            .color(TEXT_PRIMARY),
+                            .color(pc_col),
                     );
                 });
 
+                // Integrated LUFS
+                row.col(|ui| {
+                    if let Some(lufs) = track.lufs_integrated {
+                        let col = if lufs >= -9.0 {
+                            WARN_AMBER
+                        } else if lufs <= -19.0 {
+                            DECK_B
+                        } else {
+                            KEY_LOCK_GREEN
+                        };
+                        ui.label(
+                            RichText::new(format!("{lufs:.1}"))
+                                .monospace()
+                                .size(meta_sz)
+                                .color(col),
+                        );
+                    } else {
+                        ui.label(RichText::new("—").size(meta_sz).color(TEXT_MUTED));
+                    }
+                });
+
+                // Duration
                 row.col(|ui| {
                     ui.label(
                         RichText::new(format_time(track.duration_secs))
@@ -1589,26 +1757,18 @@ fn draw_library_area(
                     );
                 });
 
-                row.col(|ui| {
-                    ui.label(
-                        RichText::new(format!("{}", track.play_count))
-                            .monospace()
-                            .size(meta_sz)
-                            .color(TEXT_MUTED),
-                    );
-                });
-
+                // Actions: A / B / +PL
                 row.col(|ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .add(
                                 Button::new(
                                     RichText::new("A")
-                                        .size(scaled(13.0, font_scale))
+                                        .size(scaled(12.5, font_scale))
                                         .strong()
                                         .color(DECK_A),
                                 )
-                                .min_size(Vec2::new(28.0, btn_h)),
+                                .min_size(Vec2::new(26.0, btn_h)),
                             )
                             .on_hover_text("Carregar no Deck A")
                             .clicked()
@@ -1623,11 +1783,11 @@ fn draw_library_area(
                             .add(
                                 Button::new(
                                     RichText::new("B")
-                                        .size(scaled(13.0, font_scale))
+                                        .size(scaled(12.5, font_scale))
                                         .strong()
                                         .color(DECK_B),
                                 )
-                                .min_size(Vec2::new(28.0, btn_h)),
+                                .min_size(Vec2::new(26.0, btn_h)),
                             )
                             .on_hover_text("Carregar no Deck B")
                             .clicked()
@@ -1642,9 +1802,9 @@ fn draw_library_area(
                             && ui
                                 .add(
                                     Button::new(
-                                        RichText::new("+PL").size(scaled(12.5, font_scale)),
+                                        RichText::new("+PL").size(scaled(11.5, font_scale)),
                                     )
-                                    .min_size(Vec2::new(38.0, btn_h)),
+                                    .min_size(Vec2::new(34.0, btn_h)),
                                 )
                                 .on_hover_text("Adicionar à playlist selecionada")
                                 .clicked()

@@ -1,4 +1,5 @@
 use crate::audio::decode::{TrackAudio, decode_for_fast_analysis, extract_mono_window_for_bpm};
+use crate::audio::dsp::compute_integrated_lufs;
 use crate::library::db::LibraryDb;
 use crate::library::is_supported_video_ext;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -14,6 +15,7 @@ pub struct AnalysisResult {
     pub bpm: Option<f64>,
     pub peaks: Vec<u8>,
     pub duration_secs: f64,
+    pub lufs_integrated: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,17 +115,22 @@ impl AnalysisWorker {
                     if let Some(audio) = job.predecoded {
                         let (mono, sr) = extract_mono_window_for_bpm(&audio, 32.0);
                         let bpm = analyze_samples_bpm(&mono, sr);
+                        let lufs = compute_integrated_lufs(&audio.samples_i16, audio.sample_rate);
                         let _ = db.update_track_analysis(
                             job.track_id,
                             bpm,
                             &audio.waveform_peaks,
                             Some(audio.duration_secs),
                         );
+                        if let Some(lufs_val) = lufs {
+                            let _ = db.update_track_lufs(job.track_id, lufs_val);
+                        }
                         let _ = tx.send(AnalysisResult {
                             track_id: job.track_id,
                             bpm,
                             peaks: audio.waveform_peaks.clone(),
                             duration_secs: audio.duration_secs,
+                            lufs_integrated: lufs,
                         });
                     } else {
                         match decode_for_fast_analysis(Path::new(&job.path)) {
@@ -146,11 +153,12 @@ impl AnalysisWorker {
                                     bpm,
                                     peaks: fast.waveform_peaks,
                                     duration_secs: fast.duration_secs,
+                                    lufs_integrated: None,
                                 });
                             }
                             Err(err) => {
                                 log::warn!(
-                                    "Falha ao decodificar {:?} para BPM: {err}",
+                                    "Falha ao decodificar {:?} para análise: {err}",
                                     job.path
                                 );
                             }

@@ -1166,7 +1166,7 @@ impl eframe::App for RustDjApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("v0.3")
+                        RichText::new("v0.4")
                             .size(scaled(11.5, font_scale))
                             .color(TEXT_MUTED),
                     );
@@ -1417,7 +1417,7 @@ impl eframe::App for RustDjApp {
 
                 let total_w = ui.available_width();
                 let mixer_w = scaled(308.0, font_scale.max(1.0)).min(370.0);
-                let console_h = scaled(220.0, font_scale.max(1.0));
+                let console_h = scaled(248.0, font_scale.max(1.0));
                 let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(280.0);
 
                 ui.horizontal_top(|ui| {

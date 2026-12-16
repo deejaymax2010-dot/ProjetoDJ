@@ -613,6 +613,154 @@ pub fn draw_deck_panel(
                             }
                         });
                     });
+
+                    ui.add_space(3.0);
+
+                    // Second row: TOM (Pitch Shift in semitones) + FORMANT SHIFT (ReaPitch style)
+                    let mut pitch_st = shared.pitch_semitones();
+                    let mut formant_st = shared.formant_semitones();
+                    let mut formant_auto = shared.formant_auto.load(Ordering::Acquire);
+                    let row_btn_h = scaled(20.0, font_scale);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("TOM")
+                                .size(scaled(11.5, font_scale))
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+
+                        if ui
+                            .add(
+                                Button::new(RichText::new("-").size(scaled(12.5, font_scale)).strong())
+                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                            )
+                            .on_hover_text("Descer 1 semitom")
+                            .clicked()
+                        {
+                            pitch_st = (pitch_st - 1.0).clamp(-6.0, 6.0);
+                            if formant_auto {
+                                formant_st = -pitch_st;
+                            }
+                            deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
+                        }
+
+                        ui.label(
+                            RichText::new(format!("{pitch_st:+.1}st"))
+                                .monospace()
+                                .size(scaled(12.0, font_scale))
+                                .strong()
+                                .color(if pitch_st.abs() < 0.05 { TEXT_MUTED } else { accent }),
+                        );
+
+                        if ui
+                            .add(
+                                Button::new(RichText::new("+").size(scaled(12.5, font_scale)).strong())
+                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                            )
+                            .on_hover_text("Subir 1 semitom")
+                            .clicked()
+                        {
+                            pitch_st = (pitch_st + 1.0).clamp(-6.0, 6.0);
+                            if formant_auto {
+                                formant_st = -pitch_st;
+                            }
+                            deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
+                        }
+
+                        ui.separator();
+
+                        ui.label(
+                            RichText::new("FORMANT")
+                                .size(scaled(11.5, font_scale))
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+
+                        if ui
+                            .add(
+                                Button::new(RichText::new("-").size(scaled(12.5, font_scale)).strong())
+                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                            )
+                            .on_hover_text("Baixar Formant Shift (-0.5 semitom)")
+                            .clicked()
+                        {
+                            formant_st = ((formant_st - 0.5) * 2.0).round() / 2.0;
+                            formant_st = formant_st.clamp(-6.0, 6.0);
+                            deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
+                        }
+
+                        ui.label(
+                            RichText::new(format!("{formant_st:+.1}st"))
+                                .monospace()
+                                .size(scaled(12.0, font_scale))
+                                .strong()
+                                .color(if formant_st.abs() < 0.05 {
+                                    TEXT_MUTED
+                                } else {
+                                    KEY_LOCK_GREEN
+                                }),
+                        );
+
+                        if ui
+                            .add(
+                                Button::new(RichText::new("+").size(scaled(12.5, font_scale)).strong())
+                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                            )
+                            .on_hover_text("Subir Formant Shift (+0.5 semitom)")
+                            .clicked()
+                        {
+                            formant_st = ((formant_st + 0.5) * 2.0).round() / 2.0;
+                            formant_st = formant_st.clamp(-6.0, 6.0);
+                            deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("0").size(scaled(11.5, font_scale)))
+                                        .min_size(Vec2::new(24.0, row_btn_h)),
+                                )
+                                .on_hover_text("Resetar Tom e Formant Shift para 0.0")
+                                .clicked()
+                            {
+                                deck.set_pitch_formant(0.0, 0.0, formant_auto);
+                            }
+
+                            let auto_fill = if formant_auto {
+                                KEY_LOCK_GREEN
+                            } else {
+                                BG_ELEVATED
+                            };
+                            let auto_fg = if formant_auto {
+                                DARK_TEXT_ON_ACCENT
+                            } else {
+                                TEXT_MUTED
+                            };
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("AUTO")
+                                            .size(scaled(11.0, font_scale))
+                                            .strong()
+                                            .color(auto_fg),
+                                    )
+                                    .fill(auto_fill)
+                                    .min_size(Vec2::new(44.0, row_btn_h)),
+                                )
+                                .on_hover_text(
+                                    "Preservar Formantes automaticamente: ao subir +2st no Tom, compensa -2st no Formant",
+                                )
+                                .clicked()
+                            {
+                                formant_auto = !formant_auto;
+                                if formant_auto {
+                                    formant_st = -pitch_st;
+                                }
+                                deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
+                            }
+                        });
+                    });
                 });
         });
 

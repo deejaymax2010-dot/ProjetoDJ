@@ -2,6 +2,7 @@ pub mod deck;
 pub mod decode;
 pub mod devices;
 pub mod dsp;
+pub mod formant;
 
 use crate::audio::deck::{AudioFrame, DeckHandle, DeckId, DeckShared};
 use crate::audio::devices::{

@@ -1,4 +1,5 @@
 use crate::audio::decode::TrackAudio;
+use crate::audio::formant::StereoFormantShifter;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
@@ -45,6 +46,9 @@ pub struct DeckShared {
     pub source_sample_rate: AtomicU32,
     pub tempo_ratio_bits: AtomicU32,
     pub key_lock: AtomicBool,
+    pub pitch_semitones_bits: AtomicU32,
+    pub formant_semitones_bits: AtomicU32,
+    pub formant_auto: AtomicBool,
     pub cue_frame: AtomicU64,
     pub volume_bits: AtomicU32,
     pub eq_low_bits: AtomicU32,
@@ -67,6 +71,9 @@ impl DeckShared {
             source_sample_rate: AtomicU32::new(44_100),
             tempo_ratio_bits: AtomicU32::new(1.0_f32.to_bits()),
             key_lock: AtomicBool::new(true),
+            pitch_semitones_bits: AtomicU32::new(0.0_f32.to_bits()),
+            formant_semitones_bits: AtomicU32::new(0.0_f32.to_bits()),
+            formant_auto: AtomicBool::new(true),
             cue_frame: AtomicU64::new(0),
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             eq_low_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -89,6 +96,28 @@ impl DeckShared {
     pub fn set_tempo_ratio(&self, ratio: f32) {
         self.tempo_ratio_bits
             .store(ratio.clamp(0.5, 2.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn pitch_semitones(&self) -> f32 {
+        f32::from_bits(self.pitch_semitones_bits.load(Ordering::Relaxed)).clamp(-12.0, 12.0)
+    }
+
+    #[inline]
+    pub fn set_pitch_semitones(&self, st: f32) {
+        self.pitch_semitones_bits
+            .store(st.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn formant_semitones(&self) -> f32 {
+        f32::from_bits(self.formant_semitones_bits.load(Ordering::Relaxed)).clamp(-12.0, 12.0)
+    }
+
+    #[inline]
+    pub fn set_formant_semitones(&self, st: f32) {
+        self.formant_semitones_bits
+            .store(st.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -153,6 +182,7 @@ pub enum DeckCommand {
     Pause,
     Seek(u64),
     SetTempo { ratio: f32, key_lock: bool },
+    SetPitchFormant { pitch_semitones: f32, formant_semitones: f32 },
     SetOutputSampleRate(u32),
 }
 
@@ -262,22 +292,36 @@ impl DeckHandle {
         });
     }
 
+    pub fn set_pitch_formant(&self, pitch_st: f32, formant_st: f32, formant_auto: bool) {
+        let p = pitch_st.clamp(-12.0, 12.0);
+        let f = formant_st.clamp(-12.0, 12.0);
+        self.shared.set_pitch_semitones(p);
+        self.shared.set_formant_semitones(f);
+        self.shared.formant_auto.store(formant_auto, Ordering::Release);
+        let _ = self.cmd_tx.send(DeckCommand::SetPitchFormant {
+            pitch_semitones: p,
+            formant_semitones: f,
+        });
+    }
+
     pub fn set_output_sample_rate(&self, sr: u32) {
         let _ = self.cmd_tx.send(DeckCommand::SetOutputSampleRate(sr));
     }
 }
 
-fn build_parameters(ratio: f32, key_lock: bool) -> Parameters {
+fn build_parameters(ratio: f32, key_lock: bool, pitch_semitones: f32) -> Parameters {
     let clamped = (ratio as f64).clamp(0.5, 2.0);
     let tempo = TempoRate::new(clamped).unwrap_or(TempoRate::UNITY);
-    if key_lock {
-        Parameters::keylock(tempo)
+    let key_factor = 2.0_f64.powf((pitch_semitones as f64).clamp(-12.0, 12.0) / 12.0);
+    let target_pitch = if key_lock {
+        key_factor
     } else {
-        Parameters {
-            tempo,
-            pitch: PitchRatio::new(clamped).unwrap_or(PitchRatio::UNITY),
-            ..Parameters::default()
-        }
+        (clamped * key_factor).clamp(0.25, 4.0)
+    };
+    Parameters {
+        tempo,
+        pitch: PitchRatio::new(target_pitch).unwrap_or(PitchRatio::UNITY),
+        ..Parameters::default()
     }
 }
 
@@ -313,8 +357,12 @@ struct DeckWorker {
     epoch: u64,
     desired_ratio: f32,
     desired_key_lock: bool,
+    desired_pitch_st: f32,
+    desired_formant_st: f32,
     applied_ratio: f32,
     applied_key_lock: bool,
+    applied_pitch_st: f32,
+    formant_shifter: StereoFormantShifter,
     next_cmd_id: u64,
     last_schedule_at: Instant,
     supply_buf: Vec<f32>,
@@ -341,8 +389,12 @@ impl DeckWorker {
             epoch,
             desired_ratio: 1.0,
             desired_key_lock: true,
+            desired_pitch_st: 0.0,
+            desired_formant_st: 0.0,
             applied_ratio: 1.0,
             applied_key_lock: true,
+            applied_pitch_st: 0.0,
+            formant_shifter: StereoFormantShifter::new(),
             next_cmd_id: 1,
             last_schedule_at: Instant::now(),
             supply_buf: vec![0.0; 2048 * 2],
@@ -363,15 +415,23 @@ impl DeckWorker {
             DeckCommand::LoadTrack(audio, out_sr) => {
                 self.output_sr = out_sr.clamp(32_000, 192_000);
                 self.bump_epoch();
+                self.formant_shifter.reset();
                 self.desired_ratio = self.shared.tempo_ratio();
                 self.desired_key_lock = self.shared.key_lock.load(Ordering::Acquire);
-                let params = build_parameters(self.desired_ratio, self.desired_key_lock);
+                self.desired_pitch_st = self.shared.pitch_semitones();
+                self.desired_formant_st = self.shared.formant_semitones();
+                let params = build_parameters(
+                    self.desired_ratio,
+                    self.desired_key_lock,
+                    self.desired_pitch_st,
+                );
                 match create_session(&audio, self.output_sr, params) {
                     Ok(session) => {
                         self.session = Some(session);
                         self.audio = Some(audio);
                         self.applied_ratio = self.desired_ratio;
                         self.applied_key_lock = self.desired_key_lock;
+                        self.applied_pitch_st = self.desired_pitch_st;
                         self.last_pos_f64 = 0.0;
                     }
                     Err(err) => {
@@ -383,6 +443,7 @@ impl DeckWorker {
             }
             DeckCommand::Unload => {
                 self.bump_epoch();
+                self.formant_shifter.reset();
                 self.session = None;
                 self.audio = None;
                 self.last_pos_f64 = 0.0;
@@ -391,6 +452,7 @@ impl DeckWorker {
             DeckCommand::Seek(target) => {
                 if self.session.is_some() {
                     self.bump_epoch();
+                    self.formant_shifter.reset();
                     if let Some(session) = &mut self.session {
                         if let Err(err) = session.seek(target) {
                             log::warn!("Seek erro para frame {target}: {err}");
@@ -404,6 +466,13 @@ impl DeckWorker {
                 self.desired_ratio = ratio.clamp(0.5, 2.0);
                 self.desired_key_lock = key_lock;
             }
+            DeckCommand::SetPitchFormant {
+                pitch_semitones,
+                formant_semitones,
+            } => {
+                self.desired_pitch_st = pitch_semitones.clamp(-12.0, 12.0);
+                self.desired_formant_st = formant_semitones.clamp(-12.0, 12.0);
+            }
             DeckCommand::SetOutputSampleRate(new_sr) => {
                 let clamped = new_sr.clamp(32_000, 192_000);
                 if clamped == self.output_sr {
@@ -413,7 +482,12 @@ impl DeckWorker {
                 if let Some(audio) = self.audio.clone() {
                     let resume_frame = self.shared.position_frames.load(Ordering::Acquire);
                     self.bump_epoch();
-                    let params = build_parameters(self.desired_ratio, self.desired_key_lock);
+                    self.formant_shifter.reset();
+                    let params = build_parameters(
+                        self.desired_ratio,
+                        self.desired_key_lock,
+                        self.desired_pitch_st,
+                    );
                     if let Ok(mut session) = create_session(&audio, self.output_sr, params) {
                         if resume_frame > 0 {
                             let _ = session.seek(resume_frame);
@@ -421,6 +495,7 @@ impl DeckWorker {
                         self.session = Some(session);
                         self.applied_ratio = self.desired_ratio;
                         self.applied_key_lock = self.desired_key_lock;
+                        self.applied_pitch_st = self.desired_pitch_st;
                         self.last_pos_f64 = resume_frame as f64;
                     }
                 }
@@ -443,13 +518,18 @@ impl DeckWorker {
         };
         let ratio_diff = (self.desired_ratio - self.applied_ratio).abs();
         let kl_diff = self.desired_key_lock != self.applied_key_lock;
-        if ratio_diff < 0.0005 && !kl_diff {
+        let pitch_diff = (self.desired_pitch_st - self.applied_pitch_st).abs();
+        if ratio_diff < 0.0005 && !kl_diff && pitch_diff < 0.01 {
             return;
         }
         if self.last_schedule_at.elapsed() < Duration::from_millis(12) {
             return;
         }
-        let params = build_parameters(self.desired_ratio, self.desired_key_lock);
+        let params = build_parameters(
+            self.desired_ratio,
+            self.desired_key_lock,
+            self.desired_pitch_st,
+        );
         let cmd_id = self.next_cmd_id;
         self.next_cmd_id += 1;
         let horizon = session.commit_horizon();
@@ -457,6 +537,7 @@ impl DeckWorker {
             Ok(()) => {
                 self.applied_ratio = self.desired_ratio;
                 self.applied_key_lock = self.desired_key_lock;
+                self.applied_pitch_st = self.desired_pitch_st;
                 self.last_schedule_at = Instant::now();
             }
             Err(SessionError::Capacity) => {
@@ -556,6 +637,13 @@ impl DeckWorker {
             let new_pos = session.position();
             self.last_pos_f64 = new_pos;
 
+            // Real-time cepstral Formant Shift (zero-cost bypass when formant_semitones == 0)
+            self.formant_shifter.process_interleaved(
+                &mut self.output_buf[..stamp.frames * 2],
+                self.desired_formant_st,
+                self.output_sr,
+            );
+
             let n = stamp.frames as f64;
             for i in 0..stamp.frames {
                 let frac = (i + 1) as f64 / n;
@@ -629,7 +717,7 @@ impl DeckWorker {
 
 #[cfg(test)]
 pub fn render_for_test(audio: &TrackAudio, ratio: f32, key_lock: bool) -> Result<Vec<f32>, SessionError> {
-    let params = build_parameters(ratio, key_lock);
+    let params = build_parameters(ratio, key_lock, 0.0);
     let mut session = create_session(audio, audio.sample_rate, params)?;
     let mut supply_buf = vec![0.0f32; 2048 * 2];
     let mut out_block = vec![0.0f32; 512 * 2];

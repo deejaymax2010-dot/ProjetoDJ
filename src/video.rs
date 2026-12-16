@@ -185,6 +185,16 @@ impl FloatingVideoPlayer {
         let _ = self.send_seek(pos_secs);
     }
 
+    pub fn stop_deck(&mut self, deck: DeckId) {
+        if self.active_deck != Some(deck) || !self.is_open() {
+            return;
+        }
+        if self.send_pause(true) {
+            self.last_paused = Some(true);
+        }
+        let _ = self.send_seek(0.0);
+    }
+
     fn send_pause(&self, paused: bool) -> bool {
         let cmd = serde_json::json!({
             "command": ["set_property", "pause", paused]

@@ -16,6 +16,8 @@ pub struct DeckUiState {
     pub tap_times: VecDeque<Instant>,
     pub pitch_range_pct: f32,
     pub loading: bool,
+    pub is_video_only: bool,
+    pub video_playing: bool,
     pub on_air_secs: f32,
     pub marked_played_this_load: bool,
 }
@@ -28,6 +30,8 @@ impl Default for DeckUiState {
             tap_times: VecDeque::with_capacity(8),
             pitch_range_pct: 16.0,
             loading: false,
+            is_video_only: false,
+            video_playing: false,
             on_air_secs: 0.0,
             marked_played_this_load: false,
         }
@@ -38,6 +42,8 @@ pub enum DeckUiAction {
     UpdateTrackBpm { track_id: i64, new_bpm: f64 },
     SyncToOtherDeck,
     Seeked(f64),
+    VideoTogglePlay,
+    Stopped,
 }
 
 pub fn draw_deck_panel(
@@ -56,8 +62,13 @@ pub fn draw_deck_panel(
     };
 
     let shared = &deck.shared;
-    let is_playing = shared.playing.load(Ordering::Acquire);
     let has_track = shared.has_track.load(Ordering::Acquire);
+    let can_transport = (has_track || state.is_video_only) && !state.loading;
+    let is_playing = if state.is_video_only {
+        state.video_playing
+    } else {
+        shared.playing.load(Ordering::Acquire)
+    };
     let key_lock = shared.key_lock.load(Ordering::Acquire);
     let tempo_ratio = shared.tempo_ratio();
     let total_frames = shared.total_frames.load(Ordering::Acquire);
@@ -394,44 +405,76 @@ pub fn draw_deck_panel(
 
                 if ui
                     .add_enabled(
-                        has_track,
+                        can_transport,
                         Button::new(
                             RichText::new(play_label)
-                                .size(scaled(14.0, font_scale))
+                                .size(scaled(13.5, font_scale))
                                 .strong()
                                 .color(play_text_col),
                         )
                         .fill(play_fill)
-                        .min_size(Vec2::new(scaled(94.0, font_scale), btn_h)),
+                        .min_size(Vec2::new(scaled(84.0, font_scale), btn_h)),
                     )
                     .clicked()
                 {
-                    deck.toggle_play();
+                    if state.is_video_only {
+                        state.video_playing = !state.video_playing;
+                        action = Some(DeckUiAction::VideoTogglePlay);
+                    } else {
+                        deck.toggle_play();
+                    }
                 }
 
                 if ui
                     .add_enabled(
-                        has_track,
-                        Button::new(RichText::new("CUE").size(scaled(13.5, font_scale)).strong())
-                            .min_size(Vec2::new(scaled(58.0, font_scale), btn_h)),
+                        can_transport,
+                        Button::new(
+                            RichText::new("⏹ STOP")
+                                .size(scaled(13.0, font_scale))
+                                .strong(),
+                        )
+                        .min_size(Vec2::new(scaled(68.0, font_scale), btn_h)),
+                    )
+                    .on_hover_text("Para a reprodução e volta para o início (00:00)")
+                    .clicked()
+                {
+                    if state.is_video_only {
+                        state.video_playing = false;
+                    } else {
+                        deck.pause();
+                        deck.seek(0);
+                    }
+                    action = Some(DeckUiAction::Stopped);
+                }
+
+                if ui
+                    .add_enabled(
+                        can_transport,
+                        Button::new(RichText::new("CUE").size(scaled(13.0, font_scale)).strong())
+                            .min_size(Vec2::new(scaled(48.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Volta para o ponto CUE e pausa")
                     .clicked()
                 {
-                    deck.jump_to_cue_and_pause();
-                    let cue_secs = if total_frames > 0 {
-                        (cue_frame as f64 / total_frames as f64) * dur_secs
+                    if state.is_video_only {
+                        state.video_playing = false;
+                        action = Some(DeckUiAction::Stopped);
                     } else {
-                        0.0
-                    };
-                    action = Some(DeckUiAction::Seeked(cue_secs));
+                        deck.jump_to_cue_and_pause();
+                        let cue_secs = if total_frames > 0 {
+                            (cue_frame as f64 / total_frames as f64) * dur_secs
+                        } else {
+                            0.0
+                        };
+                        action = Some(DeckUiAction::Seeked(cue_secs));
+                    }
                 }
 
                 if ui
                     .add_enabled(
                         has_track,
-                        Button::new(RichText::new("SET CUE").size(scaled(12.5, font_scale)))
-                            .min_size(Vec2::new(scaled(72.0, font_scale), btn_h)),
+                        Button::new(RichText::new("SET CUE").size(scaled(12.0, font_scale)))
+                            .min_size(Vec2::new(scaled(62.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Marca o ponto CUE na posição atual")
                     .clicked()
@@ -451,12 +494,12 @@ pub fn draw_deck_panel(
                         .add(
                             Button::new(
                                 RichText::new(pfl_label)
-                                    .size(scaled(13.0, font_scale))
+                                    .size(scaled(12.5, font_scale))
                                     .strong()
                                     .color(pfl_text),
                             )
                             .fill(pfl_fill)
-                            .min_size(Vec2::new(scaled(84.0, font_scale), btn_h)),
+                            .min_size(Vec2::new(scaled(76.0, font_scale), btn_h)),
                         )
                         .on_hover_text("Pré-escuta no fone de ouvido (PFL)")
                         .clicked()

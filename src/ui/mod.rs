@@ -252,11 +252,15 @@ impl RustDjApp {
 
     fn load_track_auto_deck(&mut self, track: TrackRecord) {
         let a_has = self.audio.deck_a.shared.has_track.load(Ordering::Acquire)
+            || self.deck_a_ui.is_video_only
             || self.deck_a_ui.loading;
-        let a_playing = self.audio.deck_a.shared.playing.load(Ordering::Acquire);
+        let a_playing = self.audio.deck_a.shared.playing.load(Ordering::Acquire)
+            || self.deck_a_ui.video_playing;
         let b_has = self.audio.deck_b.shared.has_track.load(Ordering::Acquire)
+            || self.deck_b_ui.is_video_only
             || self.deck_b_ui.loading;
-        let b_playing = self.audio.deck_b.shared.playing.load(Ordering::Acquire);
+        let b_playing = self.audio.deck_b.shared.playing.load(Ordering::Acquire)
+            || self.deck_b_ui.video_playing;
 
         if let Some(target) = choose_deck_for_double_click(
             a_has,
@@ -358,7 +362,10 @@ impl RustDjApp {
         // Instant video path (< 0.3s): open directly in GPU-accelerated mpv without demuxing
         // hundreds of MB of video frames in Symphonia on CPU.
         if is_video {
+            self.audio.deck(deck).pause();
             ui_state.loading = false;
+            ui_state.is_video_only = true;
+            ui_state.video_playing = autoplay;
             match deck {
                 DeckId::A => self.pending_autoplay_a = false,
                 DeckId::B => self.pending_autoplay_b = false,
@@ -367,11 +374,15 @@ impl RustDjApp {
                 deck,
                 Path::new(&track.path),
                 false,
-                false,
+                !autoplay,
             ) {
                 Ok(()) => {
                     self.set_banner(
-                        format!("Vídeo '{}' aberto na janela flutuante", track.title),
+                        format!(
+                            "Vídeo '{}' pronto no {} (clique em PLAY)",
+                            track.title,
+                            deck.label()
+                        ),
                         false,
                     );
                 }
@@ -382,6 +393,8 @@ impl RustDjApp {
             return;
         }
 
+        ui_state.is_video_only = false;
+        ui_state.video_playing = false;
         ui_state.loading = true;
 
         // Instant 0ms load if this track is already in the small RAM LRU cache
@@ -709,6 +722,36 @@ impl RustDjApp {
             }
             DeckUiAction::Seeked(secs) => {
                 self.video_player.seek_deck(deck, secs);
+            }
+            DeckUiAction::VideoTogglePlay => {
+                let (playing, track_path) = match deck {
+                    DeckId::A => (
+                        self.deck_a_ui.video_playing,
+                        self.deck_a_ui.track.as_ref().map(|t| t.path.clone()),
+                    ),
+                    DeckId::B => (
+                        self.deck_b_ui.video_playing,
+                        self.deck_b_ui.track.as_ref().map(|t| t.path.clone()),
+                    ),
+                };
+                if !self.video_player.is_open()
+                    && let Some(path_str) = track_path
+                {
+                    if let Err(err) = self.video_player.open_for_deck(
+                        deck,
+                        Path::new(&path_str),
+                        false,
+                        !playing,
+                    ) {
+                        self.set_banner(err, true);
+                    }
+                } else {
+                    let tempo = self.audio.deck(deck).shared.tempo_ratio();
+                    self.video_player.sync_deck(deck, playing, 0.0, tempo);
+                }
+            }
+            DeckUiAction::Stopped => {
+                self.video_player.stop_deck(deck);
             }
         }
     }
@@ -1052,8 +1095,16 @@ impl eframe::App for RustDjApp {
             self.set_banner(msg, !self.audio.status.active);
         }
         if let Some(vdeck) = self.video_player.active_deck() {
+            let ui = match vdeck {
+                DeckId::A => &self.deck_a_ui,
+                DeckId::B => &self.deck_b_ui,
+            };
             let shared = &self.audio.deck(vdeck).shared;
-            let playing = shared.playing.load(Ordering::Acquire);
+            let playing = if ui.is_video_only {
+                ui.video_playing
+            } else {
+                shared.playing.load(Ordering::Acquire)
+            };
             let pos = shared.position_secs();
             let tempo = shared.tempo_ratio();
             self.video_player.sync_deck(vdeck, playing, pos, tempo);

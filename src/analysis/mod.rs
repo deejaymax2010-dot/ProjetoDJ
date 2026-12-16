@@ -115,7 +115,7 @@ impl AnalysisWorker {
                     if let Some(audio) = job.predecoded {
                         let (mono, sr) = extract_mono_window_for_bpm(&audio, 32.0);
                         let bpm = analyze_samples_bpm(&mono, sr);
-                        let lufs = compute_integrated_lufs(&audio.samples_i16, audio.sample_rate);
+                        let lufs = compute_integrated_lufs(&audio.pcm_i16, audio.sample_rate);
                         let _ = db.update_track_analysis(
                             job.track_id,
                             bpm,

@@ -289,7 +289,7 @@ impl DeckAudioSlot {
 
 #[inline]
 fn sample_track_linear(audio: &TrackAudio, pos_f: f64) -> (f32, f32) {
-    let total = audio.total_frames();
+    let total = (audio.pcm_i16.len() / 2).min(audio.total_frames as usize);
     if total == 0 || pos_f < 0.0 {
         return (0.0, 0.0);
     }
@@ -300,10 +300,10 @@ fn sample_track_linear(audio: &TrackAudio, pos_f: f64) -> (f32, f32) {
     let frac = (pos_f - idx as f64) as f32;
     let next_idx = (idx + 1).min(total - 1);
     let inv = 1.0_f32 / 32768.0_f32;
-    let l0 = audio.samples_i16[idx * 2] as f32 * inv;
-    let r0 = audio.samples_i16[idx * 2 + 1] as f32 * inv;
-    let l1 = audio.samples_i16[next_idx * 2] as f32 * inv;
-    let r1 = audio.samples_i16[next_idx * 2 + 1] as f32 * inv;
+    let l0 = audio.pcm_i16[idx * 2] as f32 * inv;
+    let r0 = audio.pcm_i16[idx * 2 + 1] as f32 * inv;
+    let l1 = audio.pcm_i16[next_idx * 2] as f32 * inv;
+    let r1 = audio.pcm_i16[next_idx * 2 + 1] as f32 * inv;
     (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
 }
 
@@ -329,7 +329,7 @@ impl PreviewSlot {
             mixer.preview_playing.store(false, Ordering::Relaxed);
             return (0.0, 0.0);
         };
-        let total = audio.total_frames();
+        let total = audio.total_frames as usize;
         if total == 0 || self.pos >= total as f64 {
             self.pos = 0.0;
             mixer.preview_pos_frames.store(0, Ordering::Relaxed);
@@ -385,7 +385,7 @@ impl VhSamplerState {
 
         for (i, pad) in self.pads.iter_mut().enumerate() {
             if let (Some(audio), Some(pos)) = (&pad.audio, &mut pad.pos) {
-                let total = audio.total_frames();
+                let total = audio.total_frames as usize;
                 if total > 0 && *pos < total as f64 {
                     let (l, r) = sample_track_linear(audio, *pos);
                     sum_l += l * pad.gain;
@@ -562,7 +562,7 @@ impl AudioEngine {
     }
 
     pub fn load_preview(&self, audio: Arc<TrackAudio>, autoplay: bool) {
-        let total = audio.total_frames() as u64;
+        let total = audio.total_frames;
         let sr = audio.sample_rate;
         if let Ok(mut st) = self.cb_state.lock() {
             st.preview.audio = Some(audio);

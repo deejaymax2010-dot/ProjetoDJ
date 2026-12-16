@@ -293,7 +293,8 @@ pub fn draw_deck_panel(
                 wf_h,
             ) && has_track
             {
-                deck.seek_fraction(seek_frac);
+                let target_frame = ((seek_frac as f64) * (total_frames as f64)).round() as u64;
+                deck.seek(target_frame);
                 action = Some(DeckUiAction::Seeked(seek_frac as f64 * dur_secs));
             }
 
@@ -636,7 +637,8 @@ pub fn draw_deck_panel(
                     if state.is_video_only {
                         state.video_playing = false;
                     } else {
-                        deck.stop_to_start();
+                        deck.pause();
+                        deck.seek(0);
                     }
                     action = Some(DeckUiAction::Stopped);
                 }

@@ -138,6 +138,7 @@ impl RustDjApp {
 
         let database_path = db_path_for(&config);
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
+        let _ = db.clear_previous_days_session_played();
         let audio = AudioEngine::start(&config.audio);
         audio.mixer.set_vh_vol(config.vh_volume);
         audio

@@ -1169,10 +1169,12 @@ fn draw_hd_area(
                     });
                 } else {
                     let file = filtered_files[idx - filtered_dirs.len()];
-                    let played = file
+                    let played_today = file
                         .db_track
                         .as_ref()
                         .is_some_and(|t| t.played_in_session);
+                    let play_count = file.db_track.as_ref().map(|t| t.play_count).unwrap_or(0);
+                    let used_before = !played_today && play_count > 0;
                     let title = file
                         .db_track
                         .as_ref()
@@ -1181,19 +1183,29 @@ fn draw_hd_area(
                         .unwrap_or(&file.stem);
 
                     row.col(|ui| {
-                        if played {
+                        if played_today {
                             ui.label(RichText::new("✔").size(item_sz).strong().color(KEY_LOCK_GREEN))
-                                .on_hover_text("Reconhecida automaticamente como já tocada nesta sessão");
+                                .on_hover_text("Tocada hoje");
+                        } else if used_before {
+                            ui.label(RichText::new("●").size(item_sz).strong().color(WARN_AMBER))
+                                .on_hover_text(format!("Já usada em outros dias ({play_count}x) — ainda não tocada hoje"));
                         } else if file.is_video {
-                            ui.label(RichText::new("▶").size(meta_sz).strong().color(DECK_A))
-                                .on_hover_text("Arquivo de vídeo (abre janela flutuante)");
+                            ui.label(RichText::new("▶").size(meta_sz).strong().color(TEXT_MUTED))
+                                .on_hover_text("Vídeo — nunca tocado");
                         } else {
-                            ui.label(RichText::new("♪").size(meta_sz).color(TEXT_MUTED));
+                            ui.label(RichText::new("♪").size(meta_sz).color(TEXT_MUTED))
+                                .on_hover_text("Nunca foi tocada");
                         }
                     });
 
                     row.col(|ui| {
-                        let col = if played { KEY_LOCK_GREEN } else { TEXT_PRIMARY };
+                        let col = if played_today {
+                            KEY_LOCK_GREEN
+                        } else if used_before {
+                            WARN_AMBER
+                        } else {
+                            TEXT_MUTED
+                        };
                         let display_title = if file.is_video {
                             format!("[VID] {title}")
                         } else {
@@ -1556,10 +1568,13 @@ fn draw_library_area(
             body.rows(row_h, tracks.len(), |mut row| {
                 let track = &tracks[row.index()];
                 let is_video = is_supported_video_ext(Path::new(&track.path));
+                let used_before = !track.played_in_session && track.play_count > 0;
                 let text_col = if track.played_in_session {
                     KEY_LOCK_GREEN
+                } else if used_before {
+                    WARN_AMBER
                 } else {
-                    TEXT_PRIMARY
+                    TEXT_MUTED
                 };
                 let item_sz = scaled(13.5, font_scale);
                 let meta_sz = scaled(12.5, font_scale);
@@ -1592,14 +1607,20 @@ fn draw_library_area(
                     }
                 });
 
-                // Played ✔
+                // Status: Verde = hoje, Amarelo = usada em outro dia, Cinza = nunca usada
                 row.col(|ui| {
                     let (badge, col, tip) = if track.played_in_session {
-                        ("✔", KEY_LOCK_GREEN, "Já tocada nesta sessão")
+                        ("✔", KEY_LOCK_GREEN, "Tocada hoje".to_string())
+                    } else if used_before {
+                        (
+                            "●",
+                            WARN_AMBER,
+                            format!("Já usada em outros dias ({}x) — ainda não tocada hoje", track.play_count),
+                        )
                     } else if is_video {
-                        ("▶", DECK_B, "Vídeo")
+                        ("▶", TEXT_MUTED, "Vídeo — nunca tocado".to_string())
                     } else {
-                        ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
+                        ("♪", TEXT_MUTED, "Nunca foi tocada".to_string())
                     };
                     ui.label(RichText::new(badge).size(item_sz).strong().color(col))
                         .on_hover_text(tip);
@@ -2060,13 +2081,16 @@ fn draw_playlist_area(
                 let track = &entry.track;
                 let is_video = is_supported_video_ext(Path::new(&track.path));
                 let is_current = is_this_automix && automix.current_queue_index == Some(idx);
+                let used_before = !track.played_in_session && track.play_count > 0;
 
                 let row_col = if is_current {
                     AUTOMIX_PURPLE
                 } else if track.played_in_session {
                     KEY_LOCK_GREEN
+                } else if used_before {
+                    WARN_AMBER
                 } else {
-                    TEXT_PRIMARY
+                    TEXT_MUTED
                 };
                 let item_sz = scaled(14.5, font_scale);
                 let meta_sz = scaled(13.5, font_scale);
@@ -2084,11 +2108,17 @@ fn draw_playlist_area(
 
                 row.col(|ui| {
                     let (badge, col, tip) = if track.played_in_session {
-                        ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
+                        ("✔", KEY_LOCK_GREEN, "Tocada hoje".to_string())
+                    } else if used_before {
+                        (
+                            "●",
+                            WARN_AMBER,
+                            format!("Já usada em outros dias ({}x) — ainda não tocada hoje", track.play_count),
+                        )
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
+                        ("▶", TEXT_MUTED, "Vídeo — nunca tocado".to_string())
                     } else {
-                        ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
+                        ("♪", TEXT_MUTED, "Nunca foi tocada".to_string())
                     };
                     ui.label(RichText::new(badge).size(item_sz).strong().color(col))
                         .on_hover_text(tip);

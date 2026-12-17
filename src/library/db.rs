@@ -591,6 +591,17 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Clears "played today" marks from previous calendar days (local time),
+    /// keeping tracks played today green even if the app is reopened on the same day,
+    /// while automatically turning previous days' tracks yellow (play_count > 0).
+    pub fn clear_previous_days_session_played(&self) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM session_played WHERE date(played_at, 'unixepoch', 'localtime') != date('now', 'localtime')",
+            [],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn create_playlist(&self, name: &str) -> Result<i64> {
         let trimmed = name.trim();
         anyhow::ensure!(!trimmed.is_empty(), "Nome da playlist não pode estar vazio");
@@ -1036,5 +1047,50 @@ mod tests {
         let imported = db.get_playlist_tracks(pid2).unwrap();
         assert_eq!(imported.len(), 3);
         let _ = fs::remove_file(m3u_path);
+    }
+
+    #[test]
+    fn test_daily_session_reset_and_playback_metadata() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let id_today = db
+            .upsert_track(&sample_track("/tmp/today.mp3", "Hoje", "Cantor", None))
+            .unwrap();
+        let id_yesterday = db
+            .upsert_track(&sample_track("/tmp/yesterday.mp3", "Ontem", "Cantor", None))
+            .unwrap();
+
+        db.save_track_key(id_yesterday, -2.0, 2.0, true).unwrap();
+        db.set_track_quality(id_yesterday, 5).unwrap();
+        db.set_track_stage_note(id_yesterday, "Entra direto na voz")
+            .unwrap();
+        db.mark_played(id_today).unwrap();
+        db.mark_played(id_yesterday).unwrap();
+
+        // Simulate id_yesterday having been played 2 days ago
+        let two_days_ago = now_unix() - 2 * 86_400;
+        db.conn
+            .execute(
+                "UPDATE session_played SET played_at = ?1 WHERE track_id = ?2",
+                params![two_days_ago, id_yesterday],
+            )
+            .unwrap();
+
+        let cleared = db.clear_previous_days_session_played().unwrap();
+        assert_eq!(cleared, 1);
+
+        let t_today = db.get_track(id_today).unwrap().unwrap();
+        let t_yest = db.get_track(id_yesterday).unwrap().unwrap();
+
+        // Played today stays green
+        assert!(t_today.played_in_session);
+        assert_eq!(t_today.play_count, 1);
+
+        // Played on a previous day becomes yellow (not in today's session, play_count > 0)
+        // and keeps all saved key/quality/stage_note metadata intact!
+        assert!(!t_yest.played_in_session);
+        assert_eq!(t_yest.play_count, 1);
+        assert_eq!(t_yest.saved_pitch_semitones, Some(-2.0));
+        assert_eq!(t_yest.quality_rating, 5);
+        assert_eq!(t_yest.stage_note, "Entra direto na voz");
     }
 }

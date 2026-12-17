@@ -145,10 +145,28 @@ pub fn draw_deck_panel(
                     if track.played_in_session {
                         draw_pill(
                             ui,
-                            "✓ TOCADA",
+                            "✔ TOCADA HOJE",
                             KEY_LOCK_GREEN,
                             Color32::from_rgba_unmultiplied(16, 185, 129, 26),
                             Some(KEY_LOCK_GREEN),
+                            scaled(10.0, font_scale),
+                        );
+                    } else if track.play_count > 0 {
+                        draw_pill(
+                            ui,
+                            &format!("● USADA ({}x)", track.play_count),
+                            WARN_AMBER,
+                            Color32::from_rgba_unmultiplied(251, 191, 36, 24),
+                            Some(WARN_AMBER),
+                            scaled(10.0, font_scale),
+                        );
+                    } else {
+                        draw_pill(
+                            ui,
+                            "○ NOVA",
+                            TEXT_MUTED,
+                            BG_ELEVATED,
+                            Some(BORDER_SUBTLE),
                             scaled(10.0, font_scale),
                         );
                     }

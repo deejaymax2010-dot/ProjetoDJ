@@ -328,6 +328,7 @@ pub fn decode_for_fast_analysis_with_pause(
 
     let track_id = track.id;
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let mut decim_factor = bpm_downsample_factor(sample_rate);
     let est_total_frames = track
         .codec_params
         .n_frames
@@ -346,7 +347,10 @@ pub fn decode_for_fast_analysis_with_pause(
         .make(&track.codec_params, &DecoderOptions::default())
         .context("Codec de áudio não suportado")?;
 
-    let mut mono_window: Vec<f32> = Vec::with_capacity(window_frames as usize);
+    let mut mono_window: Vec<f32> =
+        Vec::with_capacity((window_frames as usize / decim_factor.max(1)).max(1));
+    let mut decim_acc: f32 = 0.0;
+    let mut decim_count: usize = 0;
     let mut bucket_peaks: Vec<i32> = Vec::with_capacity(WAVEFORM_BUCKETS + 32);
     let frames_per_chunk = (est_total_frames / WAVEFORM_BUCKETS as u64).max(256);
     let mut chunk_max: i32 = 0;
@@ -391,8 +395,11 @@ pub fn decode_for_fast_analysis_with_pause(
         };
 
         let spec = *decoded.spec();
-        if spec.rate > 0 {
+        if spec.rate > 0 && spec.rate != sample_rate {
             sample_rate = spec.rate;
+            if mono_window.is_empty() && decim_count == 0 {
+                decim_factor = bpm_downsample_factor(sample_rate);
+            }
         }
         let ch = spec.channels.count().max(1);
         let frames = decoded.frames();
@@ -411,6 +418,8 @@ pub fn decode_for_fast_analysis_with_pause(
 
         let inv_1ch = 1.0 / 32768.0;
         let inv_2ch = 0.5 / 32768.0;
+        let inv_decim = 1.0 / (decim_factor as f32);
+        let max_decim_samples = ((sample_rate as usize / decim_factor.max(1)) * 35).max(1);
 
         for f in 0..frames {
             let global_f = total_frames + f as u64;
@@ -434,14 +443,20 @@ pub fn decode_for_fast_analysis_with_pause(
 
             if global_f >= window_start
                 && global_f < window_end
-                && mono_window.len() < (sample_rate as usize * 35)
+                && mono_window.len() < max_decim_samples
             {
                 let m = if ch == 1 {
                     l as f32 * inv_1ch
                 } else {
                     (l as f32 + r as f32) * inv_2ch
                 };
-                mono_window.push(m);
+                decim_acc += m;
+                decim_count += 1;
+                if decim_count >= decim_factor {
+                    mono_window.push(decim_acc * inv_decim);
+                    decim_acc = 0.0;
+                    decim_count = 0;
+                }
             }
         }
 
@@ -471,9 +486,10 @@ pub fn decode_for_fast_analysis_with_pause(
     };
 
     let duration_secs = total_frames as f64 / sample_rate.max(1) as f64;
+    let analysis_sr = (sample_rate / decim_factor as u32).max(1);
     Ok(FastAnalysisData {
         mono_window,
-        sample_rate,
+        sample_rate: analysis_sr,
         waveform_peaks,
         duration_secs,
     })
@@ -484,10 +500,25 @@ pub fn decode_for_fast_analysis(path: &Path) -> Result<FastAnalysisData> {
     decode_for_fast_analysis_with_pause(path, None)
 }
 
+/// Returns an integer decimation factor targeting ~11–12 kHz for lightweight
+/// BPM detection on Core i3 (4x for 44.1/48 kHz, 8x for 88.2/96 kHz, 2x for 22.05/24 kHz).
+#[inline]
+pub fn bpm_downsample_factor(sample_rate: u32) -> usize {
+    if sample_rate >= 88_000 {
+        8
+    } else if sample_rate >= 40_000 {
+        4
+    } else if sample_rate >= 20_000 {
+        2
+    } else {
+        1
+    }
+}
+
 pub fn extract_mono_window_for_bpm(audio: &TrackAudio, max_secs: f64) -> (Vec<f32>, u32) {
     let total = audio.total_frames as usize;
     if total == 0 || audio.sample_rate == 0 {
-        return (Vec::new(), 44_100);
+        return (Vec::new(), 11_025);
     }
     let window_frames = ((max_secs * audio.sample_rate as f64).round() as usize).min(total);
     let start_frame = if total > window_frames * 2 {
@@ -499,14 +530,23 @@ pub fn extract_mono_window_for_bpm(audio: &TrackAudio, max_secs: f64) -> (Vec<f3
     };
     let end_frame = (start_frame + window_frames).min(total);
 
-    let mut mono = Vec::with_capacity(end_frame - start_frame);
-    let inv = 0.5 / 32768.0;
-    for frame in start_frame..end_frame {
-        let l = audio.pcm_i16[frame * 2] as f32;
-        let r = audio.pcm_i16[frame * 2 + 1] as f32;
-        mono.push((l + r) * inv);
+    let factor = bpm_downsample_factor(audio.sample_rate);
+    let out_sr = (audio.sample_rate / factor as u32).max(1);
+    let out_len = (end_frame - start_frame) / factor;
+    let mut mono = Vec::with_capacity(out_len);
+    let inv = 0.5 / (32768.0 * factor as f32);
+
+    let mut frame = start_frame;
+    while frame + factor <= end_frame {
+        let mut sum = 0.0_f32;
+        for k in 0..factor {
+            let idx = (frame + k) * 2;
+            sum += audio.pcm_i16[idx] as f32 + audio.pcm_i16[idx + 1] as f32;
+        }
+        mono.push(sum * inv);
+        frame += factor;
     }
-    (mono, audio.sample_rate)
+    (mono, out_sr)
 }
 
 #[cfg(test)]
@@ -560,6 +600,7 @@ mod tests {
 
         let decoded = decode_audio_file(&wav_path).unwrap();
         let fast = decode_for_fast_analysis(&wav_path).unwrap();
+        let (mono_ext, ext_sr) = extract_mono_window_for_bpm(&decoded, 32.0);
         let _ = std::fs::remove_file(&wav_path);
 
         assert_eq!(decoded.sample_rate, sr);
@@ -569,6 +610,11 @@ mod tests {
         assert!(decoded.waveform_peaks[0] > 150);
         assert_eq!(fast.waveform_peaks.len(), WAVEFORM_BUCKETS);
         assert!((fast.duration_secs - 1.0).abs() < 0.02);
+        // 4x integer decimation: 44_100 Hz -> 11_025 Hz
+        assert_eq!(fast.sample_rate, 11_025);
+        assert!((fast.mono_window.len() as i64 - 11_025).abs() <= 4);
+        assert_eq!(ext_sr, 11_025);
+        assert!((mono_ext.len() as i64 - 11_025).abs() <= 4);
     }
 
     #[test]

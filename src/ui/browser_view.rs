@@ -959,14 +959,19 @@ fn draw_hd_area(
                                 }
                             });
                     }
-                    ui.label(
-                        RichText::new(format!(
+                    let status_text = if hd.loading_dir {
+                        "Carregando pasta...".to_string()
+                    } else {
+                        format!(
                             "{} pastas • {} músicas",
                             hd.subdirs.len(),
                             hd.audio_files.len()
-                        ))
-                        .size(scaled(13.0, font_scale))
-                        .color(TEXT_MUTED),
+                        )
+                    };
+                    ui.label(
+                        RichText::new(status_text)
+                            .size(scaled(13.0, font_scale))
+                            .color(if hd.loading_dir { DECK_A } else { TEXT_MUTED }),
                     );
                 });
             });

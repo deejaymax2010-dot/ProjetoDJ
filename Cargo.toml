@@ -32,6 +32,7 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 lofty = "0.26.0"
 rfd = "0.18.0"
 walkdir = "3.1.1"
+notify = "8"
 dirs = "7.0.0"
 crossbeam-channel = "0.5.17"
 serde = { version = "1", features = ["derive"] }

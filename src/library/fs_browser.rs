@@ -2,6 +2,7 @@ use crate::library::db::{LibraryDb, TrackRecord};
 use crate::library::{
     canonical_path_string, display_path_string, is_supported_media_ext, is_supported_video_ext,
 };
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +25,24 @@ pub struct HdAudioFileEntry {
     pub db_track: Option<TrackRecord>,
 }
 
+enum FsBrowserReq {
+    ReadDir { req_id: u64, dir: PathBuf },
+    ListSubdirs { dir: PathBuf },
+    RefreshExpanded { dirs: Vec<PathBuf> },
+}
+
+enum FsBrowserResp {
+    DirLoaded {
+        req_id: u64,
+        dir: PathBuf,
+        result: Result<(Vec<HdFolderEntry>, Vec<HdAudioFileEntry>), String>,
+    },
+    SubdirsLoaded {
+        dir: PathBuf,
+        subdirs: Vec<HdFolderEntry>,
+    },
+}
+
 pub struct HdBrowserState {
     pub current_dir: Option<PathBuf>,
     pub path_input: String,
@@ -35,7 +54,11 @@ pub struct HdBrowserState {
     pub expanded_dirs: BTreeSet<PathBuf>,
     pub children_cache: HashMap<PathBuf, Vec<HdFolderEntry>>,
     pub history_back: Vec<PathBuf>,
+    pub loading_dir: bool,
     pub error: Option<String>,
+    active_req_id: u64,
+    req_tx: Sender<FsBrowserReq>,
+    resp_rx: Receiver<FsBrowserResp>,
 }
 
 #[cfg(target_os = "windows")]
@@ -313,7 +336,7 @@ pub fn format_file_size(bytes: u64) -> String {
 }
 
 impl HdBrowserState {
-    pub fn new(initial_dir: Option<&Path>, db: &LibraryDb) -> Self {
+    pub fn new(initial_dir: Option<&Path>, db_path: PathBuf) -> Self {
         let drives = list_drives();
         let shortcuts = list_shortcuts();
         let start_dir = initial_dir
@@ -321,6 +344,77 @@ impl HdBrowserState {
             .map(|p| p.to_path_buf())
             .or_else(|| shortcuts.first().map(|s| s.path.clone()))
             .or_else(|| drives.first().map(|d| d.path.clone()));
+
+        let (req_tx, req_rx) = unbounded::<FsBrowserReq>();
+        let (resp_tx, resp_rx) = unbounded::<FsBrowserResp>();
+
+        std::thread::Builder::new()
+            .name("rustdj-fs-browser".to_string())
+            .spawn(move || {
+                let db = LibraryDb::open(&db_path).ok();
+                while let Ok(mut req) = req_rx.recv() {
+                    // Coalesce burst ReadDir requests: if the user clicked another folder
+                    // while we were busy, skip directly to the latest ReadDir.
+                    let mut pending_other = Vec::new();
+                    while let Ok(next_req) = req_rx.try_recv() {
+                        match (&req, &next_req) {
+                            (FsBrowserReq::ReadDir { .. }, FsBrowserReq::ReadDir { .. }) => {
+                                req = next_req;
+                            }
+                            _ => pending_other.push(next_req),
+                        }
+                    }
+
+                    let mut batch = Vec::with_capacity(1 + pending_other.len());
+                    batch.push(req);
+                    batch.extend(pending_other);
+
+                    for item in batch {
+                        match item {
+                            FsBrowserReq::ReadDir { req_id, dir } => {
+                                let result = if !dir.is_dir() {
+                                    Err(format!(
+                                        "Pasta não encontrada: {}",
+                                        display_path_string(&dir)
+                                    ))
+                                } else if let Some(ref db_conn) = db {
+                                    read_dir_contents(&dir, db_conn)
+                                } else {
+                                    // Fallback if SQLite failed to open
+                                    match LibraryDb::open_in_memory() {
+                                        Ok(mem) => read_dir_contents(&dir, &mem),
+                                        Err(e) => Err(format!("Erro ao ler pasta: {e}")),
+                                    }
+                                };
+                                let _ = resp_tx.send(FsBrowserResp::DirLoaded {
+                                    req_id,
+                                    dir,
+                                    result,
+                                });
+                            }
+                            FsBrowserReq::ListSubdirs { dir } => {
+                                if let Ok(subdirs) = list_subdirs(&dir) {
+                                    let _ = resp_tx.send(FsBrowserResp::SubdirsLoaded {
+                                        dir,
+                                        subdirs,
+                                    });
+                                }
+                            }
+                            FsBrowserReq::RefreshExpanded { dirs } => {
+                                for dir in dirs {
+                                    if let Ok(subdirs) = list_subdirs(&dir) {
+                                        let _ = resp_tx.send(FsBrowserResp::SubdirsLoaded {
+                                            dir,
+                                            subdirs,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("Falha ao criar thread do navegador de HD");
 
         let mut state = Self {
             current_dir: None,
@@ -333,78 +427,108 @@ impl HdBrowserState {
             expanded_dirs: BTreeSet::new(),
             children_cache: HashMap::new(),
             history_back: Vec::new(),
+            loading_dir: false,
             error: None,
+            active_req_id: 0,
+            req_tx,
+            resp_rx,
         };
 
         if let Some(dir) = start_dir {
-            state.navigate_to(dir, db, false);
+            state.navigate_to(dir, false);
         }
         state
     }
 
-    pub fn navigate_to(&mut self, dir: PathBuf, db: &LibraryDb, push_history: bool) {
+    pub fn navigate_to(&mut self, dir: PathBuf, push_history: bool) {
         let target = PathBuf::from(display_path_string(&dir));
-        if !target.is_dir() {
-            self.error = Some(format!(
-                "Pasta não encontrada: {}",
-                display_path_string(&target)
-            ));
-            return;
-        }
-
-        match read_dir_contents(&target, db) {
-            Ok((subdirs, files)) => {
-                if push_history
-                    && let Some(prev) = &self.current_dir
-                    && prev != &target
-                {
-                    if self.history_back.len() >= 32 {
-                        self.history_back.remove(0);
-                    }
-                    self.history_back.push(prev.clone());
-                }
-                self.path_input = display_path_string(&target);
-                self.children_cache.insert(target.clone(), subdirs.clone());
-                self.subdirs = subdirs;
-                self.audio_files = files;
-                self.current_dir = Some(target);
-                self.error = None;
+        if push_history
+            && let Some(prev) = &self.current_dir
+            && prev != &target
+        {
+            if self.history_back.len() >= 32 {
+                self.history_back.remove(0);
             }
-            Err(err) => {
-                self.error = Some(err);
-            }
+            self.history_back.push(prev.clone());
         }
+        self.path_input = display_path_string(&target);
+        self.current_dir = Some(target.clone());
+        self.error = None;
+        self.loading_dir = true;
+        self.active_req_id = self.active_req_id.wrapping_add(1);
+        let _ = self.req_tx.send(FsBrowserReq::ReadDir {
+            req_id: self.active_req_id,
+            dir: target,
+        });
     }
 
-    pub fn go_up(&mut self, db: &LibraryDb) {
+    /// Drains completed background directory listings without blocking the UI thread.
+    pub fn poll_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(resp) = self.resp_rx.try_recv() {
+            match resp {
+                FsBrowserResp::DirLoaded {
+                    req_id,
+                    dir,
+                    result,
+                } => {
+                    if req_id != self.active_req_id {
+                        continue;
+                    }
+                    self.loading_dir = false;
+                    changed = true;
+                    match result {
+                        Ok((subdirs, files)) => {
+                            self.path_input = display_path_string(&dir);
+                            self.children_cache.insert(dir.clone(), subdirs.clone());
+                            self.subdirs = subdirs;
+                            self.audio_files = files;
+                            self.current_dir = Some(dir);
+                            self.error = None;
+                        }
+                        Err(err) => {
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                FsBrowserResp::SubdirsLoaded { dir, subdirs } => {
+                    self.children_cache.insert(dir, subdirs);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn go_up(&mut self) {
         if let Some(parent) = self
             .current_dir
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf())
         {
-            self.navigate_to(parent, db, true);
+            self.navigate_to(parent, true);
         }
     }
 
-    pub fn go_back(&mut self, db: &LibraryDb) {
+    pub fn go_back(&mut self) {
         if let Some(prev) = self.history_back.pop() {
-            self.navigate_to(prev, db, false);
+            self.navigate_to(prev, false);
         }
     }
 
-    pub fn refresh(&mut self, db: &LibraryDb) {
+    pub fn refresh(&mut self) {
         self.drives = list_drives();
         self.shortcuts = list_shortcuts();
         self.children_cache.clear();
         let expanded: Vec<PathBuf> = self.expanded_dirs.iter().cloned().collect();
-        for dir in expanded {
-            if let Ok(children) = list_subdirs(&dir) {
-                self.children_cache.insert(dir, children);
-            }
+        if !expanded.is_empty() {
+            let _ = self
+                .req_tx
+                .send(FsBrowserReq::RefreshExpanded { dirs: expanded });
         }
         if let Some(cur) = self.current_dir.clone() {
-            self.navigate_to(cur, db, false);
+            self.navigate_to(cur, false);
         }
     }
 
@@ -439,10 +563,10 @@ impl HdBrowserState {
             self.expanded_dirs.remove(dir);
         } else {
             self.expanded_dirs.insert(dir.to_path_buf());
-            if !self.children_cache.contains_key(dir)
-                && let Ok(children) = list_subdirs(dir)
-            {
-                self.children_cache.insert(dir.to_path_buf(), children);
+            if !self.children_cache.contains_key(dir) {
+                let _ = self.req_tx.send(FsBrowserReq::ListSubdirs {
+                    dir: dir.to_path_buf(),
+                });
             }
         }
     }

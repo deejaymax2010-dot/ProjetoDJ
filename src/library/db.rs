@@ -174,8 +174,50 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_tracks_bpm ON tracks(bpm);
             CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
             CREATE INDEX IF NOT EXISTS idx_playlist_items_pos ON playlist_items(playlist_id, position);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+                title,
+                artist,
+                album,
+                filename,
+                path,
+                content='tracks',
+                content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS tracks_fts_ai AFTER INSERT ON tracks BEGIN
+                INSERT INTO tracks_fts(rowid, title, artist, album, filename, path)
+                VALUES (new.id, new.title, new.artist, new.album, new.filename, new.path);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tracks_fts_ad AFTER DELETE ON tracks BEGIN
+                INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, filename, path)
+                VALUES ('delete', old.id, old.title, old.artist, old.album, old.filename, old.path);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tracks_fts_au
+            AFTER UPDATE OF title, artist, album, filename, path ON tracks BEGIN
+                INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, filename, path)
+                VALUES ('delete', old.id, old.title, old.artist, old.album, old.filename, old.path);
+                INSERT INTO tracks_fts(rowid, title, artist, album, filename, path)
+                VALUES (new.id, new.title, new.artist, new.album, new.filename, new.path);
+            END;
             "#,
         )?;
+
+        let user_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if user_version < 2 {
+            self.conn.execute_batch(
+                r#"
+                INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
+                PRAGMA user_version = 2;
+                "#,
+            )?;
+        }
         Ok(())
     }
 
@@ -349,37 +391,59 @@ impl LibraryDb {
         Ok(out)
     }
 
-    pub fn search_tracks(&self, filter: &SearchFilter) -> Result<Vec<TrackRecord>> {
-        let mut sql = String::from(
-            r#"
-            SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
-                   t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
-            FROM tracks t
-            LEFT JOIN session_played sp ON sp.track_id = t.id
-            WHERE 1 = 1
-            "#,
-        );
-        let mut bind_values: Vec<Value> = Vec::new();
+    pub fn delete_track_by_path(&self, path: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM tracks WHERE path = ?1", params![path])?;
+        Ok(changed > 0)
+    }
 
-        for token in filter.query.split_whitespace() {
-            let escaped = token
-                .to_lowercase()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let pattern = format!("%{escaped}%");
-            sql.push_str(
-                " AND (LOWER(t.title) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.artist) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.album) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.filename) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.path) LIKE ? ESCAPE '\\')",
-            );
-            for _ in 0..5 {
-                bind_values.push(Value::Text(pattern.clone()));
+    /// Converts a free-text user search into a safe FTS5 prefix-match expression
+    /// (e.g. `"João - Música"` -> `"João"* "Música"*`). Punctuation/operators are
+    /// stripped so malformed user input never causes an FTS5 syntax error.
+    fn build_fts5_query(raw: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        for token in raw.split(|c: char| !c.is_alphanumeric()) {
+            if token.is_empty() {
+                continue;
             }
+            parts.push(format!("\"{token}\"*"));
         }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+
+    pub fn search_tracks(&self, filter: &SearchFilter) -> Result<Vec<TrackRecord>> {
+        let fts_query = Self::build_fts5_query(&filter.query);
+        let mut bind_values: Vec<Value> = Vec::new();
+        let mut sql = if let Some(fts_q) = fts_query {
+            bind_values.push(Value::Text(fts_q));
+            String::from(
+                r#"
+                SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                       t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                FROM tracks_fts
+                INNER JOIN tracks t ON t.id = tracks_fts.rowid
+                LEFT JOIN session_played sp ON sp.track_id = t.id
+                WHERE tracks_fts MATCH ?
+                "#,
+            )
+        } else {
+            String::from(
+                r#"
+                SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                       t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                FROM tracks t
+                LEFT JOIN session_played sp ON sp.track_id = t.id
+                WHERE 1 = 1
+                "#,
+            )
+        };
 
         match filter.played_filter {
             PlayedFilter::All => {}
@@ -923,5 +987,87 @@ mod tests {
         let imported = db.get_playlist_tracks(pid2).unwrap();
         assert_eq!(imported.len(), 3);
         let _ = fs::remove_file(m3u_path);
+    }
+
+    #[test]
+    fn test_fts5_accent_insensitive_and_triggers() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let id1 = db
+            .upsert_track(&sample_track(
+                "/music/sertanejo/coracao.mp3",
+                "Coração Apaixonado",
+                "João & José",
+                Some(126.0),
+            ))
+            .unwrap();
+        let _id2 = db
+            .upsert_track(&sample_track(
+                "/music/eletronica/musica_boa.mp3",
+                "Música Eletrônica",
+                "DJ Águia",
+                Some(128.0),
+            ))
+            .unwrap();
+
+        // Diacritics removed in both directions + prefix matching
+        let res = db
+            .search_tracks(&SearchFilter {
+                query: "joao corac".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, id1);
+
+        let res2 = db
+            .search_tracks(&SearchFilter {
+                query: "musica aguia".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res2.len(), 1);
+
+        // Punctuation / FTS5 operators do not error
+        let res_punct = db
+            .search_tracks(&SearchFilter {
+                query: "NOT (\"***\")".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(res_punct.len() <= 2);
+
+        // Update trigger keeps FTS5 synchronized
+        db.upsert_track(&sample_track(
+            "/music/sertanejo/coracao.mp3",
+            "Saudade Nova",
+            "João & José",
+            Some(126.0),
+        ))
+        .unwrap();
+        let old_res = db
+            .search_tracks(&SearchFilter {
+                query: "apaixonado".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(old_res.is_empty());
+        let new_res = db
+            .search_tracks(&SearchFilter {
+                query: "saudade joao".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(new_res.len(), 1);
+        assert_eq!(new_res[0].id, id1);
+
+        // Delete trigger removes entry from FTS5
+        assert!(db.delete_track_by_path("/music/sertanejo/coracao.mp3").unwrap());
+        let after_del = db
+            .search_tracks(&SearchFilter {
+                query: "saudade".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_del.is_empty());
     }
 }

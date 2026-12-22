@@ -14,7 +14,7 @@ use crate::config::{AppConfig, db_path_for};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
 use crate::library::fs_browser::HdBrowserState;
 use crate::library::{
-    ScanProgress, canonical_path_string, display_path_string, index_single_file,
+    FolderWatcher, ScanProgress, canonical_path_string, display_path_string, index_single_file,
     is_supported_video_ext, scan_folders_bg,
 };
 use crate::ui::audio_settings::AudioSettingsModal;
@@ -87,6 +87,7 @@ pub struct RustDjApp {
     db: LibraryDb,
     audio: AudioEngine,
     analyzer: AnalysisWorker,
+    folder_watcher: FolderWatcher,
     automix: AutomixController,
     video_player: FloatingVideoPlayer,
 
@@ -135,6 +136,11 @@ impl RustDjApp {
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
         let audio = AudioEngine::start(&config.audio);
         let analyzer = AnalysisWorker::start(database_path.clone());
+        let folder_watcher = FolderWatcher::start(
+            database_path.clone(),
+            config.music_folders.clone(),
+            analyzer.paused_handle(),
+        );
 
         let initial_hd_dir = config
             .last_hd_folder
@@ -148,7 +154,7 @@ impl RustDjApp {
                     .map(|s| Path::new(s.as_str()))
                     .filter(|p| p.is_dir())
             });
-        let hd_browser = HdBrowserState::new(initial_hd_dir, &db);
+        let hd_browser = HdBrowserState::new(initial_hd_dir, database_path);
 
         let (load_tx, load_rx) = unbounded();
         let (prefetch_tx, prefetch_rx) = unbounded();
@@ -159,6 +165,7 @@ impl RustDjApp {
             db,
             audio,
             analyzer,
+            folder_watcher,
             automix: AutomixController::new(),
             video_player: FloatingVideoPlayer::new(),
             deck_a_ui: DeckUiState::default(),
@@ -753,6 +760,34 @@ impl RustDjApp {
             self.enqueue_pending_analysis(200);
         }
 
+        // Async HD folder listings (never blocks egui UI thread)
+        let _ = self.hd_browser.poll_results();
+
+        // Incremental notify watcher batches (auto-updated / deleted tracks)
+        let mut watcher_changed = false;
+        while let Ok(batch) = self.folder_watcher.event_rx.try_recv() {
+            if batch.updated > 0 || batch.removed > 0 {
+                watcher_changed = true;
+            }
+            if !batch.needs_bpm.is_empty() {
+                self.analyzer.enqueue_batch(batch.needs_bpm);
+            }
+        }
+        if watcher_changed {
+            self.refresh_all_views();
+            if let Some(cur) = self.hd_browser.current_dir.clone() {
+                let cur_disp = display_path_string(&cur);
+                let inside_watched = self
+                    .config
+                    .music_folders
+                    .iter()
+                    .any(|f| cur_disp.starts_with(f));
+                if inside_watched {
+                    self.hd_browser.navigate_to(cur, false);
+                }
+            }
+        }
+
         // BPM analysis results
         let mut any_analysis = false;
         while let Ok(AnalysisResult {
@@ -1005,6 +1040,8 @@ impl RustDjApp {
                         if !self.config.music_folders.contains(&s) {
                             self.config.music_folders.push(s.clone());
                             let _ = self.config.save();
+                            self.folder_watcher
+                                .update_folders(self.config.music_folders.clone());
                         }
                         self.start_folder_scan(vec![s]);
                     }
@@ -1043,19 +1080,19 @@ impl RustDjApp {
                     self.refresh_playlists();
                 }
                 BrowserAction::HdNavigate(path) => {
-                    self.hd_browser.navigate_to(path, &self.db, true);
+                    self.hd_browser.navigate_to(path, true);
                     self.save_last_hd_folder();
                 }
                 BrowserAction::HdGoUp => {
-                    self.hd_browser.go_up(&self.db);
+                    self.hd_browser.go_up();
                     self.save_last_hd_folder();
                 }
                 BrowserAction::HdGoBack => {
-                    self.hd_browser.go_back(&self.db);
+                    self.hd_browser.go_back();
                     self.save_last_hd_folder();
                 }
                 BrowserAction::HdRefresh => {
-                    self.hd_browser.refresh(&self.db);
+                    self.hd_browser.refresh();
                 }
                 BrowserAction::HdToggleExpand(path) => {
                     self.hd_browser.toggle_expand(&path);
@@ -1066,6 +1103,8 @@ impl RustDjApp {
                         if !self.config.music_folders.contains(&s) {
                             self.config.music_folders.push(s.clone());
                             let _ = self.config.save();
+                            self.folder_watcher
+                                .update_folders(self.config.music_folders.clone());
                         }
                         self.start_folder_scan(vec![s]);
                     }
@@ -1080,6 +1119,8 @@ impl RustDjApp {
                     if !self.config.music_folders.contains(&s) {
                         self.config.music_folders.push(s.clone());
                         let _ = self.config.save();
+                        self.folder_watcher
+                            .update_folders(self.config.music_folders.clone());
                     }
                     self.start_folder_scan(vec![s]);
                     self.set_banner(
@@ -1090,6 +1131,8 @@ impl RustDjApp {
                 BrowserAction::HdRemoveSavedFolder(folder_str) => {
                     self.config.music_folders.retain(|f| f != &folder_str);
                     let _ = self.config.save();
+                    self.folder_watcher
+                        .update_folders(self.config.music_folders.clone());
                     self.set_banner("Pasta removida dos atalhos salvos.", false);
                 }
                 BrowserAction::HdLoadFile { deck, path } => {
@@ -1120,6 +1163,15 @@ impl RustDjApp {
                 }
                 BrowserAction::PrefetchTrack { path, cached_peaks } => {
                     self.start_prefetch(&path, cached_peaks);
+                    // Promote selected track to urgent BPM priority if its BPM isn't analyzed yet
+                    if !is_supported_video_ext(&path) {
+                        let canon = canonical_path_string(&path);
+                        if let Ok(Some(t)) = self.db.get_track_by_path(&canon)
+                            && t.bpm.is_none()
+                        {
+                            self.analyzer.enqueue_urgent(t.id, t.path, false);
+                        }
+                    }
                 }
                 BrowserAction::HdAddFileToPlaylist { playlist_id, path } => {
                     match index_single_file(&self.db, &path) {
@@ -1337,8 +1389,13 @@ impl eframe::App for RustDjApp {
 
         self.handle_shortcuts(ctx);
         self.poll_background_events();
+        let any_deck_loading = self.deck_a_ui.loading || self.deck_b_ui.loading;
+        let any_deck_playing = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
+            || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
+            || self.deck_a_ui.video_playing
+            || self.deck_b_ui.video_playing;
         self.analyzer
-            .set_paused(self.deck_a_ui.loading || self.deck_b_ui.loading);
+            .set_playback_state(any_deck_loading, any_deck_playing);
         if let Some(msg) = self.audio.poll_recovery(&self.config.audio) {
             self.set_banner(msg, !self.audio.status.active);
         }
@@ -1761,9 +1818,11 @@ impl eframe::App for RustDjApp {
             );
         }
 
-        // Fast 10ms polling while a deck is actively loading so tracks appear immediately;
-        // 30 FPS when playing/prefetching/analyzing; 0% CPU when idle.
-        let is_loading = self.deck_a_ui.loading || self.deck_b_ui.loading;
+        // Fast 10ms polling while a deck or HD folder is actively loading so results appear immediately;
+        // 30 FPS when playing/prefetching/analyzing; 2 Hz light wake when watching folders so
+        // incremental `notify` changes show up cleanly at ~0% CPU.
+        let is_loading =
+            self.deck_a_ui.loading || self.deck_b_ui.loading || self.hd_browser.loading_dir;
         if is_loading {
             ctx.request_repaint_after(Duration::from_millis(10));
         } else {
@@ -1777,6 +1836,8 @@ impl eframe::App for RustDjApp {
                 || self.analyzer.pending_count() > 0;
             if is_active {
                 ctx.request_repaint_after(Duration::from_millis(33));
+            } else if !self.config.music_folders.is_empty() {
+                ctx.request_repaint_after(Duration::from_millis(500));
             }
         }
     }

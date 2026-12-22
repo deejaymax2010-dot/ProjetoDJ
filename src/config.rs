@@ -95,6 +95,457 @@ fn default_ui_font_scale() -> f32 {
     1.0
 }
 
+fn default_pitch_range_pct() -> f32 {
+    16.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutBinding {
+    pub key: String,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub alt: bool,
+}
+
+impl ShortcutBinding {
+    pub fn key(k: &str) -> Self {
+        Self {
+            key: k.to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    pub fn ctrl(k: &str) -> Self {
+        Self {
+            key: k.to_string(),
+            ctrl: true,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            key: String::new(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.key.trim().is_empty()
+    }
+
+    pub fn display_label(&self) -> String {
+        if self.is_empty() {
+            return "Sem atalho".to_string();
+        }
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        let nice_key = match self.key.as_str() {
+            "ArrowLeft" => "←",
+            "ArrowRight" => "→",
+            "ArrowUp" => "↑",
+            "ArrowDown" => "↓",
+            "Space" => "Espaço",
+            "Minus" => "-",
+            "Equals" => "=",
+            "Comma" => ",",
+            "Period" => ".",
+            "Slash" => "/",
+            other => other,
+        };
+        parts.push(nice_key);
+        parts.join(" + ")
+    }
+}
+
+fn def_a_play() -> ShortcutBinding {
+    ShortcutBinding::key("Q")
+}
+fn def_a_cue() -> ShortcutBinding {
+    ShortcutBinding::key("W")
+}
+fn def_a_stop() -> ShortcutBinding {
+    ShortcutBinding::key("E")
+}
+fn def_a_set_cue() -> ShortcutBinding {
+    ShortcutBinding::key("R")
+}
+fn def_a_sync() -> ShortcutBinding {
+    ShortcutBinding::key("T")
+}
+fn def_a_pfl() -> ShortcutBinding {
+    ShortcutBinding::key("A")
+}
+fn def_a_key_lock() -> ShortcutBinding {
+    ShortcutBinding::key("S")
+}
+fn def_a_pitch_down() -> ShortcutBinding {
+    ShortcutBinding::key("1")
+}
+fn def_a_pitch_up() -> ShortcutBinding {
+    ShortcutBinding::key("2")
+}
+fn def_a_pitch_reset() -> ShortcutBinding {
+    ShortcutBinding::key("3")
+}
+
+fn def_b_play() -> ShortcutBinding {
+    ShortcutBinding::key("P")
+}
+fn def_b_cue() -> ShortcutBinding {
+    ShortcutBinding::key("O")
+}
+fn def_b_stop() -> ShortcutBinding {
+    ShortcutBinding::key("I")
+}
+fn def_b_set_cue() -> ShortcutBinding {
+    ShortcutBinding::key("U")
+}
+fn def_b_sync() -> ShortcutBinding {
+    ShortcutBinding::key("Y")
+}
+fn def_b_pfl() -> ShortcutBinding {
+    ShortcutBinding::key("L")
+}
+fn def_b_key_lock() -> ShortcutBinding {
+    ShortcutBinding::key("K")
+}
+fn def_b_pitch_down() -> ShortcutBinding {
+    ShortcutBinding::key("8")
+}
+fn def_b_pitch_up() -> ShortcutBinding {
+    ShortcutBinding::key("9")
+}
+fn def_b_pitch_reset() -> ShortcutBinding {
+    ShortcutBinding::key("0")
+}
+
+fn def_xf_a() -> ShortcutBinding {
+    ShortcutBinding::key("ArrowLeft")
+}
+fn def_xf_center() -> ShortcutBinding {
+    ShortcutBinding::key("ArrowDown")
+}
+fn def_xf_b() -> ShortcutBinding {
+    ShortcutBinding::key("ArrowRight")
+}
+fn def_focus_search() -> ShortcutBinding {
+    ShortcutBinding::ctrl("F")
+}
+fn def_toggle_fullscreen() -> ShortcutBinding {
+    ShortcutBinding::key("F11")
+}
+fn def_open_settings() -> ShortcutBinding {
+    ShortcutBinding::key("F10")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutsConfig {
+    #[serde(default = "def_a_play")]
+    pub deck_a_play: ShortcutBinding,
+    #[serde(default = "def_a_cue")]
+    pub deck_a_cue: ShortcutBinding,
+    #[serde(default = "def_a_stop")]
+    pub deck_a_stop: ShortcutBinding,
+    #[serde(default = "def_a_set_cue")]
+    pub deck_a_set_cue: ShortcutBinding,
+    #[serde(default = "def_a_sync")]
+    pub deck_a_sync: ShortcutBinding,
+    #[serde(default = "def_a_pfl")]
+    pub deck_a_pfl: ShortcutBinding,
+    #[serde(default = "def_a_key_lock")]
+    pub deck_a_key_lock: ShortcutBinding,
+    #[serde(default = "def_a_pitch_down")]
+    pub deck_a_pitch_down: ShortcutBinding,
+    #[serde(default = "def_a_pitch_up")]
+    pub deck_a_pitch_up: ShortcutBinding,
+    #[serde(default = "def_a_pitch_reset")]
+    pub deck_a_pitch_reset: ShortcutBinding,
+
+    #[serde(default = "def_b_play")]
+    pub deck_b_play: ShortcutBinding,
+    #[serde(default = "def_b_cue")]
+    pub deck_b_cue: ShortcutBinding,
+    #[serde(default = "def_b_stop")]
+    pub deck_b_stop: ShortcutBinding,
+    #[serde(default = "def_b_set_cue")]
+    pub deck_b_set_cue: ShortcutBinding,
+    #[serde(default = "def_b_sync")]
+    pub deck_b_sync: ShortcutBinding,
+    #[serde(default = "def_b_pfl")]
+    pub deck_b_pfl: ShortcutBinding,
+    #[serde(default = "def_b_key_lock")]
+    pub deck_b_key_lock: ShortcutBinding,
+    #[serde(default = "def_b_pitch_down")]
+    pub deck_b_pitch_down: ShortcutBinding,
+    #[serde(default = "def_b_pitch_up")]
+    pub deck_b_pitch_up: ShortcutBinding,
+    #[serde(default = "def_b_pitch_reset")]
+    pub deck_b_pitch_reset: ShortcutBinding,
+
+    #[serde(default = "def_xf_a")]
+    pub crossfader_a: ShortcutBinding,
+    #[serde(default = "def_xf_center")]
+    pub crossfader_center: ShortcutBinding,
+    #[serde(default = "def_xf_b")]
+    pub crossfader_b: ShortcutBinding,
+    #[serde(default = "def_focus_search")]
+    pub focus_search: ShortcutBinding,
+    #[serde(default = "def_toggle_fullscreen")]
+    pub toggle_fullscreen: ShortcutBinding,
+    #[serde(default = "def_open_settings")]
+    pub open_settings: ShortcutBinding,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            deck_a_play: def_a_play(),
+            deck_a_cue: def_a_cue(),
+            deck_a_stop: def_a_stop(),
+            deck_a_set_cue: def_a_set_cue(),
+            deck_a_sync: def_a_sync(),
+            deck_a_pfl: def_a_pfl(),
+            deck_a_key_lock: def_a_key_lock(),
+            deck_a_pitch_down: def_a_pitch_down(),
+            deck_a_pitch_up: def_a_pitch_up(),
+            deck_a_pitch_reset: def_a_pitch_reset(),
+            deck_b_play: def_b_play(),
+            deck_b_cue: def_b_cue(),
+            deck_b_stop: def_b_stop(),
+            deck_b_set_cue: def_b_set_cue(),
+            deck_b_sync: def_b_sync(),
+            deck_b_pfl: def_b_pfl(),
+            deck_b_key_lock: def_b_key_lock(),
+            deck_b_pitch_down: def_b_pitch_down(),
+            deck_b_pitch_up: def_b_pitch_up(),
+            deck_b_pitch_reset: def_b_pitch_reset(),
+            crossfader_a: def_xf_a(),
+            crossfader_center: def_xf_center(),
+            crossfader_b: def_xf_b(),
+            focus_search: def_focus_search(),
+            toggle_fullscreen: def_toggle_fullscreen(),
+            open_settings: def_open_settings(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutGroup {
+    DeckA,
+    DeckB,
+    MixerAndGeneral,
+}
+
+impl ShortcutGroup {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::DeckA => "DECK A",
+            Self::DeckB => "DECK B",
+            Self::MixerAndGeneral => "MIXER & GERAL",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    DeckAPlay,
+    DeckACue,
+    DeckAStop,
+    DeckASetCue,
+    DeckASync,
+    DeckAPfl,
+    DeckAKeyLock,
+    DeckAPitchDown,
+    DeckAPitchUp,
+    DeckAPitchReset,
+    DeckBPlay,
+    DeckBCue,
+    DeckBStop,
+    DeckBSetCue,
+    DeckBSync,
+    DeckBPfl,
+    DeckBKeyLock,
+    DeckBPitchDown,
+    DeckBPitchUp,
+    DeckBPitchReset,
+    CrossfaderA,
+    CrossfaderCenter,
+    CrossfaderB,
+    FocusSearch,
+    ToggleFullscreen,
+    OpenSettings,
+}
+
+impl ShortcutAction {
+    pub const ALL: &'static [Self] = &[
+        Self::DeckAPlay,
+        Self::DeckACue,
+        Self::DeckAStop,
+        Self::DeckASetCue,
+        Self::DeckASync,
+        Self::DeckAPfl,
+        Self::DeckAKeyLock,
+        Self::DeckAPitchDown,
+        Self::DeckAPitchUp,
+        Self::DeckAPitchReset,
+        Self::DeckBPlay,
+        Self::DeckBCue,
+        Self::DeckBStop,
+        Self::DeckBSetCue,
+        Self::DeckBSync,
+        Self::DeckBPfl,
+        Self::DeckBKeyLock,
+        Self::DeckBPitchDown,
+        Self::DeckBPitchUp,
+        Self::DeckBPitchReset,
+        Self::CrossfaderA,
+        Self::CrossfaderCenter,
+        Self::CrossfaderB,
+        Self::FocusSearch,
+        Self::ToggleFullscreen,
+        Self::OpenSettings,
+    ];
+
+    pub fn group(self) -> ShortcutGroup {
+        match self {
+            Self::DeckAPlay
+            | Self::DeckACue
+            | Self::DeckAStop
+            | Self::DeckASetCue
+            | Self::DeckASync
+            | Self::DeckAPfl
+            | Self::DeckAKeyLock
+            | Self::DeckAPitchDown
+            | Self::DeckAPitchUp
+            | Self::DeckAPitchReset => ShortcutGroup::DeckA,
+            Self::DeckBPlay
+            | Self::DeckBCue
+            | Self::DeckBStop
+            | Self::DeckBSetCue
+            | Self::DeckBSync
+            | Self::DeckBPfl
+            | Self::DeckBKeyLock
+            | Self::DeckBPitchDown
+            | Self::DeckBPitchUp
+            | Self::DeckBPitchReset => ShortcutGroup::DeckB,
+            Self::CrossfaderA
+            | Self::CrossfaderCenter
+            | Self::CrossfaderB
+            | Self::FocusSearch
+            | Self::ToggleFullscreen
+            | Self::OpenSettings => ShortcutGroup::MixerAndGeneral,
+        }
+    }
+
+    pub fn label_pt(self) -> &'static str {
+        match self {
+            Self::DeckAPlay | Self::DeckBPlay => "Play / Pausa",
+            Self::DeckACue | Self::DeckBCue => "Cue (volta ao CUE e pausa)",
+            Self::DeckAStop | Self::DeckBStop => "Stop (para e volta ao 00:00)",
+            Self::DeckASetCue | Self::DeckBSetCue => "Marcar ponto CUE",
+            Self::DeckASync | Self::DeckBSync => "Sync (igualar BPM ao outro deck)",
+            Self::DeckAPfl | Self::DeckBPfl => "Pré-escuta no Fone (PFL)",
+            Self::DeckAKeyLock | Self::DeckBKeyLock => "Alternar Key Lock / Vinil",
+            Self::DeckAPitchDown | Self::DeckBPitchDown => "Pitch -0.5%",
+            Self::DeckAPitchUp | Self::DeckBPitchUp => "Pitch +0.5%",
+            Self::DeckAPitchReset | Self::DeckBPitchReset => "Resetar Pitch (0%)",
+            Self::CrossfaderA => "Crossfader para Deck A",
+            Self::CrossfaderCenter => "Crossfader Centro (50%)",
+            Self::CrossfaderB => "Crossfader para Deck B",
+            Self::FocusSearch => "Focar campo de Busca",
+            Self::ToggleFullscreen => "Alternar Tela Cheia",
+            Self::OpenSettings => "Abrir Configurações",
+        }
+    }
+
+    pub fn get(self, cfg: &ShortcutsConfig) -> &ShortcutBinding {
+        match self {
+            Self::DeckAPlay => &cfg.deck_a_play,
+            Self::DeckACue => &cfg.deck_a_cue,
+            Self::DeckAStop => &cfg.deck_a_stop,
+            Self::DeckASetCue => &cfg.deck_a_set_cue,
+            Self::DeckASync => &cfg.deck_a_sync,
+            Self::DeckAPfl => &cfg.deck_a_pfl,
+            Self::DeckAKeyLock => &cfg.deck_a_key_lock,
+            Self::DeckAPitchDown => &cfg.deck_a_pitch_down,
+            Self::DeckAPitchUp => &cfg.deck_a_pitch_up,
+            Self::DeckAPitchReset => &cfg.deck_a_pitch_reset,
+            Self::DeckBPlay => &cfg.deck_b_play,
+            Self::DeckBCue => &cfg.deck_b_cue,
+            Self::DeckBStop => &cfg.deck_b_stop,
+            Self::DeckBSetCue => &cfg.deck_b_set_cue,
+            Self::DeckBSync => &cfg.deck_b_sync,
+            Self::DeckBPfl => &cfg.deck_b_pfl,
+            Self::DeckBKeyLock => &cfg.deck_b_key_lock,
+            Self::DeckBPitchDown => &cfg.deck_b_pitch_down,
+            Self::DeckBPitchUp => &cfg.deck_b_pitch_up,
+            Self::DeckBPitchReset => &cfg.deck_b_pitch_reset,
+            Self::CrossfaderA => &cfg.crossfader_a,
+            Self::CrossfaderCenter => &cfg.crossfader_center,
+            Self::CrossfaderB => &cfg.crossfader_b,
+            Self::FocusSearch => &cfg.focus_search,
+            Self::ToggleFullscreen => &cfg.toggle_fullscreen,
+            Self::OpenSettings => &cfg.open_settings,
+        }
+    }
+
+    pub fn set(self, cfg: &mut ShortcutsConfig, binding: ShortcutBinding) {
+        match self {
+            Self::DeckAPlay => cfg.deck_a_play = binding,
+            Self::DeckACue => cfg.deck_a_cue = binding,
+            Self::DeckAStop => cfg.deck_a_stop = binding,
+            Self::DeckASetCue => cfg.deck_a_set_cue = binding,
+            Self::DeckASync => cfg.deck_a_sync = binding,
+            Self::DeckAPfl => cfg.deck_a_pfl = binding,
+            Self::DeckAKeyLock => cfg.deck_a_key_lock = binding,
+            Self::DeckAPitchDown => cfg.deck_a_pitch_down = binding,
+            Self::DeckAPitchUp => cfg.deck_a_pitch_up = binding,
+            Self::DeckAPitchReset => cfg.deck_a_pitch_reset = binding,
+            Self::DeckBPlay => cfg.deck_b_play = binding,
+            Self::DeckBCue => cfg.deck_b_cue = binding,
+            Self::DeckBStop => cfg.deck_b_stop = binding,
+            Self::DeckBSetCue => cfg.deck_b_set_cue = binding,
+            Self::DeckBSync => cfg.deck_b_sync = binding,
+            Self::DeckBPfl => cfg.deck_b_pfl = binding,
+            Self::DeckBKeyLock => cfg.deck_b_key_lock = binding,
+            Self::DeckBPitchDown => cfg.deck_b_pitch_down = binding,
+            Self::DeckBPitchUp => cfg.deck_b_pitch_up = binding,
+            Self::DeckBPitchReset => cfg.deck_b_pitch_reset = binding,
+            Self::CrossfaderA => cfg.crossfader_a = binding,
+            Self::CrossfaderCenter => cfg.crossfader_center = binding,
+            Self::CrossfaderB => cfg.crossfader_b = binding,
+            Self::FocusSearch => cfg.focus_search = binding,
+            Self::ToggleFullscreen => cfg.toggle_fullscreen = binding,
+            Self::OpenSettings => cfg.open_settings = binding,
+        }
+    }
+
+    pub fn default_binding(self) -> ShortcutBinding {
+        self.get(&ShortcutsConfig::default()).clone()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub audio: AudioConfig,
@@ -107,6 +558,16 @@ pub struct AppConfig {
     pub last_hd_folder: Option<String>,
     #[serde(default)]
     pub cache_dir: Option<String>,
+    #[serde(default = "default_pitch_range_pct")]
+    pub default_pitch_range_pct: f32,
+    #[serde(default = "default_true")]
+    pub default_key_lock: bool,
+    #[serde(default)]
+    pub start_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub auto_analyze_bpm: bool,
+    #[serde(default)]
+    pub shortcuts: ShortcutsConfig,
 }
 
 impl Default for AppConfig {
@@ -119,6 +580,11 @@ impl Default for AppConfig {
             ui_font_scale: default_ui_font_scale(),
             last_hd_folder: None,
             cache_dir: None,
+            default_pitch_range_pct: default_pitch_range_pct(),
+            default_key_lock: true,
+            start_fullscreen: false,
+            auto_analyze_bpm: true,
+            shortcuts: ShortcutsConfig::default(),
         }
     }
 }
@@ -219,5 +685,29 @@ mod tests {
         assert!((cfg.ui_font_scale - 1.0).abs() < f32::EPSILON);
         assert!(cfg.last_hd_folder.is_none());
         assert_eq!(cfg.music_folders, vec!["C:\\Musicas"]);
+        assert!((cfg.default_pitch_range_pct - 16.0).abs() < f32::EPSILON);
+        assert!(cfg.default_key_lock);
+        assert!(!cfg.start_fullscreen);
+        assert!(cfg.auto_analyze_bpm);
+        assert_eq!(cfg.shortcuts.deck_a_play, ShortcutBinding::key("Q"));
+        assert_eq!(cfg.shortcuts.focus_search, ShortcutBinding::ctrl("F"));
+        assert_eq!(cfg.shortcuts.toggle_fullscreen, ShortcutBinding::key("F11"));
+    }
+
+    #[test]
+    fn shortcut_binding_display_and_roundtrip() {
+        let mut sc = ShortcutsConfig::default();
+        assert_eq!(sc.focus_search.display_label(), "Ctrl + F");
+        assert_eq!(sc.crossfader_a.display_label(), "←");
+        assert_eq!(ShortcutBinding::empty().display_label(), "Sem atalho");
+
+        ShortcutAction::DeckAPlay.set(&mut sc, ShortcutBinding::key("Space"));
+        assert_eq!(
+            ShortcutAction::DeckAPlay.get(&sc).display_label(),
+            "Espaço"
+        );
+        let json = serde_json::to_string(&sc).unwrap();
+        let parsed: ShortcutsConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, sc);
     }
 }

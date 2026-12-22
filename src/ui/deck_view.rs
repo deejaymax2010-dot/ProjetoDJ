@@ -3,9 +3,9 @@ use crate::library::db::TrackRecord;
 use crate::ui::theme::{
     BG_ELEVATED, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
     KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, draw_pill, draw_waveform,
-    format_time_tenths, scaled,
+    format_time_tenths, scaled, slider_reset_on_double_click,
 };
-use egui::{Align, Button, Color32, Frame, Layout, Pos2, Rect, RichText, Stroke, Ui, Vec2};
+use egui::{Align, Button, Color32, Frame, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -599,9 +599,7 @@ pub fn draw_deck_panel(
                                     .step_by(0.001),
                             )
                             .on_hover_text("Ajustar Pitch / Velocidade (duplo clique = 0%)");
-                        if resp.double_clicked() {
-                            deck.set_tempo(1.0, key_lock);
-                        } else if resp.changed() {
+                        if slider_reset_on_double_click(ui, &resp, &mut slider_ratio, 1.0) {
                             deck.set_tempo(slider_ratio, key_lock);
                         }
 
@@ -618,13 +616,22 @@ pub fn draw_deck_panel(
                             }
 
                             let pct = (tempo_ratio - 1.0) * 100.0;
-                            ui.label(
-                                RichText::new(format!("{pct:+.1}%"))
-                                    .monospace()
-                                    .size(scaled(13.0, font_scale))
-                                    .strong()
-                                    .color(if pct.abs() < 0.05 { TEXT_MUTED } else { accent }),
-                            );
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{pct:+.1}%"))
+                                            .monospace()
+                                            .size(scaled(13.0, font_scale))
+                                            .strong()
+                                            .color(if pct.abs() < 0.05 { TEXT_MUTED } else { accent }),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Duplo clique para resetar Pitch para 0.0%")
+                                .double_clicked()
+                            {
+                                deck.set_tempo(1.0, key_lock);
+                            }
 
                             let range_btn = format!("±{}%", state.pitch_range_pct as i32);
                             if ui
@@ -677,13 +684,30 @@ pub fn draw_deck_panel(
                             deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
                         }
 
-                        ui.label(
-                            RichText::new(format!("{pitch_st:+.1}st"))
-                                .monospace()
-                                .size(scaled(12.0, font_scale))
-                                .strong()
-                                .color(if pitch_st.abs() < 0.05 { TEXT_MUTED } else { accent }),
-                        );
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("{pitch_st:+.1}st"))
+                                        .monospace()
+                                        .size(scaled(12.0, font_scale))
+                                        .strong()
+                                        .color(if pitch_st.abs() < 0.05 {
+                                            TEXT_MUTED
+                                        } else {
+                                            accent
+                                        }),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("Duplo clique para resetar Tom para 0.0st")
+                            .double_clicked()
+                        {
+                            pitch_st = 0.0;
+                            if formant_auto {
+                                formant_st = 0.0;
+                            }
+                            deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
+                        }
 
                         if ui
                             .add(
@@ -722,17 +746,27 @@ pub fn draw_deck_panel(
                             deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
                         }
 
-                        ui.label(
-                            RichText::new(format!("{formant_st:+.1}st"))
-                                .monospace()
-                                .size(scaled(12.0, font_scale))
-                                .strong()
-                                .color(if formant_st.abs() < 0.05 {
-                                    TEXT_MUTED
-                                } else {
-                                    KEY_LOCK_GREEN
-                                }),
-                        );
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("{formant_st:+.1}st"))
+                                        .monospace()
+                                        .size(scaled(12.0, font_scale))
+                                        .strong()
+                                        .color(if formant_st.abs() < 0.05 {
+                                            TEXT_MUTED
+                                        } else {
+                                            KEY_LOCK_GREEN
+                                        }),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("Duplo clique para resetar Formant Shift para 0.0st")
+                            .double_clicked()
+                        {
+                            formant_st = 0.0;
+                            deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
+                        }
 
                         if ui
                             .add(

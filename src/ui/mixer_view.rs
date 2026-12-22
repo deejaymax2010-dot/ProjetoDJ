@@ -2,10 +2,10 @@ use crate::audio::AudioEngine;
 use crate::audio::deck::DeckShared;
 use crate::automix::AutomixState;
 use crate::ui::theme::{
-    BG_INPUT, BG_PANEL, BORDER_SUBTLE, DECK_A, DECK_B, AUTOMIX_PURPLE, TEXT_MUTED, draw_vu_meter,
-    scaled,
+    AUTOMIX_PURPLE, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DECK_A, DECK_B, TEXT_MUTED, draw_vu_meter,
+    scaled, slider_reset_on_double_click,
 };
-use egui::{Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, Ui, Vec2};
+use egui::{Align, Button, Color32, Frame, Layout, RichText, Sense, Slider, Stroke, Ui, Vec2};
 
 fn eq_slider(
     ui: &mut Ui,
@@ -20,33 +20,52 @@ fn eq_slider(
             Vec2::new(scaled(30.0, font_scale), scaled(18.0, font_scale)),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(
-                    RichText::new(label)
-                        .size(scaled(11.5, font_scale))
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
+                if ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .size(scaled(11.5, font_scale))
+                                .strong()
+                                .color(TEXT_MUTED),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text("Duplo clique para resetar para 0 dB")
+                    .double_clicked()
+                {
+                    *val = 0.0;
+                    changed = true;
+                }
             },
         );
         ui.spacing_mut().slider_width = (ui.available_width() - 36.0).clamp(48.0, 72.0);
-        let resp = ui.add(
-            Slider::new(val, -24.0..=12.0)
-                .show_value(false)
-                .step_by(0.5),
-        );
-        if resp.double_clicked() {
-            *val = 0.0;
-            changed = true;
-        } else if resp.changed() {
+        let resp = ui
+            .add(
+                Slider::new(val, -24.0..=12.0)
+                    .show_value(false)
+                    .step_by(0.5),
+            )
+            .on_hover_text("Duplo clique para resetar para 0 dB");
+        if slider_reset_on_double_click(ui, &resp, val, 0.0) {
             changed = true;
         }
         let col = if val.abs() < 0.1 { TEXT_MUTED } else { accent };
-        ui.label(
-            RichText::new(format!("{:+.0}", *val))
-                .size(scaled(11.5, font_scale))
-                .monospace()
-                .color(col),
-        );
+        if ui
+            .add(
+                egui::Label::new(
+                    RichText::new(format!("{:+.0}", *val))
+                        .size(scaled(11.5, font_scale))
+                        .monospace()
+                        .color(col),
+                )
+                .sense(Sense::click()),
+            )
+            .on_hover_text("Duplo clique para resetar para 0 dB")
+            .double_clicked()
+        {
+            *val = 0.0;
+            changed = true;
+        }
     });
     changed
 }
@@ -104,23 +123,32 @@ fn draw_channel_strip(
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("VOL")
-                        .size(scaled(11.5, font_scale))
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
-                ui.spacing_mut().slider_width = scaled(58.0, font_scale);
-                let resp = ui.add(
-                    Slider::new(&mut vol, 0.0..=1.2)
-                        .vertical()
-                        .show_value(false)
-                        .step_by(0.01),
-                );
-                if resp.double_clicked() {
+                if ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("VOL")
+                                .size(scaled(11.5, font_scale))
+                                .strong()
+                                .color(TEXT_MUTED),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text("Duplo clique para resetar volume para 100%")
+                    .double_clicked()
+                {
                     vol = 1.0;
                     shared.set_volume(1.0);
-                } else if resp.changed() {
+                }
+                ui.spacing_mut().slider_width = scaled(58.0, font_scale);
+                let resp = ui
+                    .add(
+                        Slider::new(&mut vol, 0.0..=1.2)
+                            .vertical()
+                            .show_value(false)
+                            .step_by(0.01),
+                    )
+                    .on_hover_text("Volume do canal (duplo clique = 100%)");
+                if slider_reset_on_double_click(ui, &resp, &mut vol, 1.0) {
                     shared.set_volume(vol);
                 }
             });
@@ -203,10 +231,7 @@ pub fn draw_mixer_panel(
                                     .step_by(0.01),
                             )
                             .on_hover_text("Crossfader (duplo clique = centro)");
-                        if resp.double_clicked() {
-                            crossfader = 0.0;
-                            audio.mixer.set_crossfader(0.0);
-                        } else if resp.changed() {
+                        if slider_reset_on_double_click(ui, &resp, &mut crossfader, 0.0) {
                             audio.mixer.set_crossfader(crossfader);
                         }
 

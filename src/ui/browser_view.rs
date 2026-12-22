@@ -11,6 +11,7 @@ use crate::library::fs_browser::{
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
     KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, format_time, scaled,
+    slider_reset_on_double_click,
 };
 use egui::{
     Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, TextEdit, TextWrapMode, Ui,
@@ -1856,10 +1857,14 @@ fn draw_playlist_area(
                         .color(TEXT_MUTED),
                 );
                 ui.spacing_mut().slider_width = 76.0;
-                if ui
-                    .add(Slider::new(&mut cfg.crossfade_secs, 2.0..=16.0).step_by(1.0).suffix("s"))
-                    .changed()
-                {
+                let xf_resp = ui
+                    .add(
+                        Slider::new(&mut cfg.crossfade_secs, 2.0..=16.0)
+                            .step_by(1.0)
+                            .suffix("s"),
+                    )
+                    .on_hover_text("Duplo clique para voltar a 6s");
+                if slider_reset_on_double_click(ui, &xf_resp, &mut cfg.crossfade_secs, 6.0) {
                     cfg.trigger_remaining_secs = cfg.crossfade_secs + 1.0;
                     actions.push(BrowserAction::SaveAutomixConfig);
                 }

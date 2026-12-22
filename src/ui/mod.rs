@@ -10,25 +10,25 @@ use crate::audio::deck::DeckId;
 use crate::audio::decode::{TrackAudio, decode_audio_file_cancellable};
 use crate::audio::dsp::equal_power_crossfade;
 use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
-use crate::config::{AppConfig, db_path_for};
+use crate::config::{AppConfig, ShortcutAction, db_path_for};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
 use crate::library::fs_browser::HdBrowserState;
 use crate::library::{
     FolderWatcher, ScanProgress, canonical_path_string, display_path_string, index_single_file,
     is_supported_video_ext, scan_folders_bg,
 };
-use crate::ui::audio_settings::AudioSettingsModal;
+use crate::ui::audio_settings::{AudioSettingsModal, SettingsTab, shortcut_triggered};
 use crate::ui::browser_view::{BrowserAction, BrowserSelection, BrowserUiState, draw_browser_panel};
 use crate::ui::deck_view::{DeckUiAction, DeckUiState, draw_deck_panel};
 use crate::ui::mixer_view::draw_mixer_panel;
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BG_MAIN, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT,
     DECK_A, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED, apply_studio_theme, draw_pill,
-    draw_vu_meter_horizontal, scaled,
+    draw_vu_meter_horizontal, scaled, slider_reset_on_double_click,
 };
 use crate::video::FloatingVideoPlayer;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use egui::{Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, Vec2};
+use egui::{Align, Button, Color32, Frame, Layout, RichText, Sense, Slider, Stroke, Vec2};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,10 +132,16 @@ impl RustDjApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config = AppConfig::load();
         apply_studio_theme(&cc.egui_ctx, config.ui_font_scale);
+        if config.start_fullscreen {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
 
         let database_path = db_path_for(&config);
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
         let audio = AudioEngine::start(&config.audio);
+        audio.deck_a.set_tempo(1.0, config.default_key_lock);
+        audio.deck_b.set_tempo(1.0, config.default_key_lock);
         let analyzer = AnalysisWorker::start(database_path.clone());
         let folder_watcher = FolderWatcher::start(
             database_path.clone(),
@@ -160,6 +166,16 @@ impl RustDjApp {
         let (load_tx, load_rx) = unbounded();
         let (prefetch_tx, prefetch_rx) = unbounded();
         let audio_modal = AudioSettingsModal::new(&config.audio);
+        let default_pitch = config.default_pitch_range_pct.clamp(8.0, 50.0);
+        let start_fs = config.start_fullscreen;
+        let deck_a_ui = DeckUiState {
+            pitch_range_pct: default_pitch,
+            ..DeckUiState::default()
+        };
+        let deck_b_ui = DeckUiState {
+            pitch_range_pct: default_pitch,
+            ..DeckUiState::default()
+        };
 
         let mut app = Self {
             config,
@@ -169,8 +185,8 @@ impl RustDjApp {
             folder_watcher,
             automix: AutomixController::new(),
             video_player: FloatingVideoPlayer::new(),
-            deck_a_ui: DeckUiState::default(),
-            deck_b_ui: DeckUiState::default(),
+            deck_a_ui,
+            deck_b_ui,
             deck_a_is_video: false,
             deck_b_is_video: false,
             pending_autoplay_a: false,
@@ -200,7 +216,7 @@ impl RustDjApp {
             load_rx,
             status_banner: None,
             last_frame_at: Instant::now(),
-            is_fullscreen: false,
+            is_fullscreen: start_fs,
         };
 
         if app.audio.status.fallback_used {
@@ -212,7 +228,9 @@ impl RustDjApp {
         }
 
         app.refresh_all_views();
-        app.enqueue_pending_analysis(120);
+        if app.config.auto_analyze_bpm {
+            app.enqueue_pending_analysis(120);
+        }
 
         if !app.config.music_folders.is_empty() {
             app.start_folder_scan(app.config.music_folders.clone());
@@ -766,7 +784,9 @@ impl RustDjApp {
         if scan_done {
             self.scan_rx = None;
             self.refresh_all_views();
-            self.enqueue_pending_analysis(200);
+            if self.config.auto_analyze_bpm {
+                self.enqueue_pending_analysis(200);
+            }
         }
 
         // Async HD folder listings (never blocks egui UI thread)
@@ -778,7 +798,7 @@ impl RustDjApp {
             if batch.updated > 0 || batch.removed > 0 {
                 watcher_changed = true;
             }
-            if !batch.needs_bpm.is_empty() {
+            if self.config.auto_analyze_bpm && !batch.needs_bpm.is_empty() {
                 self.analyzer.enqueue_batch(batch.needs_bpm);
             }
         }
@@ -1442,59 +1462,178 @@ impl RustDjApp {
         if let Some(actual) = ctx.input(|i| i.viewport().fullscreen) {
             self.is_fullscreen = actual;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
-            self.toggle_fullscreen(ctx);
+        if self.audio_modal.is_capturing_shortcut() {
             return;
         }
-        let ctrl_f = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
-        if ctrl_f {
-            self.browser_ui.selection = BrowserSelection::Library;
-            self.browser_ui.focus_search_requested = true;
-            return;
-        }
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        let (q, w, p, o) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Q),
-                i.key_pressed(egui::Key::W),
-                i.key_pressed(egui::Key::P),
-                i.key_pressed(egui::Key::O),
-            )
-        });
-        if q {
-            if self.deck_a_ui.is_video_only {
-                self.deck_a_ui.video_playing = !self.deck_a_ui.video_playing;
-                self.handle_deck_action(DeckId::A, DeckUiAction::VideoTogglePlay);
-            } else {
-                self.audio.deck_a.toggle_play();
+
+        let sc = self.config.shortcuts.clone();
+
+        // Global shortcuts (work even when search input is focused)
+        for action in [
+            ShortcutAction::ToggleFullscreen,
+            ShortcutAction::OpenSettings,
+            ShortcutAction::FocusSearch,
+        ] {
+            if shortcut_triggered(ctx, action.get(&sc)) {
+                self.trigger_shortcut_action(ctx, action);
+                return;
             }
         }
-        if w {
-            if self.deck_a_ui.is_video_only {
-                self.deck_a_ui.video_playing = false;
-                self.deck_a_ui.video_pos_secs = 0.0;
+
+        if ctx.wants_keyboard_input() || self.audio_modal.open {
+            return;
+        }
+
+        for &action in ShortcutAction::ALL {
+            if matches!(
+                action,
+                ShortcutAction::ToggleFullscreen
+                    | ShortcutAction::OpenSettings
+                    | ShortcutAction::FocusSearch
+            ) {
+                continue;
+            }
+            if shortcut_triggered(ctx, action.get(&sc)) {
+                self.trigger_shortcut_action(ctx, action);
+            }
+        }
+    }
+
+    fn nudge_deck_pitch(&mut self, deck: DeckId, delta: f32) {
+        let range = match deck {
+            DeckId::A => self.deck_a_ui.pitch_range_pct,
+            DeckId::B => self.deck_b_ui.pitch_range_pct,
+        };
+        let max_delta = range / 100.0;
+        let min_r = (1.0 - max_delta).max(0.5);
+        let max_r = (1.0 + max_delta).min(2.0);
+        let handle = self.audio.deck(deck);
+        let kl = handle.shared.key_lock.load(Ordering::Acquire);
+        let cur = handle.shared.tempo_ratio();
+        let next = (cur + delta).clamp(min_r, max_r);
+        handle.set_tempo(next, kl);
+    }
+
+    fn trigger_shortcut_action(&mut self, ctx: &egui::Context, action: ShortcutAction) {
+        match action {
+            ShortcutAction::DeckAPlay => {
+                if self.deck_a_ui.is_video_only {
+                    self.deck_a_ui.video_playing = !self.deck_a_ui.video_playing;
+                    self.handle_deck_action(DeckId::A, DeckUiAction::VideoTogglePlay);
+                } else {
+                    self.audio.deck_a.toggle_play();
+                }
+            }
+            ShortcutAction::DeckACue => {
+                if self.deck_a_ui.is_video_only {
+                    self.deck_a_ui.video_playing = false;
+                    self.deck_a_ui.video_pos_secs = 0.0;
+                    self.handle_deck_action(DeckId::A, DeckUiAction::Stopped);
+                } else {
+                    self.audio.deck_a.jump_to_cue_and_pause();
+                }
+            }
+            ShortcutAction::DeckAStop => {
+                if self.deck_a_ui.is_video_only {
+                    self.deck_a_ui.video_playing = false;
+                    self.deck_a_ui.video_pos_secs = 0.0;
+                } else {
+                    self.audio.deck_a.pause();
+                    self.audio.deck_a.seek(0);
+                }
                 self.handle_deck_action(DeckId::A, DeckUiAction::Stopped);
-            } else {
-                self.audio.deck_a.jump_to_cue_and_pause();
             }
-        }
-        if p {
-            if self.deck_b_ui.is_video_only {
-                self.deck_b_ui.video_playing = !self.deck_b_ui.video_playing;
-                self.handle_deck_action(DeckId::B, DeckUiAction::VideoTogglePlay);
-            } else {
-                self.audio.deck_b.toggle_play();
+            ShortcutAction::DeckASetCue => {
+                self.audio.deck_a.set_cue_here();
             }
-        }
-        if o {
-            if self.deck_b_ui.is_video_only {
-                self.deck_b_ui.video_playing = false;
-                self.deck_b_ui.video_pos_secs = 0.0;
+            ShortcutAction::DeckASync => {
+                self.handle_deck_action(DeckId::A, DeckUiAction::SyncToOtherDeck);
+            }
+            ShortcutAction::DeckAPfl => {
+                let cur = self.audio.deck_a.shared.pfl_cue.load(Ordering::Acquire);
+                self.audio
+                    .deck_a
+                    .shared
+                    .pfl_cue
+                    .store(!cur, Ordering::Release);
+            }
+            ShortcutAction::DeckAKeyLock => {
+                let kl = self.audio.deck_a.shared.key_lock.load(Ordering::Acquire);
+                let ratio = self.audio.deck_a.shared.tempo_ratio();
+                self.audio.deck_a.set_tempo(ratio, !kl);
+            }
+            ShortcutAction::DeckAPitchDown => self.nudge_deck_pitch(DeckId::A, -0.005),
+            ShortcutAction::DeckAPitchUp => self.nudge_deck_pitch(DeckId::A, 0.005),
+            ShortcutAction::DeckAPitchReset => {
+                let kl = self.audio.deck_a.shared.key_lock.load(Ordering::Acquire);
+                self.audio.deck_a.set_tempo(1.0, kl);
+            }
+            ShortcutAction::DeckBPlay => {
+                if self.deck_b_ui.is_video_only {
+                    self.deck_b_ui.video_playing = !self.deck_b_ui.video_playing;
+                    self.handle_deck_action(DeckId::B, DeckUiAction::VideoTogglePlay);
+                } else {
+                    self.audio.deck_b.toggle_play();
+                }
+            }
+            ShortcutAction::DeckBCue => {
+                if self.deck_b_ui.is_video_only {
+                    self.deck_b_ui.video_playing = false;
+                    self.deck_b_ui.video_pos_secs = 0.0;
+                    self.handle_deck_action(DeckId::B, DeckUiAction::Stopped);
+                } else {
+                    self.audio.deck_b.jump_to_cue_and_pause();
+                }
+            }
+            ShortcutAction::DeckBStop => {
+                if self.deck_b_ui.is_video_only {
+                    self.deck_b_ui.video_playing = false;
+                    self.deck_b_ui.video_pos_secs = 0.0;
+                } else {
+                    self.audio.deck_b.pause();
+                    self.audio.deck_b.seek(0);
+                }
                 self.handle_deck_action(DeckId::B, DeckUiAction::Stopped);
-            } else {
-                self.audio.deck_b.jump_to_cue_and_pause();
+            }
+            ShortcutAction::DeckBSetCue => {
+                self.audio.deck_b.set_cue_here();
+            }
+            ShortcutAction::DeckBSync => {
+                self.handle_deck_action(DeckId::B, DeckUiAction::SyncToOtherDeck);
+            }
+            ShortcutAction::DeckBPfl => {
+                let cur = self.audio.deck_b.shared.pfl_cue.load(Ordering::Acquire);
+                self.audio
+                    .deck_b
+                    .shared
+                    .pfl_cue
+                    .store(!cur, Ordering::Release);
+            }
+            ShortcutAction::DeckBKeyLock => {
+                let kl = self.audio.deck_b.shared.key_lock.load(Ordering::Acquire);
+                let ratio = self.audio.deck_b.shared.tempo_ratio();
+                self.audio.deck_b.set_tempo(ratio, !kl);
+            }
+            ShortcutAction::DeckBPitchDown => self.nudge_deck_pitch(DeckId::B, -0.005),
+            ShortcutAction::DeckBPitchUp => self.nudge_deck_pitch(DeckId::B, 0.005),
+            ShortcutAction::DeckBPitchReset => {
+                let kl = self.audio.deck_b.shared.key_lock.load(Ordering::Acquire);
+                self.audio.deck_b.set_tempo(1.0, kl);
+            }
+            ShortcutAction::CrossfaderA => self.audio.mixer.set_crossfader(-1.0),
+            ShortcutAction::CrossfaderCenter => self.audio.mixer.set_crossfader(0.0),
+            ShortcutAction::CrossfaderB => self.audio.mixer.set_crossfader(1.0),
+            ShortcutAction::FocusSearch => {
+                self.browser_ui.selection = BrowserSelection::Library;
+                self.browser_ui.focus_search_requested = true;
+            }
+            ShortcutAction::ToggleFullscreen => self.toggle_fullscreen(ctx),
+            ShortcutAction::OpenSettings => {
+                if self.audio_modal.open {
+                    self.audio_modal.open = false;
+                } else {
+                    self.audio_modal.open_with(&self.config.audio);
+                }
             }
         }
     }
@@ -1651,33 +1790,52 @@ impl eframe::App for RustDjApp {
                         .inner_margin(Vec2::new(6.0, 3.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("MASTER")
-                                        .size(scaled(11.5, font_scale))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.spacing_mut().slider_width = 64.0;
-                                let m_resp = ui.add(
-                                    Slider::new(&mut master_vol, 0.0..=1.25)
-                                        .show_value(false)
-                                        .step_by(0.01),
-                                );
-                                if m_resp.double_clicked() {
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new("MASTER")
+                                                .size(scaled(11.5, font_scale))
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("Duplo clique para resetar Master para 100%")
+                                    .double_clicked()
+                                {
                                     master_vol = 1.0;
                                     self.audio.mixer.set_master_vol(1.0);
-                                } else if m_resp.changed() {
+                                }
+                                ui.spacing_mut().slider_width = 64.0;
+                                let m_resp = ui
+                                    .add(
+                                        Slider::new(&mut master_vol, 0.0..=1.25)
+                                            .show_value(false)
+                                            .step_by(0.01),
+                                    )
+                                    .on_hover_text("Volume Master (duplo clique = 100%)");
+                                if slider_reset_on_double_click(ui, &m_resp, &mut master_vol, 1.0) {
                                     self.audio.mixer.set_master_vol(master_vol);
                                 }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:>3}%",
-                                        (master_vol * 100.0).round() as i32
-                                    ))
-                                    .size(scaled(11.5, font_scale))
-                                    .monospace()
-                                    .color(TEXT_MUTED),
-                                );
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{:>3}%",
+                                                (master_vol * 100.0).round() as i32
+                                            ))
+                                            .size(scaled(11.5, font_scale))
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("Duplo clique para resetar Master para 100%")
+                                    .double_clicked()
+                                {
+                                    master_vol = 1.0;
+                                    self.audio.mixer.set_master_vol(1.0);
+                                }
                                 draw_vu_meter_horizontal(
                                     ui,
                                     m_peak_l,
@@ -1688,33 +1846,52 @@ impl eframe::App for RustDjApp {
 
                                 ui.separator();
 
-                                ui.label(
-                                    RichText::new("🎧 FONE")
-                                        .size(scaled(11.5, font_scale))
-                                        .strong()
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.spacing_mut().slider_width = 54.0;
-                                let c_resp = ui.add(
-                                    Slider::new(&mut cue_vol, 0.0..=1.25)
-                                        .show_value(false)
-                                        .step_by(0.01),
-                                );
-                                if c_resp.double_clicked() {
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new("🎧 FONE")
+                                                .size(scaled(11.5, font_scale))
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("Duplo clique para resetar Fone para 100%")
+                                    .double_clicked()
+                                {
                                     cue_vol = 1.0;
                                     self.audio.mixer.set_cue_vol(1.0);
-                                } else if c_resp.changed() {
+                                }
+                                ui.spacing_mut().slider_width = 54.0;
+                                let c_resp = ui
+                                    .add(
+                                        Slider::new(&mut cue_vol, 0.0..=1.25)
+                                            .show_value(false)
+                                            .step_by(0.01),
+                                    )
+                                    .on_hover_text("Volume do Fone PFL (duplo clique = 100%)");
+                                if slider_reset_on_double_click(ui, &c_resp, &mut cue_vol, 1.0) {
                                     self.audio.mixer.set_cue_vol(cue_vol);
                                 }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:>3}%",
-                                        (cue_vol * 100.0).round() as i32
-                                    ))
-                                    .size(scaled(11.5, font_scale))
-                                    .monospace()
-                                    .color(TEXT_MUTED),
-                                );
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{:>3}%",
+                                                (cue_vol * 100.0).round() as i32
+                                            ))
+                                            .size(scaled(11.5, font_scale))
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("Duplo clique para resetar Fone para 100%")
+                                    .double_clicked()
+                                {
+                                    cue_vol = 1.0;
+                                    self.audio.mixer.set_cue_vol(1.0);
+                                }
                             });
                         });
 
@@ -1756,7 +1933,10 @@ impl eframe::App for RustDjApp {
                                 .fill(fs_fill)
                                 .min_size(Vec2::new(0.0, top_btn_h)),
                             )
-                            .on_hover_text("Alternar Tela Cheia (atalho: F11)")
+                            .on_hover_text(format!(
+                                "Alternar Tela Cheia (atalho: {})",
+                                self.config.shortcuts.toggle_fullscreen.display_label()
+                            ))
                             .clicked()
                         {
                             self.toggle_fullscreen(ctx);
@@ -1765,19 +1945,22 @@ impl eframe::App for RustDjApp {
                         if ui
                             .add(
                                 Button::new(
-                                    RichText::new("⚙ Áudio")
-                                        .size(scaled(12.0, font_scale))
+                                    RichText::new("⚙")
+                                        .size(scaled(15.0, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(0.0, top_btn_h)),
+                                .min_size(Vec2::new(top_btn_h + 6.0, top_btn_h)),
                             )
-                            .on_hover_text("Configurações de Áudio & Driver ASIO")
+                            .on_hover_text(format!(
+                                "Configurações — Áudio, Atalhos, Geral e Biblioteca (atalho: {})",
+                                self.config.shortcuts.open_settings.display_label()
+                            ))
                             .clicked()
                         {
                             self.audio_modal.open_with(&self.config.audio);
                         }
 
-                        // Compact audio driver status pill so Tela Cheia & Áudio never clip at 108–120% scale
+                        // Compact audio driver status pill so Tela Cheia & ⚙ never clip at 108–120% scale
                         let st = &self.audio.status;
                         let (pill_col, pill_txt, pill_tip) = if st.active {
                             let host = if st.is_asio { "ASIO" } else { st.host_name.as_str() };
@@ -1791,7 +1974,7 @@ impl eframe::App for RustDjApp {
                                 col,
                                 format!("{host} {sr_txt}"),
                                 format!(
-                                    "{host}: {} ({} Hz • {:.1} ms)\nClique para configurar áudio",
+                                    "{host}: {} ({} Hz • {:.1} ms)\nClique para abrir aba Áudio",
                                     st.device_name, st.sample_rate, st.latency_ms
                                 ),
                             )
@@ -1815,7 +1998,8 @@ impl eframe::App for RustDjApp {
                             .on_hover_text(pill_tip)
                             .clicked()
                         {
-                            self.audio_modal.open_with(&self.config.audio);
+                            self.audio_modal
+                                .open_tab(&self.config.audio, SettingsTab::Audio);
                         }
 
                         // Font scale quick control: A- [100%] A+ (rendered right-to-left)
@@ -2001,8 +2185,17 @@ impl eframe::App for RustDjApp {
                 self.handle_browser_actions(browser_actions);
             });
 
-        // Audio / ASIO Settings Modal
-        if let Some(new_audio_cfg) = self.audio_modal.show(ctx, &mut self.audio) {
+        // Tabbed Settings Modal (Audio, Shortcuts, General, Library)
+        let pending_analysis = self.analyzer.pending_count();
+        let settings_out = self.audio_modal.show(
+            ctx,
+            &mut self.audio,
+            &mut self.config,
+            self.total_counts.0,
+            self.audio_ram_cache.len(),
+            pending_analysis,
+        );
+        if let Some(new_audio_cfg) = settings_out.apply_audio {
             self.config.audio = new_audio_cfg;
             let _ = self.config.save();
             self.set_banner(
@@ -2016,6 +2209,36 @@ impl eframe::App for RustDjApp {
                 },
                 !self.audio.status.active,
             );
+        }
+        if settings_out.font_scale_changed {
+            apply_studio_theme(ctx, self.config.ui_font_scale);
+        }
+        if settings_out.apply_pitch_range_to_decks {
+            let p = self.config.default_pitch_range_pct.clamp(8.0, 50.0);
+            self.deck_a_ui.pitch_range_pct = p;
+            self.deck_b_ui.pitch_range_pct = p;
+        }
+        if settings_out.config_changed {
+            let _ = self.config.save();
+        }
+        let mut settings_browser_actions = Vec::new();
+        if settings_out.add_music_folder {
+            settings_browser_actions.push(BrowserAction::AddMusicFolder);
+        }
+        if let Some(folder) = settings_out.remove_music_folder {
+            settings_browser_actions.push(BrowserAction::HdRemoveSavedFolder(folder));
+        }
+        if settings_out.rescan_folders {
+            settings_browser_actions.push(BrowserAction::RescanFolders);
+        }
+        if settings_out.prune_missing_tracks {
+            settings_browser_actions.push(BrowserAction::PruneMissingTracks);
+        }
+        if settings_out.clear_library_cache {
+            settings_browser_actions.push(BrowserAction::ClearLibraryCache);
+        }
+        if !settings_browser_actions.is_empty() {
+            self.handle_browser_actions(settings_browser_actions);
         }
 
         // Fast 10ms polling while a deck or HD folder is actively loading so results appear immediately;

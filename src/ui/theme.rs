@@ -127,6 +127,71 @@ pub fn draw_pill(
     });
 }
 
+#[derive(Clone, Copy, Default)]
+struct SliderDblClickState {
+    last_press_time: f64,
+    last_press_pos: Pos2,
+    reset_lock: bool,
+}
+
+/// Reliable double-click reset for `egui::Slider` widgets.
+/// `egui::Slider::show_value(false)` senses drag-only internally, so `resp.double_clicked()`
+/// never fires on the slider track; additionally, the 2nd click's press/release would pull
+/// the knob back to the cursor unless locked until pointer release.
+/// Returns `true` whenever `val` changed (either via double-click reset or normal drag).
+pub fn slider_reset_on_double_click(
+    ui: &Ui,
+    resp: &egui::Response,
+    val: &mut f32,
+    default_val: f32,
+) -> bool {
+    let (time, primary_pressed, primary_down, primary_dbl, pointer_pos) = ui.input(|i| {
+        (
+            i.time,
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+            i.pointer.interact_pos(),
+        )
+    });
+    let state_id = resp.id.with("dbl_reset");
+    let mut st = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<SliderDblClickState>(state_id).unwrap_or_default());
+    let in_rect = pointer_pos.is_some_and(|p| resp.rect.expand(4.0).contains(p));
+    let mut did_reset = false;
+
+    if st.reset_lock {
+        *val = default_val;
+        did_reset = true;
+        if !primary_down {
+            st.reset_lock = false;
+        }
+    } else if primary_pressed && in_rect {
+        if let Some(pos) = pointer_pos {
+            if st.last_press_time > 0.0
+                && (time - st.last_press_time) <= 0.42
+                && pos.distance(st.last_press_pos) <= 14.0
+            {
+                *val = default_val;
+                st.last_press_time = 0.0;
+                st.reset_lock = true;
+                did_reset = true;
+            } else {
+                st.last_press_time = time;
+                st.last_press_pos = pos;
+            }
+        }
+    } else if resp.double_clicked() || (primary_dbl && in_rect) {
+        *val = default_val;
+        st.last_press_time = 0.0;
+        did_reset = true;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
+    did_reset || resp.changed()
+}
+
 pub fn format_time(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
         return "00:00".to_string();

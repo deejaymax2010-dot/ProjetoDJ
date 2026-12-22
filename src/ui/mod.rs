@@ -533,11 +533,14 @@ impl RustDjApp {
         };
         ui_state.track = Some(track.clone());
         ui_state.waveform_peaks = track.waveform_peaks.clone();
+        ui_state.video_pos_secs = 0.0;
+        ui_state.video_dur_secs = track.duration_secs;
         ui_state.on_air_secs = 0.0;
         ui_state.marked_played_this_load = false;
 
         // Instant video path (< 0.1s on reuse): open directly in borderless GPU-accelerated mpv
-        // without demuxing hundreds of MB of video frames in Symphonia on CPU.
+        // without blocking playback on full PCM decode, while prioritizing waveform + BPM extraction
+        // on the dedicated urgent analyzer lane.
         if is_video {
             self.audio.deck(deck).pause();
             ui_state.loading = false;
@@ -552,6 +555,10 @@ impl RustDjApp {
                     self.pending_autoplay_b = false;
                     self.deck_a_ui.video_playing = false;
                 }
+            }
+            if track.waveform_peaks.is_empty() || track.bpm.is_none() {
+                self.analyzer
+                    .enqueue_urgent_front(track.id, track.path.clone(), true);
             }
             match self.video_player.open_for_deck(
                 deck,
@@ -809,11 +816,14 @@ impl RustDjApp {
                     {
                         t.bpm = Some(b);
                     }
-                    if ui.waveform_peaks.is_empty() {
+                    if ui.waveform_peaks.is_empty() && !peaks.is_empty() {
                         ui.waveform_peaks = peaks.clone();
                     }
-                    if t.duration_secs <= 0.0 {
+                    if t.duration_secs <= 0.0 && duration_secs > 0.0 {
                         t.duration_secs = duration_secs;
+                    }
+                    if ui.is_video_only && ui.video_dur_secs <= 0.0 && duration_secs > 0.0 {
+                        ui.video_dur_secs = duration_secs;
                     }
                 }
             }
@@ -846,19 +856,46 @@ impl RustDjApp {
         let (ga, gb) = equal_power_crossfade(xf);
         let master = self.audio.mixer.master_vol();
 
-        let checks = [
+        let (a_playing, a_gain, a_dur) = if self.deck_a_ui.is_video_only {
+            let dur = if self.deck_a_ui.video_dur_secs > 0.0 {
+                self.deck_a_ui.video_dur_secs
+            } else {
+                self.deck_a_ui
+                    .track
+                    .as_ref()
+                    .map(|t| t.duration_secs)
+                    .unwrap_or(0.0)
+            };
+            (self.deck_a_ui.video_playing, 1.0, dur)
+        } else {
             (
-                DeckId::A,
                 self.audio.deck_a.shared.playing.load(Ordering::Acquire),
                 self.audio.deck_a.shared.volume() * ga * master,
                 self.audio.deck_a.shared.duration_secs(),
-            ),
+            )
+        };
+        let (b_playing, b_gain, b_dur) = if self.deck_b_ui.is_video_only {
+            let dur = if self.deck_b_ui.video_dur_secs > 0.0 {
+                self.deck_b_ui.video_dur_secs
+            } else {
+                self.deck_b_ui
+                    .track
+                    .as_ref()
+                    .map(|t| t.duration_secs)
+                    .unwrap_or(0.0)
+            };
+            (self.deck_b_ui.video_playing, 1.0, dur)
+        } else {
             (
-                DeckId::B,
                 self.audio.deck_b.shared.playing.load(Ordering::Acquire),
                 self.audio.deck_b.shared.volume() * gb * master,
                 self.audio.deck_b.shared.duration_secs(),
-            ),
+            )
+        };
+
+        let checks = [
+            (DeckId::A, a_playing, a_gain, a_dur),
+            (DeckId::B, b_playing, b_gain, b_dur),
         ];
 
         let mut marked_any = false;
@@ -1418,25 +1455,55 @@ impl RustDjApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Q) {
+        let (q, w, p, o) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Q),
+                i.key_pressed(egui::Key::W),
+                i.key_pressed(egui::Key::P),
+                i.key_pressed(egui::Key::O),
+            )
+        });
+        if q {
+            if self.deck_a_ui.is_video_only {
+                self.deck_a_ui.video_playing = !self.deck_a_ui.video_playing;
+                self.handle_deck_action(DeckId::A, DeckUiAction::VideoTogglePlay);
+            } else {
                 self.audio.deck_a.toggle_play();
             }
-            if i.key_pressed(egui::Key::W) {
+        }
+        if w {
+            if self.deck_a_ui.is_video_only {
+                self.deck_a_ui.video_playing = false;
+                self.deck_a_ui.video_pos_secs = 0.0;
+                self.handle_deck_action(DeckId::A, DeckUiAction::Stopped);
+            } else {
                 self.audio.deck_a.jump_to_cue_and_pause();
             }
-            if i.key_pressed(egui::Key::P) {
+        }
+        if p {
+            if self.deck_b_ui.is_video_only {
+                self.deck_b_ui.video_playing = !self.deck_b_ui.video_playing;
+                self.handle_deck_action(DeckId::B, DeckUiAction::VideoTogglePlay);
+            } else {
                 self.audio.deck_b.toggle_play();
             }
-            if i.key_pressed(egui::Key::O) {
+        }
+        if o {
+            if self.deck_b_ui.is_video_only {
+                self.deck_b_ui.video_playing = false;
+                self.deck_b_ui.video_pos_secs = 0.0;
+                self.handle_deck_action(DeckId::B, DeckUiAction::Stopped);
+            } else {
                 self.audio.deck_b.jump_to_cue_and_pause();
             }
-        });
+        }
     }
 
     fn reference_bpm_for_filter(&self) -> Option<f64> {
-        let a_playing = self.audio.deck_a.shared.playing.load(Ordering::Relaxed);
-        let b_playing = self.audio.deck_b.shared.playing.load(Ordering::Relaxed);
+        let a_playing = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
+            || self.deck_a_ui.video_playing;
+        let b_playing = self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
+            || self.deck_b_ui.video_playing;
         let a_live = self
             .deck_a_ui
             .track
@@ -1479,16 +1546,37 @@ impl eframe::App for RustDjApp {
             self.set_banner(msg, !self.audio.status.active);
         }
         if let Some(vdeck) = self.video_player.active_deck() {
-            let ui = match vdeck {
-                DeckId::A => &self.deck_a_ui,
-                DeckId::B => &self.deck_b_ui,
+            let (vpos, vdur, veof) = self.video_player.playback_time();
+            let mut persist_dur: Option<(i64, f64, Vec<u8>)> = None;
+            let (is_video_only, mut playing) = {
+                let ui = match vdeck {
+                    DeckId::A => &mut self.deck_a_ui,
+                    DeckId::B => &mut self.deck_b_ui,
+                };
+                if ui.is_video_only {
+                    ui.video_pos_secs = vpos;
+                    if vdur > 0.0 {
+                        ui.video_dur_secs = vdur;
+                        if let Some(t) = &mut ui.track
+                            && t.duration_secs <= 0.0
+                        {
+                            t.duration_secs = vdur;
+                            persist_dur = Some((t.id, vdur, t.waveform_peaks.clone()));
+                        }
+                    }
+                    if veof && ui.video_playing {
+                        ui.video_playing = false;
+                    }
+                }
+                (ui.is_video_only, ui.video_playing)
             };
+            if let Some((tid, dur, peaks)) = persist_dur {
+                let _ = self.db.update_track_analysis(tid, None, &peaks, Some(dur));
+            }
             let shared = &self.audio.deck(vdeck).shared;
-            let playing = if ui.is_video_only {
-                ui.video_playing
-            } else {
-                shared.playing.load(Ordering::Acquire)
-            };
+            if !is_video_only {
+                playing = shared.playing.load(Ordering::Acquire);
+            }
             let pos = shared.position_secs();
             let tempo = shared.tempo_ratio();
             self.video_player.sync_deck(vdeck, playing, pos, tempo);
@@ -1560,16 +1648,16 @@ impl eframe::App for RustDjApp {
                         .fill(BG_INPUT)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(7.0)
-                        .inner_margin(Vec2::new(8.0, 3.0))
+                        .inner_margin(Vec2::new(6.0, 3.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("MASTER")
-                                        .size(scaled(12.0, font_scale))
+                                        .size(scaled(11.5, font_scale))
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 );
-                                ui.spacing_mut().slider_width = 78.0;
+                                ui.spacing_mut().slider_width = 64.0;
                                 let m_resp = ui.add(
                                     Slider::new(&mut master_vol, 0.0..=1.25)
                                         .show_value(false)
@@ -1586,7 +1674,7 @@ impl eframe::App for RustDjApp {
                                         "{:>3}%",
                                         (master_vol * 100.0).round() as i32
                                     ))
-                                    .size(scaled(12.0, font_scale))
+                                    .size(scaled(11.5, font_scale))
                                     .monospace()
                                     .color(TEXT_MUTED),
                                 );
@@ -1594,19 +1682,19 @@ impl eframe::App for RustDjApp {
                                     ui,
                                     m_peak_l,
                                     m_peak_r,
-                                    48.0,
-                                    scaled(16.0, font_scale),
+                                    40.0,
+                                    scaled(15.0, font_scale),
                                 );
 
                                 ui.separator();
 
                                 ui.label(
                                     RichText::new("🎧 FONE")
-                                        .size(scaled(12.0, font_scale))
+                                        .size(scaled(11.5, font_scale))
                                         .strong()
                                         .color(TEXT_MUTED),
                                 );
-                                ui.spacing_mut().slider_width = 68.0;
+                                ui.spacing_mut().slider_width = 54.0;
                                 let c_resp = ui.add(
                                     Slider::new(&mut cue_vol, 0.0..=1.25)
                                         .show_value(false)
@@ -1623,7 +1711,7 @@ impl eframe::App for RustDjApp {
                                         "{:>3}%",
                                         (cue_vol * 100.0).round() as i32
                                     ))
-                                    .size(scaled(12.0, font_scale))
+                                    .size(scaled(11.5, font_scale))
                                     .monospace()
                                     .color(TEXT_MUTED),
                                 );
@@ -1638,19 +1726,6 @@ impl eframe::App for RustDjApp {
                             Color32::from_rgba_unmultiplied(185, 104, 255, 38),
                             Some(AUTOMIX_PURPLE),
                             scaled(12.0, font_scale),
-                        );
-                    }
-
-                    if let Some((msg, is_err, _)) = &self.status_banner {
-                        let col = if *is_err { WARN_RED } else { KEY_LOCK_GREEN };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(msg)
-                                    .size(scaled(12.5, font_scale))
-                                    .strong()
-                                    .color(col),
-                            )
-                            .truncate(),
                         );
                     }
 
@@ -1674,7 +1749,7 @@ impl eframe::App for RustDjApp {
                             .add(
                                 Button::new(
                                     RichText::new(fs_label)
-                                        .size(scaled(12.5, font_scale))
+                                        .size(scaled(12.0, font_scale))
                                         .strong()
                                         .color(fs_col),
                                 )
@@ -1691,7 +1766,7 @@ impl eframe::App for RustDjApp {
                             .add(
                                 Button::new(
                                     RichText::new("⚙ Áudio")
-                                        .size(scaled(12.5, font_scale))
+                                        .size(scaled(12.0, font_scale))
                                         .strong(),
                                 )
                                 .min_size(Vec2::new(0.0, top_btn_h)),
@@ -1702,45 +1777,42 @@ impl eframe::App for RustDjApp {
                             self.audio_modal.open_with(&self.config.audio);
                         }
 
-                        // Audio driver status pill (truncated cleanly)
+                        // Compact audio driver status pill so Tela Cheia & Áudio never clip at 108–120% scale
                         let st = &self.audio.status;
-                        let (pill_col, pill_txt) = if st.active {
-                            let short_dev: String = if st.device_name.chars().count() > 16 {
-                                format!("{}…", st.device_name.chars().take(16).collect::<String>())
+                        let (pill_col, pill_txt, pill_tip) = if st.active {
+                            let host = if st.is_asio { "ASIO" } else { st.host_name.as_str() };
+                            let sr_txt = if st.sample_rate % 1000 == 0 {
+                                format!("{}k", st.sample_rate / 1000)
                             } else {
-                                st.device_name.clone()
+                                format!("{:.1}k", st.sample_rate as f32 / 1000.0)
                             };
-                            if st.is_asio {
-                                (
-                                    KEY_LOCK_GREEN,
-                                    format!(
-                                        "ASIO: {short_dev} ({}Hz • {:.1}ms)",
-                                        st.sample_rate, st.latency_ms
-                                    ),
-                                )
-                            } else {
-                                (
-                                    DECK_A,
-                                    format!(
-                                        "{}: {short_dev} ({}Hz • {:.1}ms)",
-                                        st.host_name, st.sample_rate, st.latency_ms
-                                    ),
-                                )
-                            }
+                            let col = if st.is_asio { KEY_LOCK_GREEN } else { DECK_A };
+                            (
+                                col,
+                                format!("{host} {sr_txt}"),
+                                format!(
+                                    "{host}: {} ({} Hz • {:.1} ms)\nClique para configurar áudio",
+                                    st.device_name, st.sample_rate, st.latency_ms
+                                ),
+                            )
                         } else {
-                            (WARN_RED, "Áudio Offline".to_string())
+                            (
+                                WARN_RED,
+                                "Áudio Offline".to_string(),
+                                "Dispositivo de áudio offline — clique para configurar".to_string(),
+                            )
                         };
                         if ui
                             .add(
                                 Button::new(
                                     RichText::new(pill_txt)
-                                        .size(scaled(12.0, font_scale))
+                                        .size(scaled(11.5, font_scale))
                                         .color(pill_col),
                                 )
                                 .fill(BG_ELEVATED)
                                 .min_size(Vec2::new(0.0, top_btn_h)),
                             )
-                            .on_hover_text(&st.device_name)
+                            .on_hover_text(pill_tip)
                             .clicked()
                         {
                             self.audio_modal.open_with(&self.config.audio);
@@ -1753,10 +1825,10 @@ impl eframe::App for RustDjApp {
                                 font_scale < 1.34,
                                 Button::new(
                                     RichText::new("A+")
-                                        .size(scaled(12.5, font_scale))
+                                        .size(scaled(12.0, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(32.0, top_btn_h)),
+                                .min_size(Vec2::new(28.0, top_btn_h)),
                             )
                             .on_hover_text("Aumentar tamanho das letras")
                             .clicked()
@@ -1774,7 +1846,7 @@ impl eframe::App for RustDjApp {
                                         .color(TEXT_MUTED),
                                 )
                                 .fill(BG_ELEVATED)
-                                .min_size(Vec2::new(42.0, top_btn_h)),
+                                .min_size(Vec2::new(38.0, top_btn_h)),
                             )
                             .on_hover_text("Clique para voltar ao tamanho padrão (100%)")
                             .clicked()
@@ -1790,7 +1862,7 @@ impl eframe::App for RustDjApp {
                                         .size(scaled(12.0, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(32.0, top_btn_h)),
+                                .min_size(Vec2::new(28.0, top_btn_h)),
                             )
                             .on_hover_text("Diminuir tamanho das letras")
                             .clicked()
@@ -1802,6 +1874,23 @@ impl eframe::App for RustDjApp {
                             self.config.ui_font_scale = (s * 100.0).round() / 100.0;
                             apply_studio_theme(ctx, self.config.ui_font_scale);
                             let _ = self.config.save();
+                        }
+
+                        // Status banner occupies only the remaining middle space and truncates cleanly
+                        if let Some((msg, is_err, _)) = &self.status_banner
+                            && ui.available_width() > 60.0
+                        {
+                            let col = if *is_err { WARN_RED } else { KEY_LOCK_GREEN };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(msg)
+                                        .size(scaled(12.0, font_scale))
+                                        .strong()
+                                        .color(col),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(msg);
                         }
                     });
                 });
@@ -1937,10 +2026,14 @@ impl eframe::App for RustDjApp {
         if is_loading {
             ctx.request_repaint_after(Duration::from_millis(10));
         } else {
+            let awaiting_video_dur = self.video_player.active_deck().is_some()
+                && ((self.deck_a_ui.is_video_only && self.deck_a_ui.video_dur_secs <= 0.0)
+                    || (self.deck_b_ui.is_video_only && self.deck_b_ui.video_dur_secs <= 0.0));
             let is_active = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
                 || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
                 || self.deck_a_ui.video_playing
                 || self.deck_b_ui.video_playing
+                || awaiting_video_dur
                 || self.prefetch_in_flight.is_some()
                 || self.automix.is_active()
                 || self.scan_rx.is_some()

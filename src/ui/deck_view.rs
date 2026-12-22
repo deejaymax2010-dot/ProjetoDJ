@@ -18,6 +18,8 @@ pub struct DeckUiState {
     pub loading: bool,
     pub is_video_only: bool,
     pub video_playing: bool,
+    pub video_pos_secs: f64,
+    pub video_dur_secs: f64,
     pub on_air_secs: f32,
     pub marked_played_this_load: bool,
 }
@@ -32,6 +34,8 @@ impl Default for DeckUiState {
             loading: false,
             is_video_only: false,
             video_playing: false,
+            video_pos_secs: 0.0,
+            video_dur_secs: 0.0,
             on_air_secs: 0.0,
             marked_played_this_load: false,
         }
@@ -74,9 +78,25 @@ pub fn draw_deck_panel(
     let total_frames = shared.total_frames.load(Ordering::Acquire);
     let pos_frames = shared.position_frames.load(Ordering::Acquire);
     let cue_frame = shared.cue_frame.load(Ordering::Acquire);
-    let pos_secs = shared.position_secs();
-    let dur_secs = shared.duration_secs();
-    let rem_secs = shared.remaining_secs();
+    let (pos_secs, dur_secs, rem_secs) = if state.is_video_only {
+        let dur = if state.video_dur_secs > 0.0 {
+            state.video_dur_secs
+        } else {
+            state.track.as_ref().map(|t| t.duration_secs).unwrap_or(0.0)
+        };
+        let pos = if dur > 0.0 {
+            state.video_pos_secs.clamp(0.0, dur)
+        } else {
+            state.video_pos_secs.max(0.0)
+        };
+        (pos, dur, (dur - pos).max(0.0))
+    } else {
+        (
+            shared.position_secs(),
+            shared.duration_secs(),
+            shared.remaining_secs(),
+        )
+    };
     let mut pfl = shared.pfl_cue.load(Ordering::Acquire);
 
     let border_col = if is_playing { accent } else { BORDER_SUBTLE };
@@ -348,12 +368,18 @@ pub fn draw_deck_panel(
             ui.add_space(4.0);
 
             // Interactive Waveform (compact)
-            let progress = if total_frames > 0 {
+            let progress = if state.is_video_only {
+                if dur_secs > 0.0 {
+                    (pos_secs / dur_secs).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                }
+            } else if total_frames > 0 {
                 (pos_frames as f64 / total_frames as f64).clamp(0.0, 1.0) as f32
             } else {
                 0.0
             };
-            let cue_prog = if total_frames > 0 && cue_frame > 0 {
+            let cue_prog = if !state.is_video_only && total_frames > 0 && cue_frame > 0 {
                 Some((cue_frame as f64 / total_frames as f64) as f32)
             } else {
                 None
@@ -382,12 +408,16 @@ pub fn draw_deck_panel(
                 fade_zone,
                 accent,
                 scaled(46.0, font_scale),
-            ) && has_track
-                && total_frames > 0
-            {
-                let target = (seek_frac as f64 * total_frames as f64).round() as u64;
-                deck.seek(target);
-                action = Some(DeckUiAction::Seeked(seek_frac as f64 * dur_secs));
+            ) {
+                if state.is_video_only && dur_secs > 0.0 {
+                    let target_secs = (seek_frac as f64 * dur_secs).clamp(0.0, dur_secs);
+                    state.video_pos_secs = target_secs;
+                    action = Some(DeckUiAction::Seeked(target_secs));
+                } else if has_track && total_frames > 0 {
+                    let target = (seek_frac as f64 * total_frames as f64).round() as u64;
+                    deck.seek(target);
+                    action = Some(DeckUiAction::Seeked(seek_frac as f64 * dur_secs));
+                }
             }
 
             ui.add_space(4.0);
@@ -440,6 +470,7 @@ pub fn draw_deck_panel(
                 {
                     if state.is_video_only {
                         state.video_playing = false;
+                        state.video_pos_secs = 0.0;
                     } else {
                         deck.pause();
                         deck.seek(0);
@@ -458,6 +489,7 @@ pub fn draw_deck_panel(
                 {
                     if state.is_video_only {
                         state.video_playing = false;
+                        state.video_pos_secs = 0.0;
                         action = Some(DeckUiAction::Stopped);
                     } else {
                         deck.jump_to_cue_and_pause();

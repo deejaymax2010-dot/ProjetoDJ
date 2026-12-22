@@ -1,11 +1,179 @@
 use crate::audio::deck::DeckId;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+
+#[derive(Default)]
+struct VideoTelemetry {
+    pos_ms: AtomicU64,
+    dur_ms: AtomicU64,
+    eof: AtomicBool,
+}
+
+impl VideoTelemetry {
+    fn reset(&self) {
+        self.pos_ms.store(0, Ordering::Release);
+        self.dur_ms.store(0, Ordering::Release);
+        self.eof.store(false, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> (f64, f64, bool) {
+        let pos = self.pos_ms.load(Ordering::Acquire) as f64 / 1000.0;
+        let dur = self.dur_ms.load(Ordering::Acquire) as f64 / 1000.0;
+        let eof = self.eof.load(Ordering::Acquire);
+        (pos, dur, eof)
+    }
+}
+
+fn parse_mpv_ipc_line(line: &str, telemetry: &VideoTelemetry) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    if let Some(ev) = val.get("event").and_then(|v| v.as_str()) {
+        if ev == "property-change" {
+            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match name {
+                "time-pos" => {
+                    if let Some(secs) = val.get("data").and_then(|v| v.as_f64())
+                        && secs.is_finite()
+                        && secs >= 0.0
+                    {
+                        telemetry
+                            .pos_ms
+                            .store((secs * 1000.0).round() as u64, Ordering::Release);
+                    }
+                }
+                "duration" => {
+                    if let Some(secs) = val.get("data").and_then(|v| v.as_f64())
+                        && secs.is_finite()
+                        && secs > 0.0
+                    {
+                        telemetry
+                            .dur_ms
+                            .store((secs * 1000.0).round() as u64, Ordering::Release);
+                    }
+                }
+                "eof-reached" => {
+                    if let Some(eof) = val.get("data").and_then(|v| v.as_bool()) {
+                        telemetry.eof.store(eof, Ordering::Release);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    if let Some(req_id) = val.get("request_id").and_then(|v| v.as_u64()) {
+        match req_id {
+            10 => {
+                if let Some(secs) = val.get("data").and_then(|v| v.as_f64())
+                    && secs.is_finite()
+                    && secs > 0.0
+                {
+                    telemetry
+                        .dur_ms
+                        .store((secs * 1000.0).round() as u64, Ordering::Release);
+                }
+            }
+            11 => {
+                if let Some(secs) = val.get("data").and_then(|v| v.as_f64())
+                    && secs.is_finite()
+                    && secs >= 0.0
+                {
+                    telemetry
+                        .pos_ms
+                        .store((secs * 1000.0).round() as u64, Ordering::Release);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+const MPV_OBSERVE_CMDS: &str = concat!(
+    "{\"command\":[\"observe_property\",1,\"time-pos\"]}\n",
+    "{\"command\":[\"observe_property\",2,\"duration\"]}\n",
+    "{\"command\":[\"observe_property\",3,\"eof-reached\"]}\n",
+    "{\"command\":[\"get_property\",\"duration\"],\"request_id\":10}\n",
+    "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":11}\n",
+);
+
+fn spawn_ipc_observer(
+    ipc_path: String,
+    telemetry: Arc<VideoTelemetry>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("rustdj-mpv-obs".to_string())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            {
+                use std::fs::OpenOptions;
+                for _ in 0..200 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(mut pipe) = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&ipc_path)
+                    {
+                        if pipe.write_all(MPV_OBSERVE_CMDS.as_bytes()).is_err()
+                            || pipe.flush().is_err()
+                        {
+                            return;
+                        }
+                        let mut reader = BufReader::new(pipe);
+                        let mut line = String::new();
+                        while !stop.load(Ordering::Relaxed) {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => parse_mpv_ipc_line(&line, &telemetry),
+                            }
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+            }
+
+            #[cfg(not(target_os = "windows"))]
+            {
+                use std::os::unix::net::UnixStream;
+                for _ in 0..200 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(mut stream) = UnixStream::connect(&ipc_path) {
+                        if stream.write_all(MPV_OBSERVE_CMDS.as_bytes()).is_err()
+                            || stream.flush().is_err()
+                        {
+                            return;
+                        }
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        while !stop.load(Ordering::Relaxed) {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => parse_mpv_ipc_line(&line, &telemetry),
+                            }
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+            }
+        });
+}
 
 pub struct FloatingVideoPlayer {
     child: Option<Child>,
@@ -18,6 +186,8 @@ pub struct FloatingVideoPlayer {
     last_sync_at: Instant,
     last_ipc_retry_at: Option<Instant>,
     mpv_binary: Option<PathBuf>,
+    telemetry: Arc<VideoTelemetry>,
+    observer_stop: Option<Arc<AtomicBool>>,
 }
 
 /// Builds the mpv CLI arguments for a clean borderless video screen ("só a tela",
@@ -86,11 +256,18 @@ impl FloatingVideoPlayer {
             last_sync_at: Instant::now(),
             last_ipc_retry_at: None,
             mpv_binary,
+            telemetry: Arc::new(VideoTelemetry::default()),
+            observer_stop: None,
         }
     }
 
     pub fn active_deck(&self) -> Option<DeckId> {
         self.active_deck
+    }
+
+    /// Returns `(position_secs, duration_secs, eof_reached)` reported live by mpv.
+    pub fn playback_time(&self) -> (f64, f64, bool) {
+        self.telemetry.snapshot()
     }
 
     pub fn is_open(&mut self) -> bool {
@@ -101,6 +278,10 @@ impl FloatingVideoPlayer {
                     self.child = None;
                     self.active_deck = None;
                     self.active_file = None;
+                    if let Some(stop) = self.observer_stop.take() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    self.telemetry.reset();
                     false
                 }
             }
@@ -125,6 +306,8 @@ impl FloatingVideoPlayer {
                     .to_string(),
             );
         };
+
+        self.telemetry.reset();
 
         // Fast path: reuse existing borderless mpv window via a single batched IPC write.
         // Preserves user window position / fullscreen on secondary display and switches in < 50ms.
@@ -187,6 +370,17 @@ impl FloatingVideoPlayer {
             .spawn()
             .map_err(|e| format!("Falha ao abrir janela de vídeo (mpv): {e}"))?;
         self.child = Some(child);
+
+        if let Some(prev_stop) = self.observer_stop.take() {
+            prev_stop.store(true, Ordering::Relaxed);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.observer_stop = Some(Arc::clone(&stop));
+        spawn_ipc_observer(
+            self.ipc_path.clone(),
+            Arc::clone(&self.telemetry),
+            stop,
+        );
         Ok(())
     }
 
@@ -207,6 +401,14 @@ impl FloatingVideoPlayer {
                         .to_string(),
                     serde_json::json!({ "command": ["set_property", "pause", false] }).to_string(),
                 ];
+                self.send_ipc_batch(&batch)
+            } else if playing && self.telemetry.eof.load(Ordering::Acquire) {
+                let batch = [
+                    serde_json::json!({ "command": ["seek", 0.0_f64, "absolute", "exact"] })
+                        .to_string(),
+                    serde_json::json!({ "command": ["set_property", "pause", false] }).to_string(),
+                ];
+                self.telemetry.eof.store(false, Ordering::Release);
                 self.send_ipc_batch(&batch)
             } else {
                 self.send_pause(paused)
@@ -235,13 +437,20 @@ impl FloatingVideoPlayer {
         if self.active_deck != Some(deck) || !self.is_open() {
             return;
         }
-        let _ = self.send_seek(pos_secs);
+        let clamped = pos_secs.max(0.0);
+        self.telemetry
+            .pos_ms
+            .store((clamped * 1000.0).round() as u64, Ordering::Release);
+        self.telemetry.eof.store(false, Ordering::Release);
+        let _ = self.send_seek(clamped);
     }
 
     pub fn stop_deck(&mut self, deck: DeckId) {
         if self.active_deck != Some(deck) || !self.is_open() {
             return;
         }
+        self.telemetry.pos_ms.store(0, Ordering::Release);
+        self.telemetry.eof.store(false, Ordering::Release);
         let batch = [
             serde_json::json!({ "command": ["set_property", "pause", true] }).to_string(),
             serde_json::json!({ "command": ["seek", 0.0_f64, "absolute", "exact"] }).to_string(),
@@ -298,6 +507,9 @@ impl FloatingVideoPlayer {
     }
 
     pub fn close(&mut self) {
+        if let Some(stop) = self.observer_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
         if self.child.is_some() {
             let _ = self.send_ipc(r#"{"command":["quit"]}"#);
         }
@@ -310,6 +522,7 @@ impl FloatingVideoPlayer {
                     let _ = child.wait();
                 });
         }
+        self.telemetry.reset();
         self.active_deck = None;
         self.active_file = None;
         self.last_paused = None;
@@ -382,6 +595,41 @@ mod tests {
         assert!(!args.iter().any(|a| a.starts_with("--title=")));
         assert!(!args.iter().any(|a| a == "--mute=yes"));
         assert_eq!(args.last().map(String::as_str), Some("C:\\Videos\\clip.mp4"));
+    }
+
+    #[test]
+    fn test_parse_mpv_ipc_telemetry() {
+        let t = VideoTelemetry::default();
+        parse_mpv_ipc_line(
+            r#"{"event":"property-change","id":2,"name":"duration","data":215.4}"#,
+            &t,
+        );
+        parse_mpv_ipc_line(
+            r#"{"event":"property-change","id":1,"name":"time-pos","data":42.75}"#,
+            &t,
+        );
+        parse_mpv_ipc_line(
+            r#"{"event":"property-change","id":3,"name":"eof-reached","data":false}"#,
+            &t,
+        );
+        let (pos, dur, eof) = t.snapshot();
+        assert!((pos - 42.75).abs() < 0.01);
+        assert!((dur - 215.4).abs() < 0.01);
+        assert!(!eof);
+
+        parse_mpv_ipc_line(r#"{"data":301.2,"request_id":10,"error":"success"}"#, &t);
+        parse_mpv_ipc_line(r#"{"data":10.5,"request_id":11,"error":"success"}"#, &t);
+        parse_mpv_ipc_line(
+            r#"{"event":"property-change","id":3,"name":"eof-reached","data":true}"#,
+            &t,
+        );
+        let (pos2, dur2, eof2) = t.snapshot();
+        assert!((pos2 - 10.5).abs() < 0.01);
+        assert!((dur2 - 301.2).abs() < 0.01);
+        assert!(eof2);
+
+        t.reset();
+        assert_eq!(t.snapshot(), (0.0, 0.0, false));
     }
 }
 

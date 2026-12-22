@@ -72,21 +72,23 @@ impl QueueState {
     }
 
     /// Pops the next eligible job for `worker_idx`:
-    /// - Returns `None` if this worker should wait (deck loading, or batch paused on Play).
-    /// - When any deck is playing: ONLY `worker_idx == 0` runs, and ONLY `urgent` jobs.
-    /// - When both decks are stopped: all workers run `urgent` first, then `normal`.
+    /// - Returns `None` if a deck is actively decoding (`deck_loading`).
+    /// - `worker_idx == 0` is the dedicated urgent lane: it ONLY runs `urgent` jobs so it can
+    ///   never get stuck paused mid-file on a background batch track when the user hits Play.
+    /// - `worker_idx > 0` runs `urgent` then `normal` batch jobs when both decks are stopped,
+    ///   and sleeps at 0% CPU while any deck is playing.
     fn pop_next_for_worker(&mut self, worker_idx: usize) -> Option<(AnalysisJob, bool)> {
         if self.deck_loading {
             return None;
         }
-        if self.any_deck_playing {
-            if worker_idx != 0 {
-                return None;
-            }
+        if worker_idx == 0 {
             if let Some(job) = self.urgent.pop_front() {
                 self.urgent_ids.remove(&job.track_id);
                 return Some((job, true));
             }
+            return None;
+        }
+        if self.any_deck_playing {
             return None;
         }
 
@@ -122,12 +124,14 @@ impl AnalysisWorker {
         let batch_paused = Arc::new(AtomicBool::new(false));
         let seen_this_run: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
 
-        // Use 2 workers on Core i3 (4 logical threads) and up to 3 on larger CPUs when both decks
-        // are stopped. When any deck is playing, workers > 0 sleep on the Condvar (0% CPU) and
-        // worker 0 only processes urgent (loaded/selected) tracks.
-        let worker_count = std::thread::available_parallelism()
+        // Worker #0 is dedicated exclusively to urgent (loaded/selected) tracks so it responds
+        // instantaneously even when a deck is playing and batch workers are paused mid-file.
+        // Workers #1..=batch_workers run in parallel (2 on Core i3, up to 3 on larger CPUs)
+        // when both decks are stopped and sleep on the Condvar (0% CPU) while playing.
+        let batch_workers = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 3))
             .unwrap_or(2);
+        let worker_count = 1 + batch_workers;
 
         for worker_idx in 0..worker_count {
             let q = Arc::clone(&queue);
@@ -170,11 +174,18 @@ impl AnalysisWorker {
                             }
                         };
 
-                        // Never demux huge video files in the background BPM analyzer
-                        if job.predecoded.is_none()
+                        // Skip huge video files during background batch sweeps, but DO allow
+                        // urgent jobs (a video explicitly loaded into a deck) so its waveform
+                        // and BPM are extracted immediately and cached in SQLite.
+                        if !is_urgent
+                            && job.predecoded.is_none()
                             && is_supported_video_ext(Path::new(&job.path))
                         {
-                            pending_bg.fetch_sub(1, Ordering::Relaxed);
+                            let _ = pending_bg.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |v| Some(v.saturating_sub(1)),
+                            );
                             continue;
                         }
 
@@ -342,6 +353,43 @@ impl AnalysisWorker {
             }
             state.urgent_ids.insert(track_id);
             state.urgent.push_back(AnalysisJob {
+                track_id,
+                path,
+                force,
+                predecoded: None,
+            });
+            self.pending.fetch_add(1, Ordering::Relaxed);
+            cvar.notify_all();
+        }
+    }
+
+    /// Pushes an actively loaded deck track (e.g. a video deck needing immediate waveform + BPM)
+    /// to the very front of the urgent queue so Worker #0 decodes it right away.
+    pub fn enqueue_urgent_front(&self, track_id: i64, path: String, force: bool) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            if state.normal_ids.remove(&track_id)
+                && let Some(pos) = state.normal.iter().position(|j| j.track_id == track_id)
+            {
+                state.normal.remove(pos);
+                let _ = self
+                    .pending
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(1))
+                    });
+            }
+            if state.urgent_ids.contains(&track_id)
+                && let Some(pos) = state.urgent.iter().position(|j| j.track_id == track_id)
+            {
+                state.urgent.remove(pos);
+                let _ = self
+                    .pending
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(1))
+                    });
+            }
+            state.urgent_ids.insert(track_id);
+            state.urgent.push_front(AnalysisJob {
                 track_id,
                 path,
                 force,

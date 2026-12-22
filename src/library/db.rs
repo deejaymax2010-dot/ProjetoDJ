@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -308,6 +309,44 @@ impl LibraryDb {
             "#,
         )?;
         Ok(stmt.query_row(params![path], Self::map_track_row).optional()?)
+    }
+
+    /// Looks up many tracks by path using a single prepared statement, avoiding
+    /// N SQLite parse/plan cycles when opening folders with hundreds of files.
+    pub fn get_tracks_by_paths(&self, paths: &[String]) -> Result<HashMap<String, TrackRecord>> {
+        let mut map = HashMap::with_capacity(paths.len());
+        if paths.is_empty() {
+            return Ok(map);
+        }
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                   t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+            FROM tracks t
+            LEFT JOIN session_played sp ON sp.track_id = t.id
+            WHERE t.path = ?1
+            "#,
+        )?;
+        for p in paths {
+            if let Some(track) = stmt.query_row(params![p], Self::map_track_row).optional()? {
+                map.insert(p.clone(), track);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Returns a map of indexed file paths to their last stored modification time so
+    /// background folder rescans can skip re-reading tags from unchanged files.
+    pub fn get_all_path_mtimes(&self) -> Result<HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare("SELECT path, file_mtime FROM tracks")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (p, mtime) = r?;
+            out.insert(p, mtime);
+        }
+        Ok(out)
     }
 
     pub fn search_tracks(&self, filter: &SearchFilter) -> Result<Vec<TrackRecord>> {

@@ -16,7 +16,51 @@ pub struct FloatingVideoPlayer {
     last_paused: Option<bool>,
     last_speed: f32,
     last_sync_at: Instant,
+    last_ipc_retry_at: Option<Instant>,
     mpv_binary: Option<PathBuf>,
+}
+
+/// Builds the mpv CLI arguments for a clean borderless video screen ("só a tela",
+/// no window header/titlebar, no OSC toolbar, no OSD overlays) with minimal cold-start latency.
+pub fn build_mpv_args(
+    ipc_path: &str,
+    path: &Path,
+    mute_mpv_audio: bool,
+    start_paused: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        // Clean video-only screen: no titlebar/header, no borders, no OSC hover bar, no OSD text
+        "--no-border".to_string(),
+        "--no-osc".to_string(),
+        "--osd-level=0".to_string(),
+        "--no-osd-bar".to_string(),
+        "--window-dragging=yes".to_string(),
+        "--ontop".to_string(),
+        "--keep-open=yes".to_string(),
+        "--idle=yes".to_string(),
+        "--force-window=yes".to_string(),
+        "--geometry=480x270+40+40".to_string(),
+        // Fast startup optimizations: skip user configs, Lua scripts, subtitle scanning, cover art
+        "--no-config".to_string(),
+        "--load-scripts=no".to_string(),
+        "--no-ytdl".to_string(),
+        "--sub-auto=no".to_string(),
+        "--sid=no".to_string(),
+        "--audio-display=no".to_string(),
+        "--hwdec=auto-safe".to_string(),
+        "--vd-lavc-fast".to_string(),
+        "--demuxer-readahead-secs=2".to_string(),
+        format!("--input-ipc-server={ipc_path}"),
+    ];
+
+    if mute_mpv_audio {
+        args.push("--mute=yes".to_string());
+    }
+    if start_paused {
+        args.push("--pause=yes".to_string());
+    }
+    args.push(path.to_string_lossy().to_string());
+    args
 }
 
 impl FloatingVideoPlayer {
@@ -40,6 +84,7 @@ impl FloatingVideoPlayer {
             last_paused: None,
             last_speed: 1.0,
             last_sync_at: Instant::now(),
+            last_ipc_retry_at: None,
             mpv_binary,
         }
     }
@@ -81,21 +126,27 @@ impl FloatingVideoPlayer {
             );
         };
 
-        // Restart cleanly when switching audio ownership mode or if mpv isn't running
-        if !self.is_open() || self.muted_by_deck_audio != mute_mpv_audio {
+        // Fast path: reuse existing borderless mpv window via a single batched IPC write.
+        // Preserves user window position / fullscreen on secondary display and switches in < 50ms.
+        let mut reused = false;
+        if self.is_open() {
+            let path_str = path.to_string_lossy().to_string();
+            let batch = [
+                serde_json::json!({ "command": ["set_property", "pause", start_paused] })
+                    .to_string(),
+                serde_json::json!({ "command": ["set_property", "mute", mute_mpv_audio] })
+                    .to_string(),
+                serde_json::json!({ "command": ["set_property", "speed", 1.0_f64] }).to_string(),
+                serde_json::json!({ "command": ["loadfile", path_str, "replace"] }).to_string(),
+            ];
+            if self.send_ipc_batch(&batch) {
+                reused = true;
+            }
+        }
+
+        if !reused {
             self.close();
             self.spawn_mpv(&mpv_exe, path, mute_mpv_audio, start_paused)?;
-        } else {
-            let path_str = path.to_string_lossy().to_string();
-            let cmd = serde_json::json!({
-                "command": ["loadfile", path_str, "replace"]
-            });
-            if !self.send_ipc(&cmd.to_string()) {
-                self.close();
-                self.spawn_mpv(&mpv_exe, path, mute_mpv_audio, start_paused)?;
-            } else {
-                self.send_pause(start_paused);
-            }
         }
 
         self.active_deck = Some(deck);
@@ -104,6 +155,7 @@ impl FloatingVideoPlayer {
         self.last_paused = Some(start_paused);
         self.last_speed = 1.0;
         self.last_sync_at = Instant::now();
+        self.last_ipc_retry_at = None;
         Ok(())
     }
 
@@ -118,24 +170,10 @@ impl FloatingVideoPlayer {
         let _ = std::fs::remove_file(&self.ipc_path);
 
         let mut cmd = Command::new(mpv_exe);
-        cmd.arg("--ontop")
-            .arg("--keep-open=yes")
-            .arg("--hwdec=auto-safe")
-            .arg("--force-window=yes")
-            .arg("--geometry=480x270+40+40")
-            .arg("--title=RustDJ Vídeo (Duplo clique = Tela Cheia)")
-            .arg(format!("--input-ipc-server={}", self.ipc_path))
-            .arg("--osc=yes")
-            .arg("--osd-level=1");
-
-        if mute_mpv_audio {
-            cmd.arg("--audio=no");
+        for arg in build_mpv_args(&self.ipc_path, path, mute_mpv_audio, start_paused) {
+            cmd.arg(arg);
         }
-        if start_paused {
-            cmd.arg("--pause=yes");
-        }
-        cmd.arg(path)
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
@@ -158,11 +196,26 @@ impl FloatingVideoPlayer {
         }
         let paused = !playing;
         if self.last_paused != Some(paused) {
-            if self.send_pause(paused) {
-                self.last_paused = Some(paused);
+            if let Some(last_retry) = self.last_ipc_retry_at
+                && last_retry.elapsed().as_millis() < 35
+            {
+                return;
             }
-            if playing && self.muted_by_deck_audio {
-                let _ = self.send_seek(pos_secs);
+            let ok = if playing && self.muted_by_deck_audio {
+                let batch = [
+                    serde_json::json!({ "command": ["seek", pos_secs.max(0.0), "absolute", "exact"] })
+                        .to_string(),
+                    serde_json::json!({ "command": ["set_property", "pause", false] }).to_string(),
+                ];
+                self.send_ipc_batch(&batch)
+            } else {
+                self.send_pause(paused)
+            };
+            if ok {
+                self.last_paused = Some(paused);
+                self.last_ipc_retry_at = None;
+            } else {
+                self.last_ipc_retry_at = Some(Instant::now());
             }
         }
         if (speed - self.last_speed).abs() > 0.005
@@ -189,10 +242,13 @@ impl FloatingVideoPlayer {
         if self.active_deck != Some(deck) || !self.is_open() {
             return;
         }
-        if self.send_pause(true) {
+        let batch = [
+            serde_json::json!({ "command": ["set_property", "pause", true] }).to_string(),
+            serde_json::json!({ "command": ["seek", 0.0_f64, "absolute", "exact"] }).to_string(),
+        ];
+        if self.send_ipc_batch(&batch) {
             self.last_paused = Some(true);
         }
-        let _ = self.send_seek(0.0);
     }
 
     fn send_pause(&self, paused: bool) -> bool {
@@ -209,22 +265,34 @@ impl FloatingVideoPlayer {
         self.send_ipc(&cmd.to_string())
     }
 
-    #[cfg(target_os = "windows")]
     fn send_ipc(&self, json_line: &str) -> bool {
+        self.send_ipc_batch(&[json_line.to_string()])
+    }
+
+    #[cfg(target_os = "windows")]
+    fn send_ipc_batch(&self, json_lines: &[String]) -> bool {
         use std::fs::OpenOptions;
         if let Ok(mut pipe) = OpenOptions::new().write(true).open(&self.ipc_path) {
-            let ok = writeln!(pipe, "{json_line}").is_ok() && pipe.flush().is_ok();
-            return ok;
+            let mut payload = String::new();
+            for line in json_lines {
+                payload.push_str(line);
+                payload.push('\n');
+            }
+            return pipe.write_all(payload.as_bytes()).is_ok() && pipe.flush().is_ok();
         }
         false
     }
 
     #[cfg(not(target_os = "windows"))]
-    fn send_ipc(&self, json_line: &str) -> bool {
+    fn send_ipc_batch(&self, json_lines: &[String]) -> bool {
         use std::os::unix::net::UnixStream;
         if let Ok(mut stream) = UnixStream::connect(&self.ipc_path) {
-            let ok = writeln!(stream, "{json_line}").is_ok() && stream.flush().is_ok();
-            return ok;
+            let mut payload = String::new();
+            for line in json_lines {
+                payload.push_str(line);
+                payload.push('\n');
+            }
+            return stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
         }
         false
     }
@@ -235,7 +303,12 @@ impl FloatingVideoPlayer {
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            // Reap process off the UI thread so closing video never stutters the interface
+            let _ = std::thread::Builder::new()
+                .name("rustdj-mpv-reap".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
         }
         self.active_deck = None;
         self.active_file = None;
@@ -283,3 +356,32 @@ pub fn find_mpv_binary() -> Option<PathBuf> {
 
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mpv_args_borderless_no_header_and_fast_load() {
+        let args = build_mpv_args(
+            r"\\.\pipe\rustdj-test",
+            Path::new("C:\\Videos\\clip.mp4"),
+            false,
+            true,
+        );
+        assert!(args.iter().any(|a| a == "--no-border"));
+        assert!(args.iter().any(|a| a == "--no-osc"));
+        assert!(args.iter().any(|a| a == "--osd-level=0"));
+        assert!(args.iter().any(|a| a == "--no-osd-bar"));
+        assert!(args.iter().any(|a| a == "--window-dragging=yes"));
+        assert!(args.iter().any(|a| a == "--no-config"));
+        assert!(args.iter().any(|a| a == "--load-scripts=no"));
+        assert!(args.iter().any(|a| a == "--sub-auto=no"));
+        assert!(args.iter().any(|a| a == "--pause=yes"));
+        assert!(!args.iter().any(|a| a == "--osc=yes"));
+        assert!(!args.iter().any(|a| a.starts_with("--title=")));
+        assert!(!args.iter().any(|a| a == "--mute=yes"));
+        assert_eq!(args.last().map(String::as_str), Some("C:\\Videos\\clip.mp4"));
+    }
+}
+

@@ -1,4 +1,6 @@
-use crate::audio::decode::{TrackAudio, decode_for_fast_analysis, extract_mono_window_for_bpm};
+use crate::audio::decode::{
+    TrackAudio, decode_for_fast_analysis_with_pause, extract_mono_window_for_bpm,
+};
 use crate::library::db::LibraryDb;
 use crate::library::is_supported_video_ext;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -126,7 +128,10 @@ impl AnalysisWorker {
                             duration_secs: audio.duration_secs,
                         });
                     } else {
-                        match decode_for_fast_analysis(Path::new(&job.path)) {
+                        match decode_for_fast_analysis_with_pause(
+                            Path::new(&job.path),
+                            Some(paused_bg.as_ref()),
+                        ) {
                             Ok(fast) => {
                                 let bpm =
                                     analyze_samples_bpm(&fast.mono_window, fast.sample_rate);
@@ -174,6 +179,10 @@ impl AnalysisWorker {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn paused_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused)
     }
 
     pub fn enqueue(&self, track_id: i64, path: String, force: bool) {

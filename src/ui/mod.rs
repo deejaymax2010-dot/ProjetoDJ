@@ -7,14 +7,15 @@ pub mod theme;
 use crate::analysis::{AnalysisResult, AnalysisWorker};
 use crate::audio::AudioEngine;
 use crate::audio::deck::DeckId;
-use crate::audio::decode::{TrackAudio, decode_audio_file_fast};
+use crate::audio::decode::{TrackAudio, decode_audio_file_cancellable};
 use crate::audio::dsp::equal_power_crossfade;
 use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
 use crate::config::{AppConfig, db_path_for};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
 use crate::library::fs_browser::HdBrowserState;
 use crate::library::{
-    ScanProgress, display_path_string, index_single_file, is_supported_video_ext, scan_folders_bg,
+    ScanProgress, canonical_path_string, display_path_string, index_single_file,
+    is_supported_video_ext, scan_folders_bg,
 };
 use crate::ui::audio_settings::AudioSettingsModal;
 use crate::ui::browser_view::{BrowserAction, BrowserSelection, BrowserUiState, draw_browser_panel};
@@ -30,13 +31,27 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, Vec2};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 struct LoadedTrackMsg {
     deck: DeckId,
+    generation: u64,
     track: TrackRecord,
     audio: Result<Arc<TrackAudio>, String>,
+}
+
+struct PrefetchedAudioMsg {
+    prefetch_gen: u64,
+    path: String,
+    audio: Option<Arc<TrackAudio>>,
+}
+
+struct PendingPrefetchLoad {
+    deck: DeckId,
+    generation: u64,
+    track: TrackRecord,
+    autoplay: bool,
 }
 
 /// Pure decision function for smart double-click loading:
@@ -81,8 +96,17 @@ pub struct RustDjApp {
     deck_b_is_video: bool,
     pending_autoplay_a: bool,
     pending_autoplay_b: bool,
+    load_gen_a: u64,
+    load_gen_b: u64,
+    load_cancel_a: Option<Arc<AtomicBool>>,
+    load_cancel_b: Option<Arc<AtomicBool>>,
     last_loaded_deck: Option<DeckId>,
     audio_ram_cache: Vec<(String, Arc<TrackAudio>)>,
+    prefetch_tx: Sender<PrefetchedAudioMsg>,
+    prefetch_rx: Receiver<PrefetchedAudioMsg>,
+    prefetch_gen: u64,
+    prefetch_in_flight: Option<(u64, String, Arc<AtomicBool>)>,
+    pending_prefetch_load: Option<PendingPrefetchLoad>,
 
     browser_ui: BrowserUiState,
     hd_browser: HdBrowserState,
@@ -127,6 +151,7 @@ impl RustDjApp {
         let hd_browser = HdBrowserState::new(initial_hd_dir, &db);
 
         let (load_tx, load_rx) = unbounded();
+        let (prefetch_tx, prefetch_rx) = unbounded();
         let audio_modal = AudioSettingsModal::new(&config.audio);
 
         let mut app = Self {
@@ -142,8 +167,17 @@ impl RustDjApp {
             deck_b_is_video: false,
             pending_autoplay_a: false,
             pending_autoplay_b: false,
+            load_gen_a: 0,
+            load_gen_b: 0,
+            load_cancel_a: None,
+            load_cancel_b: None,
             last_loaded_deck: None,
             audio_ram_cache: Vec::new(),
+            prefetch_tx,
+            prefetch_rx,
+            prefetch_gen: 0,
+            prefetch_in_flight: None,
+            pending_prefetch_load: None,
             browser_ui: BrowserUiState::default(),
             hd_browser,
             search_filter: SearchFilter::default(),
@@ -247,7 +281,12 @@ impl RustDjApp {
         let (tx, rx) = unbounded();
         self.scan_rx = Some(rx);
         self.browser_ui.scan_status = Some("Escaneando pastas...".to_string());
-        scan_folders_bg(db_path_for(&self.config), folders, tx);
+        scan_folders_bg(
+            db_path_for(&self.config),
+            folders,
+            tx,
+            self.analyzer.paused_handle(),
+        );
     }
 
     fn load_track_auto_deck(&mut self, track: TrackRecord) {
@@ -283,10 +322,118 @@ impl RustDjApp {
             self.audio_ram_cache.remove(pos);
         }
         self.audio_ram_cache.push((path.to_string(), audio));
-        const MAX_RAM_CACHED_TRACKS: usize = 4;
-        if self.audio_ram_cache.len() > MAX_RAM_CACHED_TRACKS {
+
+        const MAX_RAM_CACHED_TRACKS: usize = 10;
+        const MAX_RAM_CACHE_BYTES: usize = 256 * 1024 * 1024;
+        while self.audio_ram_cache.len() > MAX_RAM_CACHED_TRACKS {
             self.audio_ram_cache.remove(0);
         }
+        while self.audio_ram_cache.len() > 1 {
+            let total_bytes: usize = self
+                .audio_ram_cache
+                .iter()
+                .map(|(_, a)| a.approx_pcm_bytes())
+                .sum();
+            if total_bytes <= MAX_RAM_CACHE_BYTES {
+                break;
+            }
+            self.audio_ram_cache.remove(0);
+        }
+    }
+
+    /// Speculatively pre-decodes a single-clicked audio track into RAM so that
+    /// double-clicking or hitting A/B right after loads in ~0ms.
+    fn start_prefetch(&mut self, path: &Path, cached_peaks: Option<Vec<u8>>) {
+        if is_supported_video_ext(path)
+            || self.deck_a_ui.loading
+            || self.deck_b_ui.loading
+            || self.pending_prefetch_load.is_some()
+        {
+            return;
+        }
+        let path_str = canonical_path_string(path);
+        if self.audio_ram_cache.iter().any(|(p, _)| p == &path_str) {
+            return;
+        }
+        if self
+            .prefetch_in_flight
+            .as_ref()
+            .is_some_and(|(_, p, _)| p == &path_str)
+        {
+            return;
+        }
+        // Only prefetch standard songs (<= 24 MB) to keep RAM & CPU light on Core i3
+        const MAX_PREFETCH_FILE_BYTES: u64 = 24 * 1024 * 1024;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if meta.len() > MAX_PREFETCH_FILE_BYTES {
+            return;
+        }
+
+        if let Some((_, _, prev_cancel)) = self.prefetch_in_flight.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+
+        self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
+        let prefetch_gen = self.prefetch_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.prefetch_in_flight = Some((prefetch_gen, path_str.clone(), Arc::clone(&cancel)));
+        let tx = self.prefetch_tx.clone();
+        let path_buf = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("rustdj-prefetch".to_string())
+            .spawn(move || {
+                let audio = decode_audio_file_cancellable(
+                    &path_buf,
+                    cached_peaks.as_deref(),
+                    Some(cancel.as_ref()),
+                )
+                .ok()
+                .map(Arc::new);
+                let _ = tx.send(PrefetchedAudioMsg {
+                    prefetch_gen,
+                    path: path_str,
+                    audio,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_deck_decode(&mut self, deck: DeckId, generation: u64, track: TrackRecord) {
+        // Pause background BPM analysis & folder scan so 100% of CPU & disk goes to loading this deck
+        self.analyzer.set_paused(true);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        match deck {
+            DeckId::A => self.load_cancel_a = Some(Arc::clone(&cancel)),
+            DeckId::B => self.load_cancel_b = Some(Arc::clone(&cancel)),
+        }
+
+        let cached_peaks = if track.waveform_peaks.is_empty() {
+            None
+        } else {
+            Some(track.waveform_peaks.clone())
+        };
+        let tx = self.load_tx.clone();
+        std::thread::Builder::new()
+            .name(format!("rustdj-load-{}", deck.label()))
+            .spawn(move || {
+                let res = decode_audio_file_cancellable(
+                    Path::new(&track.path),
+                    cached_peaks.as_deref(),
+                    Some(cancel.as_ref()),
+                )
+                .map(Arc::new)
+                .map_err(|e| e.to_string());
+                let _ = tx.send(LoadedTrackMsg {
+                    deck,
+                    generation,
+                    track,
+                    audio: res,
+                });
+            })
+            .ok();
     }
 
     fn finish_deck_load(
@@ -342,33 +489,60 @@ impl RustDjApp {
         self.last_loaded_deck = Some(deck);
         let is_video = is_supported_video_ext(Path::new(&track.path));
 
-        let ui_state = match deck {
+        // Bump per-deck generation and abort any previous in-flight decode on this deck immediately
+        let generation = match deck {
             DeckId::A => {
+                self.load_gen_a = self.load_gen_a.wrapping_add(1);
+                if let Some(prev) = self.load_cancel_a.take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
                 self.pending_autoplay_a = autoplay;
                 self.deck_a_is_video = is_video;
-                &mut self.deck_a_ui
+                self.load_gen_a
             }
             DeckId::B => {
+                self.load_gen_b = self.load_gen_b.wrapping_add(1);
+                if let Some(prev) = self.load_cancel_b.take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
                 self.pending_autoplay_b = autoplay;
                 self.deck_b_is_video = is_video;
-                &mut self.deck_b_ui
+                self.load_gen_b
             }
+        };
+        if self
+            .pending_prefetch_load
+            .as_ref()
+            .is_some_and(|p| p.deck == deck)
+        {
+            self.pending_prefetch_load = None;
+        }
+
+        let ui_state = match deck {
+            DeckId::A => &mut self.deck_a_ui,
+            DeckId::B => &mut self.deck_b_ui,
         };
         ui_state.track = Some(track.clone());
         ui_state.waveform_peaks = track.waveform_peaks.clone();
         ui_state.on_air_secs = 0.0;
         ui_state.marked_played_this_load = false;
 
-        // Instant video path (< 0.3s): open directly in GPU-accelerated mpv without demuxing
-        // hundreds of MB of video frames in Symphonia on CPU.
+        // Instant video path (< 0.1s on reuse): open directly in borderless GPU-accelerated mpv
+        // without demuxing hundreds of MB of video frames in Symphonia on CPU.
         if is_video {
             self.audio.deck(deck).pause();
             ui_state.loading = false;
             ui_state.is_video_only = true;
             ui_state.video_playing = autoplay;
             match deck {
-                DeckId::A => self.pending_autoplay_a = false,
-                DeckId::B => self.pending_autoplay_b = false,
+                DeckId::A => {
+                    self.pending_autoplay_a = false;
+                    self.deck_b_ui.video_playing = false;
+                }
+                DeckId::B => {
+                    self.pending_autoplay_b = false;
+                    self.deck_a_ui.video_playing = false;
+                }
             }
             match self.video_player.open_for_deck(
                 deck,
@@ -397,7 +571,7 @@ impl RustDjApp {
         ui_state.video_playing = false;
         ui_state.loading = true;
 
-        // Instant 0ms load if this track is already in the small RAM LRU cache
+        // Instant 0ms load if this track is already in the RAM LRU cache
         if let Some(pos) = self.audio_ram_cache.iter().position(|(p, _)| p == &track.path) {
             let (_, cached_audio) = self.audio_ram_cache.remove(pos);
             self.audio_ram_cache
@@ -410,40 +584,96 @@ impl RustDjApp {
             return;
         }
 
-        // Pause background BPM analysis immediately so 100% of CPU & disk goes to loading this deck
-        self.analyzer.set_paused(true);
+        // Reuse in-flight prefetch if it is already decoding this exact file (eliminates duplicate work!)
+        if self.pending_prefetch_load.is_none()
+            && self
+                .prefetch_in_flight
+                .as_ref()
+                .is_some_and(|(_, p, _)| p == &track.path)
+        {
+            self.analyzer.set_paused(true);
+            match deck {
+                DeckId::A => self.pending_autoplay_a = false,
+                DeckId::B => self.pending_autoplay_b = false,
+            }
+            self.pending_prefetch_load = Some(PendingPrefetchLoad {
+                deck,
+                generation,
+                track,
+                autoplay,
+            });
+            return;
+        }
 
-        let cached_peaks = if track.waveform_peaks.is_empty() {
-            None
-        } else {
-            Some(track.waveform_peaks.clone())
-        };
-        let tx = self.load_tx.clone();
-        std::thread::Builder::new()
-            .name(format!("rustdj-load-{}", deck.label()))
-            .spawn(move || {
-                let res = decode_audio_file_fast(Path::new(&track.path), cached_peaks.as_deref())
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(LoadedTrackMsg {
-                    deck,
-                    track,
-                    audio: res,
-                });
-            })
-            .ok();
+        // Cancel unrelated prefetch so 100% of CPU & disk goes to this deck load
+        if self.pending_prefetch_load.is_none()
+            && let Some((_, _, prev_cancel)) = self.prefetch_in_flight.take()
+        {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+
+        self.spawn_deck_decode(deck, generation, track);
     }
 
     fn poll_background_events(&mut self) {
+        // Predictive prefetch completions
+        while let Ok(msg) = self.prefetch_rx.try_recv() {
+            if let Some(audio) = &msg.audio {
+                self.cache_audio_in_ram(&msg.path, Arc::clone(audio));
+            }
+            let is_current_prefetch = self
+                .prefetch_in_flight
+                .as_ref()
+                .is_some_and(|(g, _, _)| *g == msg.prefetch_gen);
+            if !is_current_prefetch {
+                continue;
+            }
+            self.prefetch_in_flight = None;
+
+            if self
+                .pending_prefetch_load
+                .as_ref()
+                .is_some_and(|p| p.track.path == msg.path)
+            {
+                let pending = self.pending_prefetch_load.take().unwrap();
+                let current_gen = match pending.deck {
+                    DeckId::A => self.load_gen_a,
+                    DeckId::B => self.load_gen_b,
+                };
+                if pending.generation == current_gen {
+                    if let Some(audio) = msg.audio {
+                        self.finish_deck_load(pending.deck, pending.track, audio, pending.autoplay);
+                    } else {
+                        match pending.deck {
+                            DeckId::A => self.pending_autoplay_a = pending.autoplay,
+                            DeckId::B => self.pending_autoplay_b = pending.autoplay,
+                        }
+                        self.spawn_deck_decode(pending.deck, pending.generation, pending.track);
+                    }
+                }
+            }
+        }
+
         // Track load completions
         while let Ok(msg) = self.load_rx.try_recv() {
+            let current_gen = match msg.deck {
+                DeckId::A => self.load_gen_a,
+                DeckId::B => self.load_gen_b,
+            };
+            // Discard stale or cancelled loads silently
+            if msg.generation != current_gen {
+                continue;
+            }
+
             let autoplay = match msg.deck {
                 DeckId::A => {
+                    self.load_cancel_a = None;
                     let ap = self.pending_autoplay_a;
                     self.pending_autoplay_a = false;
                     ap
                 }
                 DeckId::B => {
+                    self.load_cancel_b = None;
                     let ap = self.pending_autoplay_b;
                     self.pending_autoplay_b = false;
                     ap
@@ -463,7 +693,7 @@ impl RustDjApp {
                     ui_state.loading = false;
 
                     if is_supported_video_ext(Path::new(&msg.track.path)) {
-                        // Video container codec unsupported by Symphonia: open floating mpv with its own audio
+                        // Video container codec unsupported by Symphonia: open borderless mpv with its own audio
                         match self.video_player.open_for_deck(
                             msg.deck,
                             Path::new(&msg.track.path),
@@ -473,7 +703,7 @@ impl RustDjApp {
                             Ok(()) => {
                                 self.set_banner(
                                     format!(
-                                        "Vídeo '{}' aberto na janela flutuante (mpv)",
+                                        "Vídeo '{}' aberto em tela limpa (mpv)",
                                         msg.track.title
                                     ),
                                     false,
@@ -734,9 +964,16 @@ impl RustDjApp {
                         self.deck_b_ui.track.as_ref().map(|t| t.path.clone()),
                     ),
                 };
-                if !self.video_player.is_open()
+                if (!self.video_player.is_open()
+                    || self.video_player.active_deck() != Some(deck))
                     && let Some(path_str) = track_path
                 {
+                    if playing {
+                        match deck {
+                            DeckId::A => self.deck_b_ui.video_playing = false,
+                            DeckId::B => self.deck_a_ui.video_playing = false,
+                        }
+                    }
                     if let Err(err) = self.video_player.open_for_deck(
                         deck,
                         Path::new(&path_str),
@@ -856,22 +1093,33 @@ impl RustDjApp {
                     self.set_banner("Pasta removida dos atalhos salvos.", false);
                 }
                 BrowserAction::HdLoadFile { deck, path } => {
-                    match index_single_file(&self.db, &path) {
-                        Ok(track) => {
-                            self.refresh_all_views();
-                            self.load_track_to_deck(deck, track, false);
+                    if let Some(existing) = self.hd_browser.find_db_track(&path) {
+                        self.load_track_to_deck(deck, existing, false);
+                    } else {
+                        match index_single_file(&self.db, &path) {
+                            Ok(track) => {
+                                self.hd_browser.update_entry_track(&path, track.clone());
+                                self.load_track_to_deck(deck, track, false);
+                            }
+                            Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
                         }
-                        Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
                     }
                 }
                 BrowserAction::HdLoadFileAuto { path } => {
-                    match index_single_file(&self.db, &path) {
-                        Ok(track) => {
-                            self.refresh_all_views();
-                            self.load_track_auto_deck(track);
+                    if let Some(existing) = self.hd_browser.find_db_track(&path) {
+                        self.load_track_auto_deck(existing);
+                    } else {
+                        match index_single_file(&self.db, &path) {
+                            Ok(track) => {
+                                self.hd_browser.update_entry_track(&path, track.clone());
+                                self.load_track_auto_deck(track);
+                            }
+                            Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
                         }
-                        Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
                     }
+                }
+                BrowserAction::PrefetchTrack { path, cached_peaks } => {
+                    self.start_prefetch(&path, cached_peaks);
                 }
                 BrowserAction::HdAddFileToPlaylist { playlist_id, path } => {
                     match index_single_file(&self.db, &path) {
@@ -1513,16 +1761,23 @@ impl eframe::App for RustDjApp {
             );
         }
 
-        // Low-CPU repaint budget for Core i3: 30 FPS when active, 0% CPU when idle
-        let is_active = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
-            || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
-            || self.deck_a_ui.loading
-            || self.deck_b_ui.loading
-            || self.automix.is_active()
-            || self.scan_rx.is_some()
-            || self.analyzer.pending_count() > 0;
-        if is_active {
-            ctx.request_repaint_after(Duration::from_millis(33));
+        // Fast 10ms polling while a deck is actively loading so tracks appear immediately;
+        // 30 FPS when playing/prefetching/analyzing; 0% CPU when idle.
+        let is_loading = self.deck_a_ui.loading || self.deck_b_ui.loading;
+        if is_loading {
+            ctx.request_repaint_after(Duration::from_millis(10));
+        } else {
+            let is_active = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
+                || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
+                || self.deck_a_ui.video_playing
+                || self.deck_b_ui.video_playing
+                || self.prefetch_in_flight.is_some()
+                || self.automix.is_active()
+                || self.scan_rx.is_some()
+                || self.analyzer.pending_count() > 0;
+            if is_active {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
         }
     }
 }

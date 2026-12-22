@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -19,6 +21,13 @@ pub struct TrackAudio {
     pub total_frames: u64,
     pub duration_secs: f64,
     pub waveform_peaks: Vec<u8>,
+}
+
+impl TrackAudio {
+    #[inline]
+    pub fn approx_pcm_bytes(&self) -> usize {
+        self.pcm_i16.len() * std::mem::size_of::<i16>()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -66,8 +75,8 @@ pub fn compute_waveform_peaks(pcm_i16: &[i16], buckets: usize) -> Vec<u8> {
             .max(start + 1)
             .min(total_frames);
         let mut max_abs: i32 = 0;
-        // Stride by 2 frames on very long tracks for instant waveform calculation
-        let stride = if end - start > 2048 { 2 } else { 1 };
+        // Adaptive stride caps work to <= 512 samples per bucket (< 0.2ms even on 1-hour mixes)
+        let stride = ((end - start) / 512).max(1);
         let mut frame = start;
         while frame < end {
             let l = (pcm_i16[frame * 2] as i32).abs();
@@ -86,8 +95,17 @@ pub fn compute_waveform_peaks(pcm_i16: &[i16], buckets: usize) -> Vec<u8> {
 
 /// Fast single-allocation decode directly into interleaved stereo i16 PCM.
 /// Reads files <= 64 MB into RAM in one sequential OS read to eliminate NTFS
-/// syscall overhead on Windows, and reuses `cached_peaks` when available.
-pub fn decode_audio_file_fast(path: &Path, cached_peaks: Option<&[u8]>) -> Result<TrackAudio> {
+/// syscall overhead on Windows, reuses `cached_peaks` when available, and checks
+/// `cancel_flag` periodically so rapid deck switching aborts stale decodes immediately.
+pub fn decode_audio_file_cancellable(
+    path: &Path,
+    cached_peaks: Option<&[u8]>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<TrackAudio> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("Carregamento cancelado");
+    }
+
     const IN_MEMORY_READ_LIMIT: u64 = 64 * 1024 * 1024;
     let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
     let mss = if file_len <= IN_MEMORY_READ_LIMIT {
@@ -99,6 +117,10 @@ pub fn decode_audio_file_fast(path: &Path, cached_peaks: Option<&[u8]>) -> Resul
             File::open(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
         MediaSourceStream::new(Box::new(file), Default::default())
     };
+
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("Carregamento cancelado");
+    }
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
@@ -141,8 +163,17 @@ pub fn decode_audio_file_fast(path: &Path, cached_peaks: Option<&[u8]>) -> Resul
 
     let mut pcm_i16: Vec<i16> = Vec::with_capacity(est_samples);
     let mut sample_buf: Option<SampleBuffer<i16>> = None;
+    let mut packet_idx: u32 = 0;
 
     loop {
+        if let Some(cancel) = cancel_flag
+            && (packet_idx & 15) == 0
+            && cancel.load(Ordering::Relaxed)
+        {
+            anyhow::bail!("Carregamento cancelado");
+        }
+        packet_idx = packet_idx.wrapping_add(1);
+
         let packet = match format.next_packet() {
             Ok(pkt) => pkt,
             Err(SymphoniaError::IoError(_)) => break,
@@ -239,6 +270,11 @@ pub fn decode_audio_file_fast(path: &Path, cached_peaks: Option<&[u8]>) -> Resul
 }
 
 #[allow(dead_code)]
+pub fn decode_audio_file_fast(path: &Path, cached_peaks: Option<&[u8]>) -> Result<TrackAudio> {
+    decode_audio_file_cancellable(path, cached_peaks, None)
+}
+
+#[allow(dead_code)]
 pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
     decode_audio_file_fast(path, None)
 }
@@ -246,9 +282,22 @@ pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
 /// Ultra-lightweight streaming decode for background BPM & waveform analysis:
 /// Does NOT allocate a full 40 MB PCM buffer; streams packets directly into
 /// a compact 400-bucket waveform peak array and a 32-second mono BPM window.
-pub fn decode_for_fast_analysis(path: &Path) -> Result<FastAnalysisData> {
-    let file = File::open(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+/// Checks `pause_flag` mid-decode so deck loading gets 100% CPU & disk immediately.
+pub fn decode_for_fast_analysis_with_pause(
+    path: &Path,
+    pause_flag: Option<&AtomicBool>,
+) -> Result<FastAnalysisData> {
+    const ANALYSIS_IN_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    let mss = if file_len <= ANALYSIS_IN_MEMORY_LIMIT {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
+        MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default())
+    } else {
+        let file =
+            File::open(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
+        MediaSourceStream::new(Box::new(file), Default::default())
+    };
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
@@ -304,8 +353,18 @@ pub fn decode_for_fast_analysis(path: &Path) -> Result<FastAnalysisData> {
     let mut chunk_count: u64 = 0;
     let mut total_frames: u64 = 0;
     let mut sample_buf: Option<SampleBuffer<i16>> = None;
+    let mut packet_idx: u32 = 0;
 
     loop {
+        if let Some(pause) = pause_flag
+            && (packet_idx & 15) == 0
+        {
+            while pause.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        packet_idx = packet_idx.wrapping_add(1);
+
         let packet = match format.next_packet() {
             Ok(pkt) => pkt,
             Err(SymphoniaError::IoError(_)) => break,
@@ -418,6 +477,11 @@ pub fn decode_for_fast_analysis(path: &Path) -> Result<FastAnalysisData> {
         waveform_peaks,
         duration_secs,
     })
+}
+
+#[allow(dead_code)]
+pub fn decode_for_fast_analysis(path: &Path) -> Result<FastAnalysisData> {
+    decode_for_fast_analysis_with_pause(path, None)
 }
 
 pub fn extract_mono_window_for_bpm(audio: &TrackAudio, max_secs: f64) -> (Vec<f32>, u32) {

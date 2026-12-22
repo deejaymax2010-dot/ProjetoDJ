@@ -181,17 +181,26 @@ pub fn read_dir_contents(
     let rd = fs::read_dir(dir)
         .map_err(|e| format!("Sem acesso a {}: {e}", display_path_string(dir)))?;
 
+    // Canonicalize the parent directory ONCE instead of calling GetFinalPathNameByHandleW
+    // on every single media file inside the folder.
+    let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+
     let mut subdirs = Vec::new();
     let mut files = Vec::new();
+    let mut canonical_paths = Vec::new();
 
     for entry in rd.flatten() {
         let p = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if p.is_dir() {
+        let file_name_os = entry.file_name();
+        let name = file_name_os.to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() || (ft.is_symlink() && p.is_dir()) {
             if !should_hide_dir(&name) {
                 subdirs.push(HdFolderEntry { name, path: p });
             }
-        } else if p.is_file() && is_supported_media_ext(&p) {
+        } else if (ft.is_file() || (ft.is_symlink() && p.is_file())) && is_supported_media_ext(&p) {
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
             let stem = p
                 .file_stem()
@@ -204,8 +213,12 @@ pub fn read_dir_contents(
                 .map(|s| s.to_ascii_uppercase())
                 .unwrap_or_default();
             let is_video = is_supported_video_ext(&p);
-            let canonical_path = canonical_path_string(&p);
-            let db_track = db.get_track_by_path(&canonical_path).ok().flatten();
+            let canonical_path = if ft.is_symlink() {
+                canonical_path_string(&p)
+            } else {
+                canonical_dir.join(&file_name_os).to_string_lossy().to_string()
+            };
+            canonical_paths.push(canonical_path.clone());
 
             files.push(HdAudioFileEntry {
                 path: p,
@@ -215,8 +228,14 @@ pub fn read_dir_contents(
                 ext_upper,
                 is_video,
                 size_bytes,
-                db_track,
+                db_track: None,
             });
+        }
+    }
+
+    if let Ok(mut db_map) = db.get_tracks_by_paths(&canonical_paths) {
+        for entry in &mut files {
+            entry.db_track = db_map.remove(&entry.canonical_path);
         }
     }
 
@@ -390,8 +409,28 @@ impl HdBrowserState {
     }
 
     pub fn sync_db_tracks(&mut self, db: &LibraryDb) {
-        for entry in &mut self.audio_files {
-            entry.db_track = db.get_track_by_path(&entry.canonical_path).ok().flatten();
+        let paths: Vec<String> = self
+            .audio_files
+            .iter()
+            .map(|e| e.canonical_path.clone())
+            .collect();
+        if let Ok(mut db_map) = db.get_tracks_by_paths(&paths) {
+            for entry in &mut self.audio_files {
+                entry.db_track = db_map.remove(&entry.canonical_path);
+            }
+        }
+    }
+
+    pub fn find_db_track(&self, path: &Path) -> Option<TrackRecord> {
+        self.audio_files
+            .iter()
+            .find(|e| e.path == path)
+            .and_then(|e| e.db_track.clone())
+    }
+
+    pub fn update_entry_track(&mut self, path: &Path, track: TrackRecord) {
+        if let Some(entry) = self.audio_files.iter_mut().find(|e| e.path == path) {
+            entry.db_track = Some(track);
         }
     }
 

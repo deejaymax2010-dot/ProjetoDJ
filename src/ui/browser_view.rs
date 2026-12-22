@@ -85,6 +85,7 @@ pub enum BrowserAction {
     HdLoadFile { deck: DeckId, path: PathBuf },
     HdLoadFileAuto { path: PathBuf },
     HdAddFileToPlaylist { playlist_id: i64, path: PathBuf },
+    PrefetchTrack { path: PathBuf, cached_peaks: Option<Vec<u8>> },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1164,6 +1165,7 @@ fn draw_hd_area(
                     });
                 } else {
                     let file = filtered_files[idx - filtered_dirs.len()];
+                    let mut label_clicked = false;
                     let played = file
                         .db_track
                         .as_ref()
@@ -1181,7 +1183,7 @@ fn draw_hd_area(
                                 .on_hover_text("Reconhecida automaticamente como já tocada nesta sessão");
                         } else if file.is_video {
                             ui.label(RichText::new("▶").size(meta_sz).strong().color(DECK_A))
-                                .on_hover_text("Arquivo de vídeo (abre janela flutuante)");
+                                .on_hover_text("Arquivo de vídeo (abre tela limpa sem cabeçalho)");
                         } else {
                             ui.label(RichText::new("♪").size(meta_sz).color(TEXT_MUTED));
                         }
@@ -1208,6 +1210,8 @@ fn draw_hd_area(
                             ));
                         if resp.double_clicked() {
                             label_dbl_clicked = true;
+                        } else if resp.clicked() {
+                            label_clicked = true;
                         }
                     });
 
@@ -1229,6 +1233,8 @@ fn draw_hd_area(
                         );
                         if resp.double_clicked() {
                             label_dbl_clicked = true;
+                        } else if resp.clicked() {
+                            label_clicked = true;
                         }
                     });
 
@@ -1322,10 +1328,23 @@ fn draw_hd_area(
                         });
                     });
 
-                    if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked())
-                    {
+                    let row_resp = row.response();
+                    if !action_btn_clicked && (label_dbl_clicked || row_resp.double_clicked()) {
                         actions.push(BrowserAction::HdLoadFileAuto {
                             path: file.path.clone(),
+                        });
+                    } else if !action_btn_clicked
+                        && !file.is_video
+                        && (label_clicked || row_resp.clicked())
+                    {
+                        let cached_peaks = file
+                            .db_track
+                            .as_ref()
+                            .filter(|t| !t.waveform_peaks.is_empty())
+                            .map(|t| t.waveform_peaks.clone());
+                        actions.push(BrowserAction::PrefetchTrack {
+                            path: file.path.clone(),
+                            cached_peaks,
                         });
                     }
                 }
@@ -1516,12 +1535,13 @@ fn draw_library_area(
                 let btn_h = scaled(24.0, font_scale);
                 let mut action_btn_clicked = false;
                 let mut label_dbl_clicked = false;
+                let mut label_clicked = false;
 
                 row.col(|ui| {
                     let (badge, col, tip) = if track.played_in_session {
                         ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
+                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)")
                     } else {
                         ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
@@ -1549,6 +1569,8 @@ fn draw_library_area(
                         ));
                     if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
                 });
 
@@ -1564,6 +1586,8 @@ fn draw_library_area(
                     );
                     if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
                 });
 
@@ -1658,9 +1682,23 @@ fn draw_library_area(
                     });
                 });
 
-                if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked()) {
+                let row_resp = row.response();
+                if !action_btn_clicked && (label_dbl_clicked || row_resp.double_clicked()) {
                     actions.push(BrowserAction::LoadTrackAuto {
                         track: Box::new(track.clone()),
+                    });
+                } else if !action_btn_clicked
+                    && !is_video
+                    && (label_clicked || row_resp.clicked())
+                {
+                    let cached_peaks = if track.waveform_peaks.is_empty() {
+                        None
+                    } else {
+                        Some(track.waveform_peaks.clone())
+                    };
+                    actions.push(BrowserAction::PrefetchTrack {
+                        path: PathBuf::from(&track.path),
+                        cached_peaks,
                     });
                 }
             });
@@ -1913,6 +1951,7 @@ fn draw_playlist_area(
                 let btn_h = scaled(24.0, font_scale);
                 let mut action_btn_clicked = false;
                 let mut label_dbl_clicked = false;
+                let mut label_clicked = false;
 
                 row.col(|ui| {
                     ui.label(
@@ -1926,7 +1965,7 @@ fn draw_playlist_area(
                     let (badge, col, tip) = if track.played_in_session {
                         ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
+                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)")
                     } else {
                         ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
@@ -1955,6 +1994,8 @@ fn draw_playlist_area(
                         .on_hover_text("Duplo clique: carregar no deck livre");
                     if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
                 });
 
@@ -1970,6 +2011,8 @@ fn draw_playlist_area(
                     );
                     if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
                 });
 
@@ -2078,9 +2121,23 @@ fn draw_playlist_area(
                     });
                 });
 
-                if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked()) {
+                let row_resp = row.response();
+                if !action_btn_clicked && (label_dbl_clicked || row_resp.double_clicked()) {
                     actions.push(BrowserAction::LoadTrackAuto {
                         track: Box::new(track.clone()),
+                    });
+                } else if !action_btn_clicked
+                    && !is_video
+                    && (label_clicked || row_resp.clicked())
+                {
+                    let cached_peaks = if track.waveform_peaks.is_empty() {
+                        None
+                    } else {
+                        Some(track.waveform_peaks.clone())
+                    };
+                    actions.push(BrowserAction::PrefetchTrack {
+                        path: PathBuf::from(&track.path),
+                        cached_peaks,
                     });
                 }
             });

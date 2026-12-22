@@ -167,6 +167,7 @@ pub fn scan_folders_bg(
     db_path: PathBuf,
     folders: Vec<String>,
     tx: Sender<ScanProgress>,
+    io_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::Builder::new()
         .name("rustdj-scanner".to_string())
@@ -187,6 +188,7 @@ pub fn scan_folders_bg(
                 }
             };
 
+            let existing_mtimes = db.get_all_path_mtimes().unwrap_or_default();
             let mut imported = 0usize;
             let mut failed = 0usize;
 
@@ -196,6 +198,11 @@ pub fn scan_folders_bg(
                     .into_iter()
                     .filter_map(|e| e.ok())
                 {
+                    // Yield disk & SQLite immediately whenever a deck is loading a track
+                    while io_paused.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+
                     if !entry.file_type().is_file() {
                         continue;
                     }
@@ -205,12 +212,7 @@ pub fn scan_folders_bg(
                     }
 
                     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                    let path_str = canonical_path_string(&canonical);
-                    let filename = canonical
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&path_str)
-                        .to_string();
+                    let path_str = canonical.to_string_lossy().to_string();
 
                     let file_mtime = entry
                         .metadata()
@@ -219,6 +221,20 @@ pub fn scan_folders_bg(
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
+
+                    // Fast path: skip re-parsing tags & SQLite writes for unchanged files
+                    if file_mtime > 0
+                        && existing_mtimes.get(&path_str).copied() == Some(file_mtime)
+                    {
+                        imported += 1;
+                        continue;
+                    }
+
+                    let filename = canonical
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&path_str)
+                        .to_string();
 
                     let (title, artist, album, duration_secs, bpm) = extract_metadata(&canonical);
                     let bpm_source = if bpm.is_some() { "tag" } else { "none" };

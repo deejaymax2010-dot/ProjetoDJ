@@ -106,6 +106,7 @@ pub struct AnalysisWorker {
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     pub result_rx: Receiver<AnalysisResult>,
     pending: Arc<AtomicUsize>,
+    seen_this_run: Arc<Mutex<HashSet<i64>>>,
     /// True while a deck is actively decoding a track (shared with folder scanner & watcher).
     deck_loading: Arc<AtomicBool>,
     /// True while either a deck is loading OR any deck is playing (pauses batch decode mid-file).
@@ -256,7 +257,11 @@ impl AnalysisWorker {
                             }
                         }
 
-                        pending_bg.fetch_sub(1, Ordering::Relaxed);
+                        let _ = pending_bg.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(1)),
+                        );
                     }
                 })
                 .expect("Falha ao iniciar thread de análise BPM");
@@ -266,6 +271,7 @@ impl AnalysisWorker {
             queue,
             result_rx,
             pending,
+            seen_this_run,
             deck_loading,
             batch_paused,
         }
@@ -403,6 +409,25 @@ impl AnalysisWorker {
 
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_pending(&self) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            let dropped = state.urgent.len() + state.normal.len();
+            state.urgent.clear();
+            state.normal.clear();
+            state.urgent_ids.clear();
+            state.normal_ids.clear();
+            let _ = self
+                .pending
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(dropped))
+                });
+        }
+        if let Ok(mut seen) = self.seen_this_run.lock() {
+            seen.clear();
+        }
     }
 }
 

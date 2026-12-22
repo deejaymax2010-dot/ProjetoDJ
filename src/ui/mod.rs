@@ -125,6 +125,7 @@ pub struct RustDjApp {
 
     status_banner: Option<(String, bool, Instant)>,
     last_frame_at: Instant,
+    is_fullscreen: bool,
 }
 
 impl RustDjApp {
@@ -199,6 +200,7 @@ impl RustDjApp {
             load_rx,
             status_banner: None,
             last_frame_at: Instant::now(),
+            is_fullscreen: false,
         };
 
         if app.audio.status.fallback_used {
@@ -1070,6 +1072,68 @@ impl RustDjApp {
                         self.set_banner("Nova sessão iniciada: marcações ✔ limpas.", false);
                     }
                 }
+                BrowserAction::PruneMissingTracks => {
+                    match self.db.prune_missing_tracks() {
+                        Ok(removed) => {
+                            let before_folders = self.config.music_folders.len();
+                            self.config
+                                .music_folders
+                                .retain(|f| Path::new(f).is_dir());
+                            if self.config.music_folders.len() != before_folders {
+                                let _ = self.config.save();
+                                self.folder_watcher
+                                    .update_folders(self.config.music_folders.clone());
+                            }
+                            self.refresh_all_views();
+                            if removed > 0 {
+                                self.set_banner(
+                                    format!(
+                                        "Limpeza concluída: {removed} faixa(s) movida(s)/ausente(s) removida(s)."
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                self.set_banner(
+                                    "Todas as faixas da biblioteca existem no disco.",
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.set_banner(format!("Erro ao limpar faixas ausentes: {e}"), true);
+                        }
+                    }
+                }
+                BrowserAction::ClearLibraryCache => {
+                    self.analyzer.clear_pending();
+                    if let Some((_, _, cancel)) = self.prefetch_in_flight.take() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    self.pending_prefetch_load = None;
+                    self.audio_ram_cache.clear();
+                    self.scan_rx = None;
+                    self.browser_ui.scan_status = None;
+                    self.deck_a_ui.marked_played_this_load = false;
+                    self.deck_b_ui.marked_played_this_load = false;
+
+                    match self.db.clear_library_cache() {
+                        Ok(removed) => {
+                            self.config.music_folders.clear();
+                            let _ = self.config.save();
+                            self.folder_watcher.update_folders(Vec::new());
+                            self.refresh_all_views();
+                            self.set_banner(
+                                format!(
+                                    "Cache limpo ({removed} faixas removidas). Adicione a nova pasta de músicas."
+                                ),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.set_banner(format!("Erro ao limpar cache: {e}"), true);
+                        }
+                    }
+                }
                 BrowserAction::SelectLibrary | BrowserAction::SearchChanged => {
                     self.refresh_tracks();
                 }
@@ -1329,7 +1393,22 @@ impl RustDjApp {
         }
     }
 
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if let Some(actual) = ctx.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = actual;
+        }
+        self.is_fullscreen = !self.is_fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if let Some(actual) = ctx.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = actual;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.toggle_fullscreen(ctx);
+            return;
+        }
         let ctrl_f = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
         if ctrl_f {
             self.browser_ui.selection = BrowserSelection::Library;
@@ -1576,6 +1655,38 @@ impl eframe::App for RustDjApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let fs_label = if self.is_fullscreen {
+                            "Sair Tela Cheia"
+                        } else {
+                            "Tela Cheia"
+                        };
+                        let fs_fill = if self.is_fullscreen {
+                            DECK_A
+                        } else {
+                            BG_ELEVATED
+                        };
+                        let fs_col = if self.is_fullscreen {
+                            DARK_TEXT_ON_ACCENT
+                        } else {
+                            TEXT_PRIMARY
+                        };
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(fs_label)
+                                        .size(scaled(12.5, font_scale))
+                                        .strong()
+                                        .color(fs_col),
+                                )
+                                .fill(fs_fill)
+                                .min_size(Vec2::new(0.0, top_btn_h)),
+                            )
+                            .on_hover_text("Alternar Tela Cheia (atalho: F11)")
+                            .clicked()
+                        {
+                            self.toggle_fullscreen(ctx);
+                        }
+
                         if ui
                             .add(
                                 Button::new(

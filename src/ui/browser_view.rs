@@ -55,6 +55,8 @@ pub enum BrowserAction {
     RescanFolders,
     AnalyzePendingBpms,
     ResetSessionPlayed,
+    PruneMissingTracks,
+    ClearLibraryCache,
     SelectLibrary,
     SelectHardDrive,
     SelectPlaylist,
@@ -180,7 +182,7 @@ pub fn draw_browser_panel(
                                                 .frame(lib_selected),
                                             )
                                             .on_hover_text(format!(
-                                                "{} faixas indexadas • {}✔ tocadas\nBotão direito: Reescanear, BPM ou Nova Sessão",
+                                                "{} faixas indexadas • {}✔ tocadas\nBotão direito: Reescanear, BPM, Nova Sessão ou Limpar Cache",
                                                 total_counts.0, total_counts.1
                                             ));
                                         if lib_resp.clicked() {
@@ -202,6 +204,32 @@ pub fn draw_browser_panel(
                                                 .clicked()
                                             {
                                                 actions.push(BrowserAction::ResetSessionPlayed);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .button("↻ Limpar faixas movidas / ausentes")
+                                                .on_hover_text(
+                                                    "Remove apenas músicas cujos arquivos foram movidos ou apagados",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(BrowserAction::PruneMissingTracks);
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(
+                                                    RichText::new(
+                                                        "✖ Limpar cache (zerar biblioteca)",
+                                                    )
+                                                    .color(WARN_RED),
+                                                )
+                                                .on_hover_text(
+                                                    "Zera o índice de busca, cache RAM e pastas salvas (ideal ao mudar o local das músicas)",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(BrowserAction::ClearLibraryCache);
                                                 ui.close();
                                             }
                                         });

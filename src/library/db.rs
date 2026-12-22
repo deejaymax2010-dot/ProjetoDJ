@@ -398,6 +398,53 @@ impl LibraryDb {
         Ok(changed > 0)
     }
 
+    /// Removes indexed tracks whose files no longer exist on disk (e.g. moved or deleted).
+    pub fn prune_missing_tracks(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT id, path FROM tracks")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        let mut missing_ids = Vec::new();
+        for r in rows {
+            let (id, path) = r?;
+            if !Path::new(&path).is_file() {
+                missing_ids.push(id);
+            }
+        }
+        drop(stmt);
+
+        if missing_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut del = tx.prepare("DELETE FROM tracks WHERE id = ?1")?;
+            for id in &missing_ids {
+                del.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(missing_ids.len())
+    }
+
+    /// Wipes all cached tracks, FTS5 search index, and session-played markers so the DJ
+    /// can cleanly re-index after moving music folders to a new location.
+    pub fn clear_library_cache(&self) -> Result<usize> {
+        let existing: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            r#"
+            DELETE FROM session_played;
+            DELETE FROM tracks;
+            INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
+            "#,
+        )?;
+        tx.commit()?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(existing.max(0) as usize)
+    }
+
     /// Converts a free-text user search into a safe FTS5 prefix-match expression
     /// (e.g. `"João - Música"` -> `"João"* "Música"*`). Punctuation/operators are
     /// stripped so malformed user input never causes an FTS5 syntax error.
@@ -1069,5 +1116,40 @@ mod tests {
             })
             .unwrap();
         assert!(after_del.is_empty());
+    }
+
+    #[test]
+    fn test_prune_missing_and_clear_cache() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let real_file = std::env::temp_dir().join("rustdj_cache_test_real.mp3");
+        fs::write(&real_file, b"dummy").unwrap();
+        let real_path = real_file.to_string_lossy().to_string();
+
+        db.upsert_track(&sample_track(&real_path, "Faixa Existente", "DJ Real", Some(125.0)))
+            .unwrap();
+        db.upsert_track(&sample_track(
+            "/caminho/inexistente/antiga.mp3",
+            "Faixa Movida",
+            "DJ Antigo",
+            Some(128.0),
+        ))
+        .unwrap();
+
+        let pruned = db.prune_missing_tracks().unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(db.count_tracks().unwrap(), (1, 0));
+
+        let cleared = db.clear_library_cache().unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(db.count_tracks().unwrap(), (0, 0));
+        let fts_after = db
+            .search_tracks(&SearchFilter {
+                query: "existente".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(fts_after.is_empty());
+
+        let _ = fs::remove_file(real_file);
     }
 }

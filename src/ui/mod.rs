@@ -15,21 +15,24 @@ use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter,
 use crate::library::fs_browser::HdBrowserState;
 use crate::library::{
     FolderWatcher, ScanProgress, canonical_path_string, display_path_string, index_single_file,
-    is_supported_video_ext, scan_folders_bg,
+    is_supported_media_ext, is_supported_video_ext, scan_folders_bg,
 };
 use crate::ui::audio_settings::{AudioSettingsModal, SettingsTab, shortcut_triggered};
-use crate::ui::browser_view::{BrowserAction, BrowserSelection, BrowserUiState, draw_browser_panel};
+use crate::ui::browser_view::{
+    BrowserAction, BrowserSelection, BrowserUiState, DragHoverTarget, DragTrackRef,
+    DraggedTracksPayload, draw_browser_panel,
+};
 use crate::ui::deck_view::{DeckUiAction, DeckUiState, draw_deck_panel};
 use crate::ui::mixer_view::draw_mixer_panel;
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BG_MAIN, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT,
-    DECK_A, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, WARN_RED, apply_studio_theme, draw_pill,
-    draw_vu_meter_horizontal, scaled, slider_reset_on_double_click,
+    DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED,
+    apply_studio_theme, draw_pill, draw_vu_meter_horizontal, scaled, slider_reset_on_double_click,
 };
 use crate::video::FloatingVideoPlayer;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Align, Button, Color32, Frame, Layout, RichText, Sense, Slider, Stroke, Vec2};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -54,8 +57,14 @@ struct PendingPrefetchLoad {
     autoplay: bool,
 }
 
+#[derive(Clone)]
+struct PendingDeckLoadConfirm {
+    deck: DeckId,
+    track: TrackRecord,
+}
+
 /// Pure decision function for smart double-click loading:
-/// 1. Prefers an empty deck (A then B)
+/// 1. Prefers an empty deck (A then B) — never picks a deck flagged as playing
 /// 2. Otherwise prefers a deck that is NOT currently playing (alternating if both paused)
 /// 3. Never interrupts when both decks are actively playing (`None`)
 pub fn choose_deck_for_double_click(
@@ -65,10 +74,10 @@ pub fn choose_deck_for_double_click(
     b_playing: bool,
     last_loaded: Option<DeckId>,
 ) -> Option<DeckId> {
-    if !a_has_track {
+    if !a_has_track && !a_playing {
         return Some(DeckId::A);
     }
-    if !b_has_track {
+    if !b_has_track && !b_playing {
         return Some(DeckId::B);
     }
     match (a_playing, b_playing) {
@@ -119,6 +128,7 @@ pub struct RustDjApp {
     automix_entries_cache: Vec<PlaylistEntry>,
 
     audio_modal: AudioSettingsModal,
+    pending_deck_confirm: Option<PendingDeckLoadConfirm>,
     scan_rx: Option<Receiver<ScanProgress>>,
     load_tx: Sender<LoadedTrackMsg>,
     load_rx: Receiver<LoadedTrackMsg>,
@@ -211,6 +221,7 @@ impl RustDjApp {
             playlist_entries_cache: Vec::new(),
             automix_entries_cache: Vec::new(),
             audio_modal,
+            pending_deck_confirm: None,
             scan_rx: None,
             load_tx,
             load_rx,
@@ -316,17 +327,163 @@ impl RustDjApp {
         );
     }
 
+    fn is_deck_playing(&self, deck: DeckId) -> bool {
+        match deck {
+            DeckId::A => {
+                self.audio.deck_a.shared.playing.load(Ordering::Acquire)
+                    || self.deck_a_ui.video_playing
+                    || self.pending_autoplay_a
+            }
+            DeckId::B => {
+                self.audio.deck_b.shared.playing.load(Ordering::Acquire)
+                    || self.deck_b_ui.video_playing
+                    || self.pending_autoplay_b
+            }
+        }
+    }
+
+    fn deck_has_track(&self, deck: DeckId) -> bool {
+        match deck {
+            DeckId::A => {
+                self.audio.deck_a.shared.has_track.load(Ordering::Acquire)
+                    || self.deck_a_ui.is_video_only
+                    || self.deck_a_ui.loading
+                    || self.deck_a_ui.track.is_some()
+            }
+            DeckId::B => {
+                self.audio.deck_b.shared.has_track.load(Ordering::Acquire)
+                    || self.deck_b_ui.is_video_only
+                    || self.deck_b_ui.loading
+                    || self.deck_b_ui.track.is_some()
+            }
+        }
+    }
+
+    fn request_load_track_to_deck(&mut self, deck: DeckId, track: TrackRecord) {
+        if self.is_deck_playing(deck) {
+            self.pending_deck_confirm = Some(PendingDeckLoadConfirm { deck, track });
+        } else {
+            self.load_track_to_deck(deck, track, false);
+        }
+    }
+
+    fn resolve_drag_track_ref(&mut self, item: DragTrackRef) -> Option<TrackRecord> {
+        match item {
+            DragTrackRef::LibraryTrack { track } => Some(track),
+            DragTrackRef::HdFile { path, db_track, .. } => {
+                if let Some(t) = db_track {
+                    return Some(t);
+                }
+                if let Some(existing) = self.hd_browser.find_db_track(&path) {
+                    return Some(existing);
+                }
+                match index_single_file(&self.db, &path) {
+                    Ok(track) => {
+                        self.hd_browser.update_entry_track(&path, track.clone());
+                        Some(track)
+                    }
+                    Err(e) => {
+                        self.set_banner(format!("Erro ao abrir faixa: {e}"), true);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_shortcuts_to_playlist(&mut self, playlist_id: i64, items: Vec<DragTrackRef>) {
+        if items.is_empty() {
+            return;
+        }
+        let pl_name = self
+            .playlists_cache
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Playlist".to_string());
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut last_title = String::new();
+        let mut indexed_any = false;
+
+        for item in items {
+            let track = match item {
+                DragTrackRef::LibraryTrack { track } => Some(track),
+                DragTrackRef::HdFile { path, db_track, .. } => {
+                    if let Some(t) = db_track {
+                        Some(t)
+                    } else if let Some(existing) = self.hd_browser.find_db_track(&path) {
+                        Some(existing)
+                    } else {
+                        match index_single_file(&self.db, &path) {
+                            Ok(t) => {
+                                self.hd_browser.update_entry_track(&path, t.clone());
+                                indexed_any = true;
+                                Some(t)
+                            }
+                            Err(e) => {
+                                log::warn!("Falha ao indexar {:?}: {e}", path);
+                                failed += 1;
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(t) = track {
+                last_title = t.title.clone();
+                match self.db.add_to_playlist_unique(playlist_id, t.id) {
+                    Ok(Some(_)) => added += 1,
+                    Ok(None) => skipped += 1,
+                    Err(e) => {
+                        log::warn!("Falha ao adicionar atalho à playlist: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+        }
+
+        if indexed_any {
+            self.refresh_all_views();
+        } else {
+            self.refresh_playlists();
+        }
+
+        if added == 1 && skipped == 0 && failed == 0 {
+            self.set_banner(
+                format!("Atalho adicionado em '{pl_name}': {last_title}"),
+                false,
+            );
+        } else if added > 0 {
+            let mut msg = format!("{added} atalho(s) adicionado(s) em '{pl_name}'");
+            if skipped > 0 {
+                msg.push_str(&format!(" ({skipped} já estava(m))"));
+            }
+            if failed > 0 {
+                msg.push_str(&format!(" ({failed} falha(s))"));
+            }
+            self.set_banner(msg, false);
+        } else if skipped > 0 {
+            let msg = if skipped == 1 && failed == 0 {
+                format!("'{last_title}' já está em '{pl_name}'.")
+            } else {
+                format!("As músicas já estão em '{pl_name}'.")
+            };
+            self.set_banner(msg, false);
+        } else if failed > 0 {
+            self.set_banner(
+                format!("Não foi possível adicionar atalho em '{pl_name}'."),
+                true,
+            );
+        }
+    }
+
     fn load_track_auto_deck(&mut self, track: TrackRecord) {
-        let a_has = self.audio.deck_a.shared.has_track.load(Ordering::Acquire)
-            || self.deck_a_ui.is_video_only
-            || self.deck_a_ui.loading;
-        let a_playing = self.audio.deck_a.shared.playing.load(Ordering::Acquire)
-            || self.deck_a_ui.video_playing;
-        let b_has = self.audio.deck_b.shared.has_track.load(Ordering::Acquire)
-            || self.deck_b_ui.is_video_only
-            || self.deck_b_ui.loading;
-        let b_playing = self.audio.deck_b.shared.playing.load(Ordering::Acquire)
-            || self.deck_b_ui.video_playing;
+        let a_has = self.deck_has_track(DeckId::A);
+        let a_playing = self.is_deck_playing(DeckId::A);
+        let b_has = self.deck_has_track(DeckId::B);
+        let b_playing = self.is_deck_playing(DeckId::B);
 
         if let Some(target) = choose_deck_for_double_click(
             a_has,
@@ -338,7 +495,7 @@ impl RustDjApp {
             self.load_track_to_deck(target, track, false);
         } else {
             self.set_banner(
-                "Os dois decks estão tocando — pause um deck ou clique em A / B.",
+                "Os dois decks estão tocando — pause um deck ou arraste para confirmar.",
                 false,
             );
         }
@@ -1084,6 +1241,11 @@ impl RustDjApp {
             DeckUiAction::Stopped => {
                 self.video_player.stop_deck(deck);
             }
+            DeckUiAction::DropTrack(item) => {
+                if let Some(track) = self.resolve_drag_track_ref(item) {
+                    self.request_load_track_to_deck(deck, track);
+                }
+            }
         }
     }
 
@@ -1198,17 +1360,25 @@ impl RustDjApp {
                     self.hd_browser.sync_db_tracks(&self.db);
                 }
                 BrowserAction::SelectPlaylist => {
+                    self.browser_ui.selected_playlist_item_ids.clear();
+                    self.browser_ui.last_selected_playlist_idx = None;
                     self.refresh_playlists();
                 }
                 BrowserAction::HdNavigate(path) => {
+                    self.browser_ui.selected_hd_paths.clear();
+                    self.browser_ui.last_selected_hd_idx = None;
                     self.hd_browser.navigate_to(path, true);
                     self.save_last_hd_folder();
                 }
                 BrowserAction::HdGoUp => {
+                    self.browser_ui.selected_hd_paths.clear();
+                    self.browser_ui.last_selected_hd_idx = None;
                     self.hd_browser.go_up();
                     self.save_last_hd_folder();
                 }
                 BrowserAction::HdGoBack => {
+                    self.browser_ui.selected_hd_paths.clear();
+                    self.browser_ui.last_selected_hd_idx = None;
                     self.hd_browser.go_back();
                     self.save_last_hd_folder();
                 }
@@ -1258,12 +1428,12 @@ impl RustDjApp {
                 }
                 BrowserAction::HdLoadFile { deck, path } => {
                     if let Some(existing) = self.hd_browser.find_db_track(&path) {
-                        self.load_track_to_deck(deck, existing, false);
+                        self.request_load_track_to_deck(deck, existing);
                     } else {
                         match index_single_file(&self.db, &path) {
                             Ok(track) => {
                                 self.hd_browser.update_entry_track(&path, track.clone());
-                                self.load_track_to_deck(deck, track, false);
+                                self.request_load_track_to_deck(deck, track);
                             }
                             Err(e) => self.set_banner(format!("Erro ao abrir faixa: {e}"), true),
                         }
@@ -1329,6 +1499,8 @@ impl RustDjApp {
                     if self.automix.active_playlist_id == Some(pid) {
                         self.automix.stop();
                     }
+                    self.browser_ui.selected_playlist_item_ids.clear();
+                    self.browser_ui.last_selected_playlist_idx = None;
                     let _ = self.db.delete_playlist(pid);
                     self.refresh_playlists();
                 }
@@ -1374,7 +1546,7 @@ impl RustDjApp {
                     }
                 }
                 BrowserAction::LoadTrack { deck, track } => {
-                    self.load_track_to_deck(deck, *track, false);
+                    self.request_load_track_to_deck(deck, *track);
                 }
                 BrowserAction::LoadTrackAuto { track } => {
                     self.load_track_auto_deck(*track);
@@ -1386,6 +1558,9 @@ impl RustDjApp {
                     if self.db.add_to_playlist(playlist_id, track_id).is_ok() {
                         self.refresh_playlists();
                     }
+                }
+                BrowserAction::DropTracksToPlaylist { playlist_id, items } => {
+                    self.add_shortcuts_to_playlist(playlist_id, items);
                 }
                 BrowserAction::RemovePlaylistItem(item_id) => {
                     if self.db.remove_playlist_item(item_id).is_ok() {
@@ -1414,6 +1589,8 @@ impl RustDjApp {
                     if self.automix.active_playlist_id == Some(pid) {
                         self.automix.stop();
                     }
+                    self.browser_ui.selected_playlist_item_ids.clear();
+                    self.browser_ui.last_selected_playlist_idx = None;
                     let _ = self.db.clear_playlist(pid);
                     self.refresh_playlists();
                 }
@@ -1462,7 +1639,7 @@ impl RustDjApp {
         if let Some(actual) = ctx.input(|i| i.viewport().fullscreen) {
             self.is_fullscreen = actual;
         }
-        if self.audio_modal.is_capturing_shortcut() {
+        if self.audio_modal.is_capturing_shortcut() || self.pending_deck_confirm.is_some() {
             return;
         }
 
@@ -1480,7 +1657,10 @@ impl RustDjApp {
             }
         }
 
-        if ctx.wants_keyboard_input() || self.audio_modal.open {
+        if ctx.wants_keyboard_input()
+            || self.audio_modal.open
+            || self.pending_deck_confirm.is_some()
+        {
             return;
         }
 
@@ -2080,6 +2260,13 @@ impl eframe::App for RustDjApp {
                 });
             });
 
+        let modal_open = self.audio_modal.open || self.pending_deck_confirm.is_some();
+        let allow_drop = !modal_open;
+        let mut drag_hover_target = DragHoverTarget::None;
+        let mut playlist_drop_rects: Vec<(i64, egui::Rect)> = Vec::new();
+        let mut deck_a_rect = egui::Rect::NOTHING;
+        let mut deck_b_rect = egui::Rect::NOTHING;
+
         // Main central workspace
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_MAIN).inner_margin(8.0))
@@ -2114,7 +2301,7 @@ impl eframe::App for RustDjApp {
                         Vec2::new(deck_w, console_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            if let Some(act) = draw_deck_panel(
+                            let (maybe_act, rect) = draw_deck_panel(
                                 ui,
                                 &self.audio.deck_a,
                                 &mut self.deck_a_ui,
@@ -2122,7 +2309,11 @@ impl eframe::App for RustDjApp {
                                 auto_trig,
                                 font_scale,
                                 console_h,
-                            ) {
+                                allow_drop,
+                                &mut drag_hover_target,
+                            );
+                            deck_a_rect = rect;
+                            if let Some(act) = maybe_act {
                                 self.handle_deck_action(DeckId::A, act);
                             }
                         },
@@ -2146,7 +2337,7 @@ impl eframe::App for RustDjApp {
                         Vec2::new(deck_w, console_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            if let Some(act) = draw_deck_panel(
+                            let (maybe_act, rect) = draw_deck_panel(
                                 ui,
                                 &self.audio.deck_b,
                                 &mut self.deck_b_ui,
@@ -2154,7 +2345,11 @@ impl eframe::App for RustDjApp {
                                 auto_trig,
                                 font_scale,
                                 console_h,
-                            ) {
+                                allow_drop,
+                                &mut drag_hover_target,
+                            );
+                            deck_b_rect = rect;
+                            if let Some(act) = maybe_act {
                                 self.handle_deck_action(DeckId::B, act);
                             }
                         },
@@ -2181,9 +2376,257 @@ impl eframe::App for RustDjApp {
                     ref_bpm,
                     pending_bpm,
                     font_scale,
+                    allow_drop,
+                    &mut drag_hover_target,
+                    &mut playlist_drop_rects,
                 );
                 self.handle_browser_actions(browser_actions);
             });
+
+        // Handle OS-level file drops onto Decks A/B, sidebar playlists, open playlist, or auto-deck
+        if allow_drop {
+            let os_dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.as_ref())
+                    .filter(|p| p.is_file() && is_supported_media_ext(p))
+                    .cloned()
+                    .collect()
+            });
+            if !os_dropped.is_empty() {
+                let to_drag_ref = |p: &PathBuf| DragTrackRef::HdFile {
+                    display_title: p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Faixa")
+                        .to_string(),
+                    path: p.clone(),
+                    db_track: None,
+                };
+                let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
+                if let Some(pos) = pointer_pos
+                    && deck_a_rect.contains(pos)
+                {
+                    if let Some(track) = self.resolve_drag_track_ref(to_drag_ref(&os_dropped[0])) {
+                        self.request_load_track_to_deck(DeckId::A, track);
+                    }
+                } else if let Some(pos) = pointer_pos
+                    && deck_b_rect.contains(pos)
+                {
+                    if let Some(track) = self.resolve_drag_track_ref(to_drag_ref(&os_dropped[0])) {
+                        self.request_load_track_to_deck(DeckId::B, track);
+                    }
+                } else if let Some(pos) = pointer_pos
+                    && let Some((pid, _)) =
+                        playlist_drop_rects.iter().find(|(_, rect)| rect.contains(pos))
+                {
+                    let items: Vec<DragTrackRef> = os_dropped.iter().map(to_drag_ref).collect();
+                    self.add_shortcuts_to_playlist(*pid, items);
+                } else if let BrowserSelection::Playlist(pid) = self.browser_ui.selection {
+                    let items: Vec<DragTrackRef> = os_dropped.iter().map(to_drag_ref).collect();
+                    self.add_shortcuts_to_playlist(pid, items);
+                } else if let Some(track) = self.resolve_drag_track_ref(to_drag_ref(&os_dropped[0]))
+                {
+                    self.load_track_auto_deck(track);
+                }
+            }
+        }
+
+        // Floating drag preview ghost following cursor while dragging tracks
+        if allow_drop
+            && let Some(payload) = egui::DragAndDrop::payload::<DraggedTracksPayload>(ctx)
+            && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+        {
+            let count = payload.items.len();
+            let line1 = if count == 1 {
+                let title = payload.items[0].display_title();
+                let short: String = if title.chars().count() > 42 {
+                    format!("{}…", title.chars().take(42).collect::<String>())
+                } else {
+                    title.to_string()
+                };
+                format!("♪ {short}")
+            } else {
+                format!("♪ {count} músicas selecionadas")
+            };
+            let (line2, line2_col, border_col) = match &drag_hover_target {
+                DragHoverTarget::Playlist {
+                    name,
+                    already_source: false,
+                } => (
+                    format!("➕ Criar atalho em \"{name}\" (não move o arquivo)"),
+                    KEY_LOCK_GREEN,
+                    KEY_LOCK_GREEN,
+                ),
+                DragHoverTarget::Playlist {
+                    name,
+                    already_source: true,
+                } => (
+                    format!("Já está em \"{name}\""),
+                    TEXT_SECONDARY,
+                    BORDER_SUBTLE,
+                ),
+                DragHoverTarget::Deck {
+                    deck,
+                    is_playing: false,
+                } => {
+                    let c = match deck {
+                        DeckId::A => DECK_A,
+                        DeckId::B => DECK_B,
+                    };
+                    (format!("▶ Carregar no {}", deck.label()), c, c)
+                }
+                DragHoverTarget::Deck {
+                    deck,
+                    is_playing: true,
+                } => (
+                    format!("⚠ {} tocando — solte para confirmar", deck.label()),
+                    WARN_RED,
+                    WARN_RED,
+                ),
+                DragHoverTarget::None => (
+                    "Arraste até uma Playlist (atalho) ou Deck A / B".to_string(),
+                    TEXT_MUTED,
+                    BORDER_SUBTLE,
+                ),
+            };
+            egui::Area::new(egui::Id::new("rustdj_drag_ghost"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .fixed_pos(pos + Vec2::new(14.0, 14.0))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(20, 20, 24, 240))
+                        .stroke(Stroke::new(1.5_f32, border_col))
+                        .corner_radius(8.0)
+                        .inner_margin(Vec2::new(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(line1)
+                                    .size(scaled(12.5, font_scale))
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(line2)
+                                    .size(scaled(11.5, font_scale))
+                                    .color(line2_col),
+                            );
+                        });
+                });
+        }
+
+        // Confirmation modal when attempting to replace a currently playing deck
+        if let Some(pending) = self.pending_deck_confirm.clone() {
+            let deck_label = pending.deck.label();
+            let deck_accent = match pending.deck {
+                DeckId::A => DECK_A,
+                DeckId::B => DECK_B,
+            };
+            let current_title = match pending.deck {
+                DeckId::A => self.deck_a_ui.track.as_ref().map(|t| t.title.as_str()),
+                DeckId::B => self.deck_b_ui.track.as_ref().map(|t| t.title.as_str()),
+            }
+            .unwrap_or("faixa atual");
+            let mut confirm = false;
+            let mut cancel = false;
+
+            let modal_resp = egui::Modal::new(egui::Id::new("confirm_replace_playing_deck"))
+                .backdrop_color(Color32::from_black_alpha(150))
+                .frame(
+                    Frame::new()
+                        .fill(BG_PANEL)
+                        .stroke(Stroke::new(1.5_f32, WARN_RED))
+                        .corner_radius(10.0)
+                        .inner_margin(Vec2::new(18.0, 16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.horizontal(|ui| {
+                        draw_pill(
+                            ui,
+                            "⚠ ATENÇÃO",
+                            WARN_RED,
+                            Color32::from_rgba_unmultiplied(235, 77, 75, 36),
+                            Some(WARN_RED),
+                            scaled(12.0, font_scale),
+                        );
+                        ui.label(
+                            RichText::new(format!("{deck_label} está tocando!"))
+                                .size(scaled(16.0, font_scale))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Deseja realmente carregar \"{}\" e interromper a música atual?",
+                            pending.track.title
+                        ))
+                        .size(scaled(13.5, font_scale))
+                        .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(6.0)
+                        .inner_margin(Vec2::new(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!("Tocando agora: {current_title}"))
+                                    .size(scaled(12.0, font_scale))
+                                    .color(deck_accent),
+                            );
+                            ui.label(
+                                RichText::new(format!("Nova música: {}", pending.track.title))
+                                    .size(scaled(12.0, font_scale))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("Sim, carregar no {deck_label}"))
+                                        .size(scaled(13.0, font_scale))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(WARN_RED)
+                                .min_size(Vec2::new(0.0, scaled(30.0, font_scale))),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("Cancelar")
+                                        .size(scaled(13.0, font_scale))
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .min_size(Vec2::new(96.0, scaled(30.0, font_scale))),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            if confirm {
+                self.pending_deck_confirm = None;
+                self.load_track_to_deck(pending.deck, pending.track, false);
+            } else if cancel || modal_resp.should_close() {
+                self.pending_deck_confirm = None;
+            }
+        }
 
         // Tabbed Settings Modal (Audio, Shortcuts, General, Library)
         let pending_analysis = self.analyzer.pending_count();
@@ -2260,7 +2703,8 @@ impl eframe::App for RustDjApp {
                 || self.prefetch_in_flight.is_some()
                 || self.automix.is_active()
                 || self.scan_rx.is_some()
-                || self.analyzer.pending_count() > 0;
+                || self.analyzer.pending_count() > 0
+                || egui::DragAndDrop::has_any_payload(ctx);
             if is_active {
                 ctx.request_repaint_after(Duration::from_millis(33));
             } else if !self.config.music_folders.is_empty() {
@@ -2285,8 +2729,40 @@ mod tests {
             Some(DeckId::B)
         );
         assert_eq!(
+            choose_deck_for_double_click(false, false, true, false, Some(DeckId::B)),
+            Some(DeckId::A)
+        );
+        assert_eq!(
             choose_deck_for_double_click(false, false, true, true, Some(DeckId::B)),
             Some(DeckId::A)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(true, true, false, false, Some(DeckId::A)),
+            Some(DeckId::B)
+        );
+    }
+
+    #[test]
+    fn double_click_never_picks_a_playing_deck_even_defensively() {
+        assert_eq!(
+            choose_deck_for_double_click(false, true, false, false, None),
+            Some(DeckId::B)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(false, false, false, true, Some(DeckId::A)),
+            Some(DeckId::A)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(false, true, true, false, Some(DeckId::A)),
+            Some(DeckId::B)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(true, false, false, true, Some(DeckId::B)),
+            Some(DeckId::A)
+        );
+        assert_eq!(
+            choose_deck_for_double_click(false, true, false, true, None),
+            None
         );
     }
 

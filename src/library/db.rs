@@ -712,6 +712,24 @@ impl LibraryDb {
         Ok(self.conn.last_insert_rowid())
     }
 
+    pub fn playlist_contains_track(&self, playlist_id: i64, track_id: i64) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlist_items WHERE playlist_id = ?1 AND track_id = ?2)",
+            params![playlist_id, track_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Adds a shortcut entry referencing `track_id` in `playlist_id` only if not already present.
+    /// Returns `Ok(None)` when the shortcut already exists, never modifying the underlying track.
+    pub fn add_to_playlist_unique(&self, playlist_id: i64, track_id: i64) -> Result<Option<i64>> {
+        if self.playlist_contains_track(playlist_id, track_id)? {
+            return Ok(None);
+        }
+        Ok(Some(self.add_to_playlist(playlist_id, track_id)?))
+    }
+
     pub fn remove_playlist_item(&self, item_id: i64) -> Result<()> {
         let playlist_id: Option<i64> = self
             .conn
@@ -1151,5 +1169,40 @@ mod tests {
         assert!(fts_after.is_empty());
 
         let _ = fs::remove_file(real_file);
+    }
+
+    #[test]
+    fn test_playlist_shortcut_unique_and_non_destructive() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let track_id = db
+            .upsert_track(&sample_track(
+                "/music/set/faixa_atalho.mp3",
+                "Faixa Atalho",
+                "DJ Teste",
+                Some(126.0),
+            ))
+            .unwrap();
+        let pl1 = db.create_playlist("Sexta").unwrap();
+        let pl2 = db.create_playlist("Sábado").unwrap();
+
+        let item1 = db.add_to_playlist_unique(pl1, track_id).unwrap();
+        assert!(item1.is_some());
+        assert!(db.playlist_contains_track(pl1, track_id).unwrap());
+
+        // Duplicate shortcut in the same playlist is ignored
+        let dup = db.add_to_playlist_unique(pl1, track_id).unwrap();
+        assert!(dup.is_none());
+        assert_eq!(db.get_playlist_tracks(pl1).unwrap().len(), 1);
+
+        // Same track can have shortcuts in multiple playlists
+        let item2 = db.add_to_playlist_unique(pl2, track_id).unwrap();
+        assert!(item2.is_some());
+        assert_eq!(db.get_playlist_tracks(pl2).unwrap().len(), 1);
+
+        // Removing the shortcut keeps the track intact in the library
+        db.remove_playlist_item(item1.unwrap()).unwrap();
+        assert!(db.get_playlist_tracks(pl1).unwrap().is_empty());
+        assert_eq!(db.get_playlist_tracks(pl2).unwrap().len(), 1);
+        assert!(db.get_track(track_id).unwrap().is_some());
     }
 }

@@ -1,11 +1,15 @@
 use crate::audio::deck::{DeckHandle, DeckId};
 use crate::library::db::TrackRecord;
+use crate::ui::browser_view::{DragHoverTarget, DragTrackRef, DraggedTracksPayload};
 use crate::ui::theme::{
     BG_ELEVATED, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
     KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, draw_pill, draw_waveform,
     format_time_tenths, scaled, slider_reset_on_double_click,
 };
-use egui::{Align, Button, Color32, Frame, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    Align, Button, Color32, FontId, Frame, Layout, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -48,8 +52,10 @@ pub enum DeckUiAction {
     Seeked(f64),
     VideoTogglePlay,
     Stopped,
+    DropTrack(DragTrackRef),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_deck_panel(
     ui: &mut Ui,
     deck: &DeckHandle,
@@ -58,7 +64,9 @@ pub fn draw_deck_panel(
     automix_trigger_secs: Option<f32>,
     font_scale: f32,
     card_height: f32,
-) -> Option<DeckUiAction> {
+    allow_drop: bool,
+    drag_hover_target: &mut DragHoverTarget,
+) -> (Option<DeckUiAction>, Rect) {
     let mut action = None;
     let accent = match deck.id {
         DeckId::A => DECK_A,
@@ -845,5 +853,88 @@ pub fn draw_deck_panel(
         stripe_col,
     );
 
-    action
+    let dragging = allow_drop && egui::DragAndDrop::has_payload_of_type::<DraggedTracksPayload>(ui.ctx());
+    let os_files_hovered = allow_drop && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    if dragging || os_files_hovered {
+        let hovered_for_drop = ui
+            .ctx()
+            .input(|i| i.pointer.latest_pos())
+            .is_some_and(|p| card_rect.contains(p));
+        let drop_col = if is_playing { WARN_RED } else { accent };
+
+        if !hovered_for_drop {
+            ui.painter().rect_stroke(
+                card_rect,
+                10.0,
+                Stroke::new(
+                    1.5_f32,
+                    Color32::from_rgba_unmultiplied(
+                        drop_col.r(),
+                        drop_col.g(),
+                        drop_col.b(),
+                        if is_playing { 110 } else { 140 },
+                    ),
+                ),
+                StrokeKind::Inside,
+            );
+        } else {
+            if dragging {
+                *drag_hover_target = DragHoverTarget::Deck {
+                    deck: deck.id,
+                    is_playing,
+                };
+            }
+            ui.painter().rect_filled(
+                card_rect,
+                10.0,
+                Color32::from_rgba_unmultiplied(drop_col.r(), drop_col.g(), drop_col.b(), 38),
+            );
+            ui.painter().rect_stroke(
+                card_rect,
+                10.0,
+                Stroke::new(2.5_f32, drop_col),
+                StrokeKind::Inside,
+            );
+
+            let msg = if is_playing {
+                format!(
+                    "⚠ {} TOCANDO — Solte para confirmar substituição",
+                    deck.id.label()
+                )
+            } else {
+                format!("▶ Solte para carregar no {}", deck.id.label())
+            };
+            let fg = if is_playing { WARN_RED } else { Color32::WHITE };
+            let galley = ui.painter().layout_no_wrap(
+                msg,
+                FontId::proportional(scaled(14.0, font_scale)),
+                fg,
+            );
+            let pill_rect =
+                Rect::from_center_size(card_rect.center(), galley.size() + Vec2::new(26.0, 14.0));
+            ui.painter().rect_filled(
+                pill_rect,
+                8.0,
+                Color32::from_rgba_unmultiplied(15, 15, 18, 232),
+            );
+            ui.painter().rect_stroke(
+                pill_rect,
+                8.0,
+                Stroke::new(1.5_f32, drop_col),
+                StrokeKind::Inside,
+            );
+            let text_pos = pill_rect.center() - galley.size() * 0.5;
+            ui.painter().galley(text_pos, galley, fg);
+
+            if dragging && ui.ctx().input(|i| i.pointer.primary_released())
+                && let Some(payload) =
+                    egui::DragAndDrop::take_payload::<DraggedTracksPayload>(ui.ctx())
+                && let Some(first) = payload.items.first()
+            {
+                action = Some(DeckUiAction::DropTrack(first.clone()));
+            }
+        }
+    }
+
+    (action, card_rect)
 }

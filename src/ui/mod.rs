@@ -91,6 +91,23 @@ pub fn choose_deck_for_double_click(
     }
 }
 
+/// Returns `true` when loading a video onto `target_deck` must NOT steal the shared `mpv`
+/// window yet because the OTHER deck is actively playing and this load is paused (`!autoplay`).
+pub fn should_defer_video_open(
+    target_deck: DeckId,
+    autoplay: bool,
+    a_playing: bool,
+    b_playing: bool,
+) -> bool {
+    if autoplay {
+        return false;
+    }
+    match target_deck {
+        DeckId::A => b_playing,
+        DeckId::B => a_playing,
+    }
+}
+
 pub struct RustDjApp {
     config: AppConfig,
     db: LibraryDb,
@@ -655,7 +672,13 @@ impl RustDjApp {
             deck_handle.play();
         }
 
-        if is_video {
+        let defer_mpv = should_defer_video_open(
+            deck,
+            autoplay,
+            self.is_deck_playing(DeckId::A),
+            self.is_deck_playing(DeckId::B),
+        );
+        if is_video && !defer_mpv {
             if let Err(err) = self.video_player.open_for_deck(
                 deck,
                 Path::new(&track.path),
@@ -664,7 +687,7 @@ impl RustDjApp {
             ) {
                 self.set_banner(err, true);
             }
-        } else if self.video_player.active_deck() == Some(deck) {
+        } else if !is_video && self.video_player.active_deck() == Some(deck) {
             self.video_player.close();
         }
     }
@@ -672,6 +695,13 @@ impl RustDjApp {
     fn load_track_to_deck(&mut self, deck: DeckId, track: TrackRecord, autoplay: bool) {
         self.last_loaded_deck = Some(deck);
         let is_video = is_supported_video_ext(Path::new(&track.path));
+        let defer_mpv = is_video
+            && should_defer_video_open(
+                deck,
+                autoplay,
+                self.is_deck_playing(DeckId::A),
+                self.is_deck_playing(DeckId::B),
+            );
 
         // Bump per-deck generation and abort any previous in-flight decode on this deck immediately
         let generation = match deck {
@@ -722,37 +752,46 @@ impl RustDjApp {
             ui_state.is_video_only = true;
             ui_state.video_playing = autoplay;
             match deck {
-                DeckId::A => {
-                    self.pending_autoplay_a = false;
-                    self.deck_b_ui.video_playing = false;
-                }
-                DeckId::B => {
-                    self.pending_autoplay_b = false;
-                    self.deck_a_ui.video_playing = false;
-                }
+                DeckId::A => self.pending_autoplay_a = false,
+                DeckId::B => self.pending_autoplay_b = false,
             }
             if track.waveform_peaks.is_empty() || track.bpm.is_none() {
                 self.analyzer
                     .enqueue_urgent_front(track.id, track.path.clone(), true);
             }
-            match self.video_player.open_for_deck(
-                deck,
-                Path::new(&track.path),
-                false,
-                !autoplay,
-            ) {
-                Ok(()) => {
-                    self.set_banner(
-                        format!(
-                            "Vídeo '{}' pronto no {} (clique em PLAY)",
-                            track.title,
-                            deck.label()
-                        ),
-                        false,
-                    );
+            if defer_mpv {
+                self.set_banner(
+                    format!(
+                        "Vídeo '{}' pronto no {} (clique em PLAY quando quiser trocar)",
+                        track.title,
+                        deck.label()
+                    ),
+                    false,
+                );
+            } else {
+                match deck {
+                    DeckId::A => self.deck_b_ui.video_playing = false,
+                    DeckId::B => self.deck_a_ui.video_playing = false,
                 }
-                Err(err) => {
-                    self.set_banner(err, true);
+                match self.video_player.open_for_deck(
+                    deck,
+                    Path::new(&track.path),
+                    false,
+                    !autoplay,
+                ) {
+                    Ok(()) => {
+                        self.set_banner(
+                            format!(
+                                "Vídeo '{}' pronto no {} (clique em PLAY)",
+                                track.title,
+                                deck.label()
+                            ),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_banner(err, true);
+                    }
                 }
             }
             return;
@@ -884,24 +923,47 @@ impl RustDjApp {
                     ui_state.loading = false;
 
                     if is_supported_video_ext(Path::new(&msg.track.path)) {
-                        // Video container codec unsupported by Symphonia: open borderless mpv with its own audio
-                        match self.video_player.open_for_deck(
+                        let defer_mpv = should_defer_video_open(
                             msg.deck,
-                            Path::new(&msg.track.path),
-                            false,
-                            false,
-                        ) {
-                            Ok(()) => {
-                                self.set_banner(
-                                    format!(
-                                        "Vídeo '{}' aberto em tela limpa (mpv)",
-                                        msg.track.title
-                                    ),
-                                    false,
-                                );
-                            }
-                            Err(verr) => {
-                                self.set_banner(verr, true);
+                            autoplay,
+                            self.is_deck_playing(DeckId::A),
+                            self.is_deck_playing(DeckId::B),
+                        );
+                        if defer_mpv {
+                            let ui_state = match msg.deck {
+                                DeckId::A => &mut self.deck_a_ui,
+                                DeckId::B => &mut self.deck_b_ui,
+                            };
+                            ui_state.is_video_only = true;
+                            ui_state.video_playing = false;
+                            self.set_banner(
+                                format!(
+                                    "Vídeo '{}' pronto no {} (clique em PLAY quando quiser trocar)",
+                                    msg.track.title,
+                                    msg.deck.label()
+                                ),
+                                false,
+                            );
+                        } else {
+                            // Video container codec unsupported by Symphonia: open borderless mpv with its own audio
+                            match self.video_player.open_for_deck(
+                                msg.deck,
+                                Path::new(&msg.track.path),
+                                false,
+                                false,
+                            ) {
+                                Ok(()) => {
+                                    self.set_banner(
+                                        format!(
+                                            "Vídeo '{}' aberto em tela limpa (mpv)",
+                                            msg.track.title
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(verr) => {
+                                    self.set_banner(verr, true);
+                                }
                             }
                         }
                     } else {
@@ -1205,31 +1267,33 @@ impl RustDjApp {
                 self.video_player.seek_deck(deck, secs);
             }
             DeckUiAction::VideoTogglePlay => {
-                let (playing, track_path) = match deck {
+                let (playing, start_pos, track_path) = match deck {
                     DeckId::A => (
                         self.deck_a_ui.video_playing,
+                        self.deck_a_ui.video_pos_secs,
                         self.deck_a_ui.track.as_ref().map(|t| t.path.clone()),
                     ),
                     DeckId::B => (
                         self.deck_b_ui.video_playing,
+                        self.deck_b_ui.video_pos_secs,
                         self.deck_b_ui.track.as_ref().map(|t| t.path.clone()),
                     ),
                 };
-                if (!self.video_player.is_open()
-                    || self.video_player.active_deck() != Some(deck))
+                if playing
+                    && (!self.video_player.is_open()
+                        || self.video_player.active_deck() != Some(deck))
                     && let Some(path_str) = track_path
                 {
-                    if playing {
-                        match deck {
-                            DeckId::A => self.deck_b_ui.video_playing = false,
-                            DeckId::B => self.deck_a_ui.video_playing = false,
-                        }
+                    match deck {
+                        DeckId::A => self.deck_b_ui.video_playing = false,
+                        DeckId::B => self.deck_a_ui.video_playing = false,
                     }
-                    if let Err(err) = self.video_player.open_for_deck(
+                    if let Err(err) = self.video_player.open_for_deck_at(
                         deck,
                         Path::new(&path_str),
                         false,
-                        !playing,
+                        false,
+                        start_pos,
                     ) {
                         self.set_banner(err, true);
                     }
@@ -2788,6 +2852,22 @@ mod tests {
             choose_deck_for_double_click(true, true, true, true, Some(DeckId::A)),
             None
         );
+    }
+
+    #[test]
+    fn video_open_defers_while_other_deck_is_playing() {
+        // Loading paused onto B while A is playing must NOT steal mpv
+        assert!(should_defer_video_open(DeckId::B, false, true, false));
+        // Loading paused onto A while B is playing must NOT steal mpv
+        assert!(should_defer_video_open(DeckId::A, false, false, true));
+        // Loading paused when neither or only the target deck is playing opens immediately
+        assert!(!should_defer_video_open(DeckId::A, false, false, false));
+        assert!(!should_defer_video_open(DeckId::B, false, false, false));
+        assert!(!should_defer_video_open(DeckId::A, false, true, false));
+        assert!(!should_defer_video_open(DeckId::B, false, false, true));
+        // Explicit autoplay always opens mpv immediately
+        assert!(!should_defer_video_open(DeckId::A, true, false, true));
+        assert!(!should_defer_video_open(DeckId::B, true, true, false));
     }
 }
 

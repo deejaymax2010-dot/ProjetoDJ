@@ -297,6 +297,17 @@ impl FloatingVideoPlayer {
         mute_mpv_audio: bool,
         start_paused: bool,
     ) -> Result<(), String> {
+        self.open_for_deck_at(deck, path, mute_mpv_audio, start_paused, 0.0)
+    }
+
+    pub fn open_for_deck_at(
+        &mut self,
+        deck: DeckId,
+        path: &Path,
+        mute_mpv_audio: bool,
+        start_paused: bool,
+        start_pos_secs: f64,
+    ) -> Result<(), String> {
         if self.mpv_binary.is_none() {
             self.mpv_binary = find_mpv_binary();
         }
@@ -308,18 +319,35 @@ impl FloatingVideoPlayer {
         };
 
         self.telemetry.reset();
+        let seek_pos = if start_pos_secs.is_finite() && start_pos_secs > 0.05 {
+            self.telemetry
+                .pos_ms
+                .store((start_pos_secs * 1000.0).round() as u64, Ordering::Release);
+            Some(start_pos_secs)
+        } else {
+            None
+        };
 
         // Fast path: reuse existing borderless mpv window via a single batched IPC write.
         // Preserves user window position / fullscreen on secondary display and switches in < 50ms.
         let mut reused = false;
         if self.is_open() {
             let path_str = path.to_string_lossy().to_string();
+            let start_cmd = match seek_pos {
+                Some(pos) => serde_json::json!({
+                    "command": ["set_property", "start", format!("+{pos:.3}")]
+                }),
+                None => serde_json::json!({
+                    "command": ["set_property", "start", "none"]
+                }),
+            };
             let batch = [
                 serde_json::json!({ "command": ["set_property", "pause", start_paused] })
                     .to_string(),
                 serde_json::json!({ "command": ["set_property", "mute", mute_mpv_audio] })
                     .to_string(),
                 serde_json::json!({ "command": ["set_property", "speed", 1.0_f64] }).to_string(),
+                start_cmd.to_string(),
                 serde_json::json!({ "command": ["loadfile", path_str, "replace"] }).to_string(),
             ];
             if self.send_ipc_batch(&batch) {
@@ -329,7 +357,7 @@ impl FloatingVideoPlayer {
 
         if !reused {
             self.close();
-            self.spawn_mpv(&mpv_exe, path, mute_mpv_audio, start_paused)?;
+            self.spawn_mpv(&mpv_exe, path, mute_mpv_audio, start_paused, seek_pos.unwrap_or(0.0))?;
         }
 
         self.active_deck = Some(deck);
@@ -348,12 +376,19 @@ impl FloatingVideoPlayer {
         path: &Path,
         mute_mpv_audio: bool,
         start_paused: bool,
+        start_pos_secs: f64,
     ) -> Result<(), String> {
         #[cfg(not(target_os = "windows"))]
         let _ = std::fs::remove_file(&self.ipc_path);
 
+        let mut args = build_mpv_args(&self.ipc_path, path, mute_mpv_audio, start_paused);
+        if start_pos_secs.is_finite() && start_pos_secs > 0.05 && !args.is_empty() {
+            let insert_idx = args.len() - 1;
+            args.insert(insert_idx, format!("--start=+{start_pos_secs:.3}"));
+        }
+
         let mut cmd = Command::new(mpv_exe);
-        for arg in build_mpv_args(&self.ipc_path, path, mute_mpv_audio, start_paused) {
+        for arg in args {
             cmd.arg(arg);
         }
         cmd.stdin(Stdio::null())

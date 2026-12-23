@@ -95,10 +95,40 @@ pub fn compute_waveform_peaks(pcm_i16: &[i16], buckets: usize) -> Vec<u8> {
 }
 
 /// Fast single-allocation decode directly into interleaved stereo i16 PCM.
-/// Reads files <= 64 MB into RAM in one sequential OS read to eliminate NTFS
+/// Reads non-video files <= 64 MB into RAM in one sequential OS read to eliminate NTFS
 /// syscall overhead on Windows, reuses `cached_peaks` when available, and checks
 /// `cancel_flag` periodically so rapid deck switching aborts stale decodes immediately.
+/// When Symphonia cannot decode a container/codec (e.g. Opus in MP4, MKV, WebM, AVI, AC3),
+/// falls back transparently to headless `mpv --ao=pcm`.
 pub fn decode_audio_file_cancellable(
+    path: &Path,
+    cached_peaks: Option<&[u8]>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<TrackAudio> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("Carregamento cancelado");
+    }
+    match decode_via_symphonia_cancellable(path, cached_peaks, cancel_flag) {
+        Ok(audio) => Ok(audio),
+        Err(sym_err) => {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(sym_err);
+            }
+            match decode_via_mpv_pcm(path, cached_peaks, cancel_flag) {
+                Ok(audio) => Ok(audio),
+                Err(mpv_err) => {
+                    log::debug!(
+                        "Fallback mpv PCM falhou para {:?}: {mpv_err} (erro Symphonia: {sym_err})",
+                        path
+                    );
+                    Err(sym_err)
+                }
+            }
+        }
+    }
+}
+
+fn decode_via_symphonia_cancellable(
     path: &Path,
     cached_peaks: Option<&[u8]>,
     cancel_flag: Option<&AtomicBool>,
@@ -281,11 +311,177 @@ pub fn decode_audio_file(path: &Path) -> Result<TrackAudio> {
     decode_audio_file_fast(path, None)
 }
 
+/// Builds headless `mpv` CLI arguments that decode any audio/video container to raw
+/// stereo 48 kHz signed 16-bit little-endian PCM (e.g. Opus in MP4, MKV, WebM, AVI, AC3).
+pub fn build_mpv_pcm_decode_args(input_path: &Path, out_pcm_path: &Path) -> Vec<String> {
+    vec![
+        "--no-config".to_string(),
+        "--load-scripts=no".to_string(),
+        "--no-ytdl".to_string(),
+        "--no-terminal".to_string(),
+        "--msg-level=all=no".to_string(),
+        "--vid=no".to_string(),
+        "--vo=null".to_string(),
+        "--sub-auto=no".to_string(),
+        "--sid=no".to_string(),
+        "--audio-display=no".to_string(),
+        "--ao=pcm".to_string(),
+        "--ao-pcm-waveheader=no".to_string(),
+        format!("--ao-pcm-file={}", out_pcm_path.display()),
+        "--audio-channels=stereo".to_string(),
+        "--audio-samplerate=48000".to_string(),
+        "--audio-format=s16".to_string(),
+        "--".to_string(),
+        input_path.to_string_lossy().to_string(),
+    ]
+}
+
+/// Parses raw interleaved stereo little-endian `i16` PCM bytes into `TrackAudio`.
+pub fn parse_raw_stereo_s16_pcm(
+    bytes: &[u8],
+    sample_rate: u32,
+    cached_peaks: Option<&[u8]>,
+) -> Result<TrackAudio> {
+    let usable_bytes = bytes.len() & !3usize; // multiple of 4 bytes (L: i16 + R: i16)
+    anyhow::ensure!(usable_bytes >= 4, "Saída PCM vazia ou incompleta do mpv");
+
+    let mut pcm_i16 = Vec::with_capacity(usable_bytes / 2);
+    for chunk in bytes[..usable_bytes].chunks_exact(2) {
+        pcm_i16.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+
+    let sr = sample_rate.clamp(32_000, 192_000);
+    let total_frames = (pcm_i16.len() / 2) as u64;
+    let duration_secs = total_frames as f64 / sr as f64;
+    let waveform_peaks = match cached_peaks {
+        Some(existing) if !existing.is_empty() => existing.to_vec(),
+        _ => compute_waveform_peaks(&pcm_i16, WAVEFORM_BUCKETS),
+    };
+
+    Ok(TrackAudio {
+        pcm_i16,
+        sample_rate: sr,
+        total_frames,
+        duration_secs,
+        waveform_peaks,
+    })
+}
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn decode_via_mpv_pcm(
+    path: &Path,
+    cached_peaks: Option<&[u8]>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<TrackAudio> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    static PCM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let Some(mpv_exe) = crate::video::find_mpv_binary() else {
+        anyhow::bail!("mpv não encontrado para decodificação auxiliar PCM");
+    };
+
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("Carregamento cancelado");
+    }
+
+    let seq = PCM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = std::env::temp_dir().join(format!("rustdj_pcm_{pid}_{seq}.pcm"));
+    let guard = TempFileGuard(tmp_path.clone());
+
+    let mut cmd = Command::new(mpv_exe);
+    for arg in build_mpv_pcm_decode_args(path, &guard.0) {
+        cmd.arg(arg);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .context("Falha ao iniciar mpv para extrair áudio PCM")?;
+
+    let started = Instant::now();
+    let status = loop {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Carregamento cancelado");
+        }
+        if started.elapsed() > Duration::from_secs(90) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Tempo esgotado ao decodificar áudio via mpv");
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
+        }
+    };
+
+    anyhow::ensure!(
+        status.success(),
+        "mpv retornou erro ao extrair áudio PCM: {status}"
+    );
+
+    let bytes = std::fs::read(&guard.0)
+        .with_context(|| format!("Falha ao ler PCM temporário {:?}", guard.0))?;
+    parse_raw_stereo_s16_pcm(&bytes, 48_000, cached_peaks)
+}
+
 /// Ultra-lightweight streaming decode for background BPM & waveform analysis:
 /// Does NOT allocate a full 40 MB PCM buffer; streams packets directly into
 /// a compact 400-bucket waveform peak array and a 32-second mono BPM window.
 /// Checks `pause_flag` mid-decode so deck loading gets 100% CPU & disk immediately.
+/// Falls back to headless `mpv --ao=pcm` when Symphonia cannot decode the container/codec.
 pub fn decode_for_fast_analysis_with_pause(
+    path: &Path,
+    pause_flag: Option<&AtomicBool>,
+) -> Result<FastAnalysisData> {
+    match decode_fast_analysis_via_symphonia(path, pause_flag) {
+        Ok(data) => Ok(data),
+        Err(sym_err) => {
+            if let Ok(audio) = decode_via_mpv_pcm(path, None, None) {
+                let (mono_window, analysis_sr) = extract_mono_window_for_bpm(&audio, 32.0);
+                let lufs_integrated =
+                    crate::audio::dsp::compute_integrated_lufs(&audio.pcm_i16, audio.sample_rate);
+                Ok(FastAnalysisData {
+                    mono_window,
+                    sample_rate: analysis_sr,
+                    waveform_peaks: audio.waveform_peaks,
+                    duration_secs: audio.duration_secs,
+                    lufs_integrated,
+                })
+            } else {
+                Err(sym_err)
+            }
+        }
+    }
+}
+
+fn decode_fast_analysis_via_symphonia(
     path: &Path,
     pause_flag: Option<&AtomicBool>,
 ) -> Result<FastAnalysisData> {
@@ -641,5 +837,46 @@ mod tests {
 
         assert_eq!(decoded.sample_rate, 44_100);
         assert!((decoded.duration_secs - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn test_mpv_pcm_decode_args_and_raw_s16_parse() {
+        let args = build_mpv_pcm_decode_args(
+            Path::new("C:\\Videos\\opus_clip.mp4"),
+            Path::new("C:\\Temp\\out.pcm"),
+        );
+        assert!(args.iter().any(|a| a == "--vid=no"));
+        assert!(args.iter().any(|a| a == "--vo=null"));
+        assert!(args.iter().any(|a| a == "--ao=pcm"));
+        assert!(args.iter().any(|a| a == "--ao-pcm-waveheader=no"));
+        assert!(args.iter().any(|a| a == "--audio-channels=stereo"));
+        assert!(args.iter().any(|a| a == "--audio-samplerate=48000"));
+        assert!(args.iter().any(|a| a == "--audio-format=s16"));
+        assert!(args.iter().any(|a| a.starts_with("--ao-pcm-file=")));
+        assert_eq!(args.get(args.len() - 2).map(String::as_str), Some("--"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("C:\\Videos\\opus_clip.mp4")
+        );
+
+        // 4 stereo frames (L, R i16 LE) + 2 trailing stray bytes that must be truncated safely
+        let mut raw = Vec::new();
+        for &(l, r) in &[(1000i16, -1000i16), (2000, -2000), (0, 3000), (-4000, 4000)] {
+            raw.extend_from_slice(&l.to_le_bytes());
+            raw.extend_from_slice(&r.to_le_bytes());
+        }
+        raw.extend_from_slice(&[0xAA, 0xBB]);
+
+        let parsed = parse_raw_stereo_s16_pcm(&raw, 48_000, None).unwrap();
+        assert_eq!(parsed.sample_rate, 48_000);
+        assert_eq!(parsed.total_frames, 4);
+        assert_eq!(parsed.pcm_i16.len(), 8);
+        assert_eq!(parsed.pcm_i16[0], 1000);
+        assert_eq!(parsed.pcm_i16[1], -1000);
+        assert_eq!(parsed.pcm_i16[6], -4000);
+        assert_eq!(parsed.pcm_i16[7], 4000);
+        assert_eq!(parsed.waveform_peaks.len(), WAVEFORM_BUCKETS);
+
+        assert!(parse_raw_stereo_s16_pcm(&[1, 2], 48_000, None).is_err());
     }
 }

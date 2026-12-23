@@ -108,6 +108,31 @@ pub fn should_defer_video_open(
     }
 }
 
+/// Decides whether the single shared `mpv` visual window should switch to another playing
+/// AudioEngine-driven video deck (e.g. when the deck on screen pauses, or the crossfader is
+/// slammed fully to one side while both video decks are playing simultaneously).
+pub fn choose_active_video_deck_for_dual_play(
+    active_deck: Option<DeckId>,
+    a_video_audio_playing: bool,
+    b_video_audio_playing: bool,
+    crossfader: f32,
+) -> Option<DeckId> {
+    match (active_deck, a_video_audio_playing, b_video_audio_playing) {
+        (Some(DeckId::A), false, true) => Some(DeckId::B),
+        (Some(DeckId::B), true, false) => Some(DeckId::A),
+        (_, true, true) => {
+            if crossfader <= -0.85 {
+                Some(DeckId::A)
+            } else if crossfader >= 0.85 {
+                Some(DeckId::B)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Estimates a smooth visual meter level (`0.0..=1.0`) from the track's waveform peaks
 /// while a video is temporarily running in `is_video_only` fallback mode (e.g. audio offline
 /// or codec unsupported by Symphonia).
@@ -700,6 +725,45 @@ impl RustDjApp {
         }
     }
 
+    fn preserve_other_deck_before_mpv_takeover(&mut self, incoming_deck: DeckId) {
+        let other = match incoming_deck {
+            DeckId::A => DeckId::B,
+            DeckId::B => DeckId::A,
+        };
+        let (other_was_video_only_playing, other_decoding) = match other {
+            DeckId::A => (
+                self.deck_a_ui.is_video_only && self.deck_a_ui.video_playing,
+                self.load_cancel_a.is_some(),
+            ),
+            DeckId::B => (
+                self.deck_b_ui.is_video_only && self.deck_b_ui.video_playing,
+                self.load_cancel_b.is_some(),
+            ),
+        };
+        if !other_was_video_only_playing {
+            return;
+        }
+        let mpv_pos = if self.video_player.active_deck() == Some(other) {
+            self.video_player.playback_time().0
+        } else {
+            0.0
+        };
+        let other_ui = match other {
+            DeckId::A => &mut self.deck_a_ui,
+            DeckId::B => &mut self.deck_b_ui,
+        };
+        if mpv_pos > 0.0 {
+            other_ui.video_pos_secs = mpv_pos;
+        }
+        if other_decoding {
+            match other {
+                DeckId::A => self.pending_autoplay_a = true,
+                DeckId::B => self.pending_autoplay_b = true,
+            }
+        }
+        other_ui.video_playing = false;
+    }
+
     fn finish_deck_load(
         &mut self,
         deck: DeckId,
@@ -771,14 +835,24 @@ impl RustDjApp {
                     self.video_player
                         .sync_deck(deck, true, resume_secs.max(0.0), tempo);
                 }
-            } else if !defer_mpv {
-                if let Err(err) = self.video_player.open_for_deck_at(
-                    deck,
-                    Path::new(&track.path),
-                    true,
-                    !autoplay,
-                    resume_secs,
-                ) {
+            } else {
+                let other = match deck {
+                    DeckId::A => DeckId::B,
+                    DeckId::B => DeckId::A,
+                };
+                let other_owns_active_mpv = self.video_player.is_open()
+                    && self.video_player.active_deck() == Some(other)
+                    && self.is_deck_playing(other);
+                if !defer_mpv
+                    && !other_owns_active_mpv
+                    && let Err(err) = self.video_player.open_for_deck_at(
+                        deck,
+                        Path::new(&track.path),
+                        true,
+                        !autoplay,
+                        resume_secs,
+                    )
+                {
                     self.set_banner(err, true);
                 }
             }
@@ -885,10 +959,7 @@ impl RustDjApp {
                     false,
                 );
             } else {
-                match deck {
-                    DeckId::A => self.deck_b_ui.video_playing = false,
-                    DeckId::B => self.deck_a_ui.video_playing = false,
-                }
+                self.preserve_other_deck_before_mpv_takeover(deck);
                 match self.video_player.open_for_deck(
                     deck,
                     Path::new(&track.path),
@@ -1119,6 +1190,7 @@ impl RustDjApp {
                                 );
                             } else {
                                 // Video container codec unsupported by Symphonia: open borderless mpv with its own audio
+                                self.preserve_other_deck_before_mpv_takeover(msg.deck);
                                 match self.video_player.open_for_deck(
                                     msg.deck,
                                     Path::new(&msg.track.path),
@@ -1463,10 +1535,7 @@ impl RustDjApp {
                         || self.video_player.active_deck() != Some(deck))
                     && let Some(path_str) = track_path
                 {
-                    match deck {
-                        DeckId::A => self.deck_b_ui.video_playing = false,
-                        DeckId::B => self.deck_a_ui.video_playing = false,
-                    }
+                    self.preserve_other_deck_before_mpv_takeover(deck);
                     if let Err(err) = self.video_player.open_for_deck_at(
                         deck,
                         Path::new(&path_str),
@@ -2113,6 +2182,7 @@ impl eframe::App for RustDjApp {
             self.set_banner(msg, !self.audio.status.active);
         }
 
+        let xf = self.audio.mixer.crossfader();
         // Rising-edge opener for deferred video decks that already handed off audio to AudioEngine:
         // when the user clicks PLAY on the deferred deck, open mpv muted at its current audio position.
         for (deck, was, now, deck_is_video) in [
@@ -2139,17 +2209,27 @@ impl eframe::App for RustDjApp {
                     self.deck_b_ui.track.as_ref().map(|t| t.path.clone()),
                 ),
             };
+            let other_deck = match deck {
+                DeckId::A => DeckId::B,
+                DeckId::B => DeckId::A,
+            };
+            let xf_favors_other = match deck {
+                DeckId::A => xf >= 0.85,
+                DeckId::B => xf <= -0.85,
+            };
+            let other_locked_on_screen = self.video_player.is_open()
+                && self.video_player.active_deck() == Some(other_deck)
+                && self.is_deck_playing(other_deck)
+                && xf_favors_other;
             if !was
                 && now
                 && deck_is_video
                 && !is_video_only
+                && !other_locked_on_screen
                 && (!self.video_player.is_open() || self.video_player.active_deck() != Some(deck))
                 && let Some(path_str) = track_path
             {
-                match deck {
-                    DeckId::A => self.deck_b_ui.video_playing = false,
-                    DeckId::B => self.deck_a_ui.video_playing = false,
-                }
+                self.preserve_other_deck_before_mpv_takeover(deck);
                 let start_pos = self.audio.deck(deck).shared.position_secs();
                 if let Err(err) = self.video_player.open_for_deck_at(
                     deck,
@@ -2165,7 +2245,6 @@ impl eframe::App for RustDjApp {
         self.was_audio_playing_a = now_playing_a;
         self.was_audio_playing_b = now_playing_b;
 
-        let xf = self.audio.mixer.crossfader();
         let (xf_ga, xf_gb) = equal_power_crossfade(xf);
         let master_vol_live = self.audio.mixer.master_vol();
 
@@ -2212,6 +2291,32 @@ impl eframe::App for RustDjApp {
             let pos = shared.position_secs();
             let tempo = shared.tempo_ratio();
             self.video_player.sync_deck(vdeck, playing, pos, tempo);
+        }
+        let a_va = self.deck_a_is_video && !self.deck_a_ui.is_video_only && now_playing_a;
+        let b_va = self.deck_b_is_video && !self.deck_b_ui.is_video_only && now_playing_b;
+        if let Some(target) = choose_active_video_deck_for_dual_play(
+            self.video_player.active_deck(),
+            a_va,
+            b_va,
+            xf,
+        ) && self.video_player.active_deck() != Some(target)
+        {
+            let target_path = match target {
+                DeckId::A => self.deck_a_ui.track.as_ref().map(|t| t.path.clone()),
+                DeckId::B => self.deck_b_ui.track.as_ref().map(|t| t.path.clone()),
+            };
+            if let Some(path_str) = target_path {
+                let start_pos = self.audio.deck(target).shared.position_secs();
+                if let Err(err) = self.video_player.open_for_deck_at(
+                    target,
+                    Path::new(&path_str),
+                    true,
+                    false,
+                    start_pos,
+                ) {
+                    self.set_banner(err, true);
+                }
+            }
         }
         self.update_on_air_played_tracking(dt_secs);
 
@@ -3258,6 +3363,42 @@ mod tests {
 
         let start_quiet = estimate_fallback_video_level(&peaks, 0.0, 10.0, 1.0);
         assert_eq!(start_quiet, 0.0);
+    }
+
+    #[test]
+    fn test_dual_video_screen_selection_policy() {
+        // When active video deck pauses while the other video deck plays, switch to the playing deck
+        assert_eq!(
+            choose_active_video_deck_for_dual_play(Some(DeckId::A), false, true, 0.0),
+            Some(DeckId::B)
+        );
+        assert_eq!(
+            choose_active_video_deck_for_dual_play(Some(DeckId::B), true, false, 0.0),
+            Some(DeckId::A)
+        );
+        // When both play and crossfader is near center, keep current deck on screen
+        assert_eq!(
+            choose_active_video_deck_for_dual_play(Some(DeckId::A), true, true, 0.0),
+            None
+        );
+        assert_eq!(
+            choose_active_video_deck_for_dual_play(Some(DeckId::B), true, true, 0.4),
+            None
+        );
+        // When both play and crossfader is slammed fully to one side, follow that side
+        assert_eq!(
+            choose_active_video_deck_for_dual_play(Some(DeckId::B), true, true, -0.9),
+            Some(DeckId::A)
+        );
+        assert_eq!(
+            choose_active_video_deck_for_dual_play(Some(DeckId::A), true, true, 0.9),
+            Some(DeckId::B)
+        );
+        // Neither playing -> no switch
+        assert_eq!(
+            choose_active_video_deck_for_dual_play(Some(DeckId::A), false, false, 0.0),
+            None
+        );
     }
 }
 

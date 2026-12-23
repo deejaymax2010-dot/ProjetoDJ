@@ -508,4 +508,88 @@ mod tests {
             "expected decayed momentary LUFS < -45, got {lufs_m2}"
         );
     }
+
+    #[test]
+    fn test_callback_state_mixes_both_decks_simultaneously() {
+        let sr = 48_000u32;
+        let shared_a = Arc::new(DeckShared::new());
+        let shared_b = Arc::new(DeckShared::new());
+        let (mut prod_a, cons_a) = RingBuffer::<AudioFrame>::new(sr as usize + 1024);
+        let (mut prod_b, cons_b) = RingBuffer::<AudioFrame>::new(sr as usize + 1024);
+        let mixer = Arc::new(MixerShared::new(&ChannelRouting::default()));
+        mixer.set_crossfader(0.0);
+
+        let mut cb = CallbackState {
+            deck_a: DeckAudioSlot::new(Arc::clone(&shared_a), cons_a, sr),
+            deck_b: DeckAudioSlot::new(Arc::clone(&shared_b), cons_b, sr),
+            mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(sr),
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        };
+
+        shared_a.playing.store(true, Ordering::Release);
+        shared_b.playing.store(true, Ordering::Release);
+        let epoch_a = shared_a.epoch.load(Ordering::Acquire);
+        let epoch_b = shared_b.epoch.load(Ordering::Acquire);
+        for i in 0..sr as usize {
+            let sa = (std::f64::consts::TAU * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+            let sb = (std::f64::consts::TAU * 880.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+            prod_a
+                .push(AudioFrame {
+                    epoch: epoch_a,
+                    source_frame: i as u64,
+                    left: sa,
+                    right: sa,
+                })
+                .unwrap();
+            prod_b
+                .push(AudioFrame {
+                    epoch: epoch_b,
+                    source_frame: i as u64,
+                    left: sb,
+                    right: sb,
+                })
+                .unwrap();
+        }
+
+        let (ga, gb) = equal_power_crossfade(0.0);
+        let master_vol = mixer.master_vol();
+        let mut out = vec![0.0f32; 512 * 2];
+        let mut rendered = 0usize;
+        let mut max_diff_vs_a = 0.0_f32;
+        let mut max_diff_vs_b = 0.0_f32;
+        while rendered + 512 <= sr as usize {
+            cb.render(&mut out, 2, sr);
+            // After ramp completes, compare rendered output against each single deck alone
+            if rendered >= 1024 {
+                for frame in 0..512 {
+                    let i = rendered + frame;
+                    let sa =
+                        (std::f64::consts::TAU * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+                    let sb =
+                        (std::f64::consts::TAU * 880.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+                    let only_a = soft_limit(sa * ga * master_vol);
+                    let only_b = soft_limit(sb * gb * master_vol);
+                    let mixed = out[frame * 2];
+                    max_diff_vs_a = max_diff_vs_a.max((mixed - only_a).abs());
+                    max_diff_vs_b = max_diff_vs_b.max((mixed - only_b).abs());
+                }
+            }
+            rendered += 512;
+        }
+
+        let (pa_l, pa_r) = shared_a.peaks();
+        let (pb_l, pb_r) = shared_b.peaks();
+        let (pm_l, pm_r) = mixer.master_peaks();
+        let (lufs_m, _) = mixer.master_lufs();
+        assert!(pa_l > 0.2 && pa_r > 0.2, "deck_a peaks=({pa_l}, {pa_r})");
+        assert!(pb_l > 0.2 && pb_r > 0.2, "deck_b peaks=({pb_l}, {pb_r})");
+        assert!(pm_l > 0.2 && pm_r > 0.2, "master peaks=({pm_l}, {pm_r})");
+        assert!(lufs_m > -25.0, "expected momentary LUFS > -25, got {lufs_m}");
+        assert!(
+            max_diff_vs_a > 0.2 && max_diff_vs_b > 0.2,
+            "expected both decks summed simultaneously (diff_a={max_diff_vs_a}, diff_b={max_diff_vs_b})"
+        );
+    }
 }

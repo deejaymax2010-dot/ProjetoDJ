@@ -181,6 +181,7 @@ pub struct FloatingVideoPlayer {
     active_deck: Option<DeckId>,
     active_file: Option<PathBuf>,
     muted_by_deck_audio: bool,
+    desired_mute: bool,
     last_paused: Option<bool>,
     last_speed: f32,
     last_sync_at: Instant,
@@ -253,6 +254,7 @@ impl FloatingVideoPlayer {
             active_deck: None,
             active_file: None,
             muted_by_deck_audio: true,
+            desired_mute: true,
             last_paused: None,
             last_speed: 1.0,
             last_sync_at: Instant::now(),
@@ -369,6 +371,7 @@ impl FloatingVideoPlayer {
         self.active_deck = Some(deck);
         self.active_file = Some(path.to_path_buf());
         self.muted_by_deck_audio = mute_mpv_audio;
+        self.desired_mute = mute_mpv_audio;
         self.last_paused = Some(start_paused);
         self.last_speed = 1.0;
         self.last_sync_at = Instant::now();
@@ -382,6 +385,7 @@ impl FloatingVideoPlayer {
         if self.active_deck != Some(deck) || !self.is_open() {
             return;
         }
+        self.desired_mute = mute;
         let cmd = serde_json::json!({
             "command": ["set_property", "mute", mute]
         });
@@ -458,6 +462,14 @@ impl FloatingVideoPlayer {
     pub fn sync_deck(&mut self, deck: DeckId, playing: bool, pos_secs: f64, speed: f32) {
         if self.active_deck != Some(deck) || !self.is_open() {
             return;
+        }
+        if self.muted_by_deck_audio != self.desired_mute {
+            let cmd = serde_json::json!({
+                "command": ["set_property", "mute", self.desired_mute]
+            });
+            if self.send_ipc(&cmd.to_string()) {
+                self.muted_by_deck_audio = self.desired_mute;
+            }
         }
         let paused = !playing;
         if self.last_paused != Some(paused) {

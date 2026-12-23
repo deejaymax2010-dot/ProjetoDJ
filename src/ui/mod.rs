@@ -8,7 +8,7 @@ use crate::analysis::{AnalysisResult, AnalysisWorker};
 use crate::audio::AudioEngine;
 use crate::audio::deck::DeckId;
 use crate::audio::decode::{TrackAudio, decode_audio_file_cancellable};
-use crate::audio::dsp::equal_power_crossfade;
+use crate::audio::dsp::{equal_power_crossfade, lufs_gain_multiplier};
 use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
 use crate::config::{AppConfig, ShortcutAction, db_path_for};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
@@ -108,6 +108,42 @@ pub fn should_defer_video_open(
     }
 }
 
+/// Estimates a smooth visual meter level (`0.0..=1.0`) from the track's waveform peaks
+/// while a video is temporarily running in `is_video_only` fallback mode (e.g. audio offline
+/// or codec unsupported by Symphonia).
+pub fn estimate_fallback_video_level(
+    peaks: &[u8],
+    pos_secs: f64,
+    dur_secs: f64,
+    gain: f32,
+) -> f32 {
+    if peaks.is_empty()
+        || !pos_secs.is_finite()
+        || !dur_secs.is_finite()
+        || dur_secs <= 0.0
+        || !gain.is_finite()
+        || gain <= 0.0
+    {
+        return 0.0;
+    }
+    let frac = (pos_secs / dur_secs).clamp(0.0, 1.0);
+    let max_idx = peaks.len() - 1;
+    let center = ((frac * max_idx as f64).round() as usize).min(max_idx);
+    let start = center.saturating_sub(1);
+    let end = (center + 1).min(max_idx);
+    let mut sum = 0u32;
+    let mut count = 0u32;
+    for &p in &peaks[start..=end] {
+        sum += p as u32;
+        count += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    let env = (sum as f32 / count as f32) / 255.0;
+    (env * gain).clamp(0.0, 1.0)
+}
+
 pub struct RustDjApp {
     config: AppConfig,
     db: LibraryDb,
@@ -121,6 +157,12 @@ pub struct RustDjApp {
     deck_b_ui: DeckUiState,
     deck_a_is_video: bool,
     deck_b_is_video: bool,
+    was_audio_playing_a: bool,
+    was_audio_playing_b: bool,
+    fallback_peak_a: f32,
+    fallback_peak_b: f32,
+    fallback_lufs_m: f32,
+    fallback_lufs_s: f32,
     pending_autoplay_a: bool,
     pending_autoplay_b: bool,
     load_gen_a: u64,
@@ -216,6 +258,12 @@ impl RustDjApp {
             deck_b_ui,
             deck_a_is_video: false,
             deck_b_is_video: false,
+            was_audio_playing_a: false,
+            was_audio_playing_b: false,
+            fallback_peak_a: 0.0,
+            fallback_peak_b: 0.0,
+            fallback_lufs_m: -60.0,
+            fallback_lufs_s: -60.0,
             pending_autoplay_a: false,
             pending_autoplay_b: false,
             load_gen_a: 0,
@@ -637,20 +685,40 @@ impl RustDjApp {
             .ok();
     }
 
+    fn apply_lufs_gain_to_decks(&self) {
+        for (deck, ui) in [
+            (&self.audio.deck_a, &self.deck_a_ui),
+            (&self.audio.deck_b, &self.deck_b_ui),
+        ] {
+            let mult = if self.config.auto_lufs_normalize {
+                let lufs = ui.track.as_ref().and_then(|t| t.lufs_integrated);
+                lufs_gain_multiplier(lufs, self.config.lufs_target)
+            } else {
+                1.0
+            };
+            deck.shared.set_lufs_gain(mult);
+        }
+    }
+
     fn finish_deck_load(
         &mut self,
         deck: DeckId,
         track: TrackRecord,
         audio: Arc<TrackAudio>,
         autoplay: bool,
+        resume_secs: f64,
     ) {
         let out_sr = self.audio.status.sample_rate;
+        let audio_sr = audio.sample_rate;
+        let audio_total = audio.total_frames;
         let is_video = is_supported_video_ext(Path::new(&track.path));
         let ui_state = match deck {
             DeckId::A => &mut self.deck_a_ui,
             DeckId::B => &mut self.deck_b_ui,
         };
         ui_state.loading = false;
+        ui_state.is_video_only = false;
+        ui_state.video_playing = false;
         ui_state.waveform_peaks = audio.waveform_peaks.clone();
 
         if track.waveform_peaks.is_empty() {
@@ -661,15 +729,30 @@ impl RustDjApp {
                 Some(audio.duration_secs),
             );
         }
-        if track.bpm.is_none() {
+        if track.bpm.is_none() || track.lufs_integrated.is_none() {
             self.analyzer
                 .enqueue_with_audio(track.id, track.path.clone(), Arc::clone(&audio));
         }
 
         let deck_handle = self.audio.deck(deck);
         deck_handle.load_track(audio, out_sr);
+        let lufs_mult = if self.config.auto_lufs_normalize {
+            lufs_gain_multiplier(track.lufs_integrated, self.config.lufs_target)
+        } else {
+            1.0
+        };
+        deck_handle.shared.set_lufs_gain(lufs_mult);
+        if resume_secs.is_finite() && resume_secs > 0.05 {
+            let target = ((resume_secs * audio_sr as f64).round() as u64)
+                .min(audio_total.saturating_sub(1));
+            deck_handle.seek(target);
+        }
         if autoplay {
             deck_handle.play();
+        }
+        match deck {
+            DeckId::A => self.was_audio_playing_a = autoplay,
+            DeckId::B => self.was_audio_playing_b = autoplay,
         }
 
         let defer_mpv = should_defer_video_open(
@@ -678,16 +761,28 @@ impl RustDjApp {
             self.is_deck_playing(DeckId::A),
             self.is_deck_playing(DeckId::B),
         );
-        if is_video && !defer_mpv {
-            if let Err(err) = self.video_player.open_for_deck(
-                deck,
-                Path::new(&track.path),
-                true,
-                !autoplay,
-            ) {
-                self.set_banner(err, true);
+        if is_video {
+            if self.video_player.active_deck() == Some(deck) && self.video_player.is_open() {
+                // Zero-flicker handoff: mpv is already showing this deck, simply mute it now that
+                // AudioEngine is driving audio through ASIO/WASAPI + EQ + VU + LUFS.
+                self.video_player.set_deck_mute(deck, true);
+                if autoplay {
+                    let tempo = self.audio.deck(deck).shared.tempo_ratio();
+                    self.video_player
+                        .sync_deck(deck, true, resume_secs.max(0.0), tempo);
+                }
+            } else if !defer_mpv {
+                if let Err(err) = self.video_player.open_for_deck_at(
+                    deck,
+                    Path::new(&track.path),
+                    true,
+                    !autoplay,
+                    resume_secs,
+                ) {
+                    self.set_banner(err, true);
+                }
             }
-        } else if !is_video && self.video_player.active_deck() == Some(deck) {
+        } else if self.video_player.active_deck() == Some(deck) {
             self.video_player.close();
         }
     }
@@ -744,21 +839,42 @@ impl RustDjApp {
         ui_state.marked_played_this_load = false;
 
         // Instant video path (< 0.1s on reuse): open directly in borderless GPU-accelerated mpv
-        // without blocking playback on full PCM decode, while prioritizing waveform + BPM extraction
-        // on the dedicated urgent analyzer lane.
+        // immediately, and simultaneously decode audio into AudioEngine in the background (when
+        // audio device is active) for seamless zero-flicker handoff to EQ, VU, LUFS and Key Lock.
         if is_video {
-            self.audio.deck(deck).pause();
+            if self.audio.status.active
+                && let Some(pos) = self.audio_ram_cache.iter().position(|(p, _)| p == &track.path)
+            {
+                let (_, cached_audio) = self.audio_ram_cache.remove(pos);
+                self.audio_ram_cache
+                    .push((track.path.clone(), Arc::clone(&cached_audio)));
+                match deck {
+                    DeckId::A => self.pending_autoplay_a = false,
+                    DeckId::B => self.pending_autoplay_b = false,
+                }
+                self.finish_deck_load(deck, track, cached_audio, autoplay, 0.0);
+                return;
+            }
+
+            self.audio.deck(deck).unload();
+            match deck {
+                DeckId::A => {
+                    self.was_audio_playing_a = false;
+                    self.pending_autoplay_a = false;
+                }
+                DeckId::B => {
+                    self.was_audio_playing_b = false;
+                    self.pending_autoplay_b = false;
+                }
+            }
+            let ui_state = match deck {
+                DeckId::A => &mut self.deck_a_ui,
+                DeckId::B => &mut self.deck_b_ui,
+            };
             ui_state.loading = false;
             ui_state.is_video_only = true;
             ui_state.video_playing = autoplay;
-            match deck {
-                DeckId::A => self.pending_autoplay_a = false,
-                DeckId::B => self.pending_autoplay_b = false,
-            }
-            if track.waveform_peaks.is_empty() || track.bpm.is_none() {
-                self.analyzer
-                    .enqueue_urgent_front(track.id, track.path.clone(), true);
-            }
+
             if defer_mpv {
                 self.set_banner(
                     format!(
@@ -794,6 +910,16 @@ impl RustDjApp {
                     }
                 }
             }
+
+            if self.audio.status.active {
+                self.spawn_deck_decode(deck, generation, track);
+            } else if track.waveform_peaks.is_empty()
+                || track.bpm.is_none()
+                || track.lufs_integrated.is_none()
+            {
+                self.analyzer
+                    .enqueue_urgent_front(track.id, track.path.clone(), true);
+            }
             return;
         }
 
@@ -810,7 +936,7 @@ impl RustDjApp {
                 DeckId::A => self.pending_autoplay_a = false,
                 DeckId::B => self.pending_autoplay_b = false,
             }
-            self.finish_deck_load(deck, track, cached_audio, autoplay);
+            self.finish_deck_load(deck, track, cached_audio, autoplay, 0.0);
             return;
         }
 
@@ -872,7 +998,13 @@ impl RustDjApp {
                 };
                 if pending.generation == current_gen {
                     if let Some(audio) = msg.audio {
-                        self.finish_deck_load(pending.deck, pending.track, audio, pending.autoplay);
+                        self.finish_deck_load(
+                            pending.deck,
+                            pending.track,
+                            audio,
+                            pending.autoplay,
+                            0.0,
+                        );
                     } else {
                         match pending.deck {
                             DeckId::A => self.pending_autoplay_a = pending.autoplay,
@@ -913,56 +1045,98 @@ impl RustDjApp {
             match msg.audio {
                 Ok(audio) => {
                     self.cache_audio_in_ram(&msg.track.path, Arc::clone(&audio));
-                    self.finish_deck_load(msg.deck, msg.track, audio, autoplay);
+                    let (was_video_playing, resume_secs) = {
+                        let ui_state = match msg.deck {
+                            DeckId::A => &self.deck_a_ui,
+                            DeckId::B => &self.deck_b_ui,
+                        };
+                        let playing = ui_state.is_video_only && ui_state.video_playing;
+                        let pos = if ui_state.is_video_only {
+                            if self.video_player.active_deck() == Some(msg.deck) {
+                                let t = self.video_player.playback_time().0;
+                                if t > 0.0 { t } else { ui_state.video_pos_secs }
+                            } else {
+                                ui_state.video_pos_secs
+                            }
+                        } else {
+                            0.0
+                        };
+                        (playing, pos)
+                    };
+                    self.finish_deck_load(
+                        msg.deck,
+                        msg.track,
+                        audio,
+                        autoplay || was_video_playing,
+                        resume_secs,
+                    );
                 }
                 Err(err) => {
-                    let ui_state = match msg.deck {
-                        DeckId::A => &mut self.deck_a_ui,
-                        DeckId::B => &mut self.deck_b_ui,
+                    let already_video_only = {
+                        let ui_state = match msg.deck {
+                            DeckId::A => &mut self.deck_a_ui,
+                            DeckId::B => &mut self.deck_b_ui,
+                        };
+                        ui_state.loading = false;
+                        ui_state.is_video_only
                     };
-                    ui_state.loading = false;
 
                     if is_supported_video_ext(Path::new(&msg.track.path)) {
-                        let defer_mpv = should_defer_video_open(
-                            msg.deck,
-                            autoplay,
-                            self.is_deck_playing(DeckId::A),
-                            self.is_deck_playing(DeckId::B),
-                        );
-                        if defer_mpv {
-                            let ui_state = match msg.deck {
-                                DeckId::A => &mut self.deck_a_ui,
-                                DeckId::B => &mut self.deck_b_ui,
-                            };
-                            ui_state.is_video_only = true;
-                            ui_state.video_playing = false;
-                            self.set_banner(
-                                format!(
-                                    "Vídeo '{}' pronto no {} (clique em PLAY quando quiser trocar)",
-                                    msg.track.title,
-                                    msg.deck.label()
-                                ),
-                                false,
-                            );
+                        if already_video_only {
+                            // Video container codec unsupported by Symphonia: keep running silently
+                            // in mpv fallback mode without flickering or interrupting playback.
+                            if msg.track.waveform_peaks.is_empty()
+                                || msg.track.bpm.is_none()
+                                || msg.track.lufs_integrated.is_none()
+                            {
+                                self.analyzer.enqueue_urgent_front(
+                                    msg.track.id,
+                                    msg.track.path.clone(),
+                                    true,
+                                );
+                            }
                         } else {
-                            // Video container codec unsupported by Symphonia: open borderless mpv with its own audio
-                            match self.video_player.open_for_deck(
+                            let defer_mpv = should_defer_video_open(
                                 msg.deck,
-                                Path::new(&msg.track.path),
-                                false,
-                                false,
-                            ) {
-                                Ok(()) => {
-                                    self.set_banner(
-                                        format!(
-                                            "Vídeo '{}' aberto em tela limpa (mpv)",
-                                            msg.track.title
-                                        ),
-                                        false,
-                                    );
-                                }
-                                Err(verr) => {
-                                    self.set_banner(verr, true);
+                                autoplay,
+                                self.is_deck_playing(DeckId::A),
+                                self.is_deck_playing(DeckId::B),
+                            );
+                            if defer_mpv {
+                                let ui_state = match msg.deck {
+                                    DeckId::A => &mut self.deck_a_ui,
+                                    DeckId::B => &mut self.deck_b_ui,
+                                };
+                                ui_state.is_video_only = true;
+                                ui_state.video_playing = false;
+                                self.set_banner(
+                                    format!(
+                                        "Vídeo '{}' pronto no {} (clique em PLAY quando quiser trocar)",
+                                        msg.track.title,
+                                        msg.deck.label()
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                // Video container codec unsupported by Symphonia: open borderless mpv with its own audio
+                                match self.video_player.open_for_deck(
+                                    msg.deck,
+                                    Path::new(&msg.track.path),
+                                    false,
+                                    false,
+                                ) {
+                                    Ok(()) => {
+                                        self.set_banner(
+                                            format!(
+                                                "Vídeo '{}' aberto em tela limpa (mpv)",
+                                                msg.track.title
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    Err(verr) => {
+                                        self.set_banner(verr, true);
+                                    }
                                 }
                             }
                         }
@@ -1036,13 +1210,14 @@ impl RustDjApp {
             }
         }
 
-        // BPM analysis results
+        // BPM & LUFS analysis results
         let mut any_analysis = false;
         while let Ok(AnalysisResult {
             track_id,
             bpm,
             peaks,
             duration_secs,
+            lufs_integrated,
         }) = self.analyzer.result_rx.try_recv()
         {
             any_analysis = true;
@@ -1054,6 +1229,9 @@ impl RustDjApp {
                         && t.bpm_source != "manual"
                     {
                         t.bpm = Some(b);
+                    }
+                    if let Some(lufs) = lufs_integrated {
+                        t.lufs_integrated = Some(lufs);
                     }
                     if ui.waveform_peaks.is_empty() && !peaks.is_empty() {
                         ui.waveform_peaks = peaks.clone();
@@ -1069,6 +1247,7 @@ impl RustDjApp {
         }
         if any_analysis {
             self.refresh_all_views();
+            self.apply_lufs_gain_to_decks();
         }
     }
 
@@ -1918,9 +2097,14 @@ impl eframe::App for RustDjApp {
 
         self.handle_shortcuts(ctx);
         self.poll_background_events();
-        let any_deck_loading = self.deck_a_ui.loading || self.deck_b_ui.loading;
-        let any_deck_playing = self.audio.deck_a.shared.playing.load(Ordering::Relaxed)
-            || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
+        let any_deck_loading = self.deck_a_ui.loading
+            || self.deck_b_ui.loading
+            || self.load_cancel_a.is_some()
+            || self.load_cancel_b.is_some();
+        let now_playing_a = self.audio.deck_a.shared.playing.load(Ordering::Acquire);
+        let now_playing_b = self.audio.deck_b.shared.playing.load(Ordering::Acquire);
+        let any_deck_playing = now_playing_a
+            || now_playing_b
             || self.deck_a_ui.video_playing
             || self.deck_b_ui.video_playing;
         self.analyzer
@@ -1928,6 +2112,63 @@ impl eframe::App for RustDjApp {
         if let Some(msg) = self.audio.poll_recovery(&self.config.audio) {
             self.set_banner(msg, !self.audio.status.active);
         }
+
+        // Rising-edge opener for deferred video decks that already handed off audio to AudioEngine:
+        // when the user clicks PLAY on the deferred deck, open mpv muted at its current audio position.
+        for (deck, was, now, deck_is_video) in [
+            (
+                DeckId::A,
+                self.was_audio_playing_a,
+                now_playing_a,
+                self.deck_a_is_video,
+            ),
+            (
+                DeckId::B,
+                self.was_audio_playing_b,
+                now_playing_b,
+                self.deck_b_is_video,
+            ),
+        ] {
+            let (is_video_only, track_path) = match deck {
+                DeckId::A => (
+                    self.deck_a_ui.is_video_only,
+                    self.deck_a_ui.track.as_ref().map(|t| t.path.clone()),
+                ),
+                DeckId::B => (
+                    self.deck_b_ui.is_video_only,
+                    self.deck_b_ui.track.as_ref().map(|t| t.path.clone()),
+                ),
+            };
+            if !was
+                && now
+                && deck_is_video
+                && !is_video_only
+                && (!self.video_player.is_open() || self.video_player.active_deck() != Some(deck))
+                && let Some(path_str) = track_path
+            {
+                match deck {
+                    DeckId::A => self.deck_b_ui.video_playing = false,
+                    DeckId::B => self.deck_a_ui.video_playing = false,
+                }
+                let start_pos = self.audio.deck(deck).shared.position_secs();
+                if let Err(err) = self.video_player.open_for_deck_at(
+                    deck,
+                    Path::new(&path_str),
+                    true,
+                    false,
+                    start_pos,
+                ) {
+                    self.set_banner(err, true);
+                }
+            }
+        }
+        self.was_audio_playing_a = now_playing_a;
+        self.was_audio_playing_b = now_playing_b;
+
+        let xf = self.audio.mixer.crossfader();
+        let (xf_ga, xf_gb) = equal_power_crossfade(xf);
+        let master_vol_live = self.audio.mixer.master_vol();
+
         if let Some(vdeck) = self.video_player.active_deck() {
             let (vpos, vdur, veof) = self.video_player.playback_time();
             let mut persist_dur: Option<(i64, f64, Vec<u8>)> = None;
@@ -1957,7 +2198,15 @@ impl eframe::App for RustDjApp {
                 let _ = self.db.update_track_analysis(tid, None, &peaks, Some(dur));
             }
             let shared = &self.audio.deck(vdeck).shared;
-            if !is_video_only {
+            if is_video_only {
+                let xf_gain = match vdeck {
+                    DeckId::A => xf_ga,
+                    DeckId::B => xf_gb,
+                };
+                let eff_vol =
+                    shared.volume() * xf_gain * master_vol_live * shared.lufs_gain();
+                self.video_player.set_deck_volume(vdeck, eff_vol);
+            } else {
                 playing = shared.playing.load(Ordering::Acquire);
             }
             let pos = shared.position_secs();
@@ -1965,6 +2214,87 @@ impl eframe::App for RustDjApp {
             self.video_player.sync_deck(vdeck, playing, pos, tempo);
         }
         self.update_on_air_played_tracking(dt_secs);
+
+        // Compute effective VU peaks & LUFS (real AudioEngine values, with smooth waveform-envelope
+        // fallback only while a video is temporarily running in `is_video_only` mode).
+        let decay_peak = (-dt_secs / 0.16).exp();
+        let update_fb = |prev: f32, ui: &DeckUiState, ch_gain: f32| -> f32 {
+            let target = if ui.is_video_only && ui.video_playing {
+                let peaks = if !ui.waveform_peaks.is_empty() {
+                    ui.waveform_peaks.as_slice()
+                } else {
+                    ui.track
+                        .as_ref()
+                        .map(|t| t.waveform_peaks.as_slice())
+                        .unwrap_or(&[])
+                };
+                let dur = if ui.video_dur_secs > 0.0 {
+                    ui.video_dur_secs
+                } else {
+                    ui.track.as_ref().map(|t| t.duration_secs).unwrap_or(0.0)
+                };
+                estimate_fallback_video_level(peaks, ui.video_pos_secs, dur, ch_gain)
+            } else {
+                0.0
+            };
+            let next = if target > prev { target } else { prev * decay_peak };
+            if next < 1e-4 { 0.0 } else { next }
+        };
+        let gain_a_ch =
+            self.audio.deck_a.shared.volume() * self.audio.deck_a.shared.lufs_gain();
+        let gain_b_ch =
+            self.audio.deck_b.shared.volume() * self.audio.deck_b.shared.lufs_gain();
+        self.fallback_peak_a = update_fb(self.fallback_peak_a, &self.deck_a_ui, gain_a_ch);
+        self.fallback_peak_b = update_fb(self.fallback_peak_b, &self.deck_b_ui, gain_b_ch);
+
+        let fb_master =
+            ((self.fallback_peak_a * xf_ga + self.fallback_peak_b * xf_gb) * master_vol_live)
+                .clamp(0.0, 1.0);
+        let p_target = if fb_master > 0.001 {
+            (fb_master as f64) * (fb_master as f64)
+        } else {
+            0.0
+        };
+        let prev_pm = if self.fallback_lufs_m <= -59.5 {
+            0.0
+        } else {
+            10.0_f64.powf((self.fallback_lufs_m as f64 + 0.691) / 10.0)
+        };
+        let prev_ps = if self.fallback_lufs_s <= -59.5 {
+            0.0
+        } else {
+            10.0_f64.powf((self.fallback_lufs_s as f64 + 0.691) / 10.0)
+        };
+        let next_pm = prev_pm + (1.0 - (-dt_secs as f64 / 0.40).exp()) * (p_target - prev_pm);
+        let next_ps = prev_ps + (1.0 - (-dt_secs as f64 / 3.00).exp()) * (p_target - prev_ps);
+        self.fallback_lufs_m = if next_pm <= 1e-6 {
+            -60.0
+        } else {
+            (-0.691 + 10.0 * next_pm.log10()).clamp(-60.0, 0.0) as f32
+        };
+        self.fallback_lufs_s = if next_ps <= 1e-6 {
+            -60.0
+        } else {
+            (-0.691 + 10.0 * next_ps.log10()).clamp(-60.0, 0.0) as f32
+        };
+
+        let (ae_a_l, ae_a_r) = self.audio.deck_a.shared.peaks();
+        let (ae_b_l, ae_b_r) = self.audio.deck_b.shared.peaks();
+        let (ae_ml, ae_mr) = self.audio.mixer.master_peaks();
+        let (ae_lufs_m, ae_lufs_s) = self.audio.mixer.master_lufs();
+        let eff_peak_a = (
+            ae_a_l.max(self.fallback_peak_a),
+            ae_a_r.max(self.fallback_peak_a),
+        );
+        let eff_peak_b = (
+            ae_b_l.max(self.fallback_peak_b),
+            ae_b_r.max(self.fallback_peak_b),
+        );
+        let eff_master_peaks = (ae_ml.max(fb_master), ae_mr.max(fb_master));
+        let eff_master_lufs = (
+            ae_lufs_m.max(self.fallback_lufs_m),
+            ae_lufs_s.max(self.fallback_lufs_s),
+        );
 
         if self.automix.is_active() {
             let snap_a = self.deck_snapshot(DeckId::A);
@@ -2003,7 +2333,7 @@ impl eframe::App for RustDjApp {
                 let top_btn_h = scaled(26.0, font_scale);
                 let mut master_vol = self.audio.mixer.master_vol();
                 let mut cue_vol = self.audio.mixer.cue_vol();
-                let (m_peak_l, m_peak_r) = self.audio.mixer.master_peaks();
+                let (m_peak_l, m_peak_r) = eff_master_peaks;
 
                 ui.horizontal_centered(|ui| {
                     draw_pill(
@@ -2138,6 +2468,37 @@ impl eframe::App for RustDjApp {
                                 }
                             });
                         });
+
+                    // Auto-LUFS Normalize quick toggle (-14 LUFS default)
+                    let auto_lufs = self.config.auto_lufs_normalize;
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("Auto {:.0} LUFS", self.config.lufs_target))
+                                    .size(scaled(11.0, font_scale))
+                                    .strong()
+                                    .color(if auto_lufs {
+                                        DARK_TEXT_ON_ACCENT
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if auto_lufs {
+                                KEY_LOCK_GREEN
+                            } else {
+                                BG_ELEVATED
+                            })
+                            .min_size(Vec2::new(0.0, top_btn_h)),
+                        )
+                        .on_hover_text(
+                            "Normalizar automaticamente o volume das faixas para o alvo LUFS",
+                        )
+                        .clicked()
+                    {
+                        self.config.auto_lufs_normalize = !auto_lufs;
+                        let _ = self.config.save();
+                        self.apply_lufs_gain_to_decks();
+                    }
 
                     if self.automix.is_active() {
                         draw_pill(
@@ -2356,7 +2717,9 @@ impl eframe::App for RustDjApp {
                 };
 
                 let total_w = ui.available_width();
-                let mixer_w = scaled(308.0, font_scale.max(1.0)).min(370.0);
+                let mixer_w = scaled(376.0, font_scale.max(1.0))
+                    .min(440.0)
+                    .min((total_w * 0.34).max(300.0));
                 let console_h = scaled(248.0, font_scale.max(1.0));
                 let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(280.0);
 
@@ -2391,6 +2754,10 @@ impl eframe::App for RustDjApp {
                                 ui,
                                 &self.audio,
                                 &self.automix.state,
+                                eff_peak_a,
+                                eff_peak_b,
+                                eff_master_lufs,
+                                self.config.lufs_target,
                                 font_scale,
                                 console_h,
                             );
@@ -2725,6 +3092,9 @@ impl eframe::App for RustDjApp {
             self.deck_a_ui.pitch_range_pct = p;
             self.deck_b_ui.pitch_range_pct = p;
         }
+        if settings_out.lufs_config_changed {
+            self.apply_lufs_gain_to_decks();
+        }
         if settings_out.config_changed {
             let _ = self.config.save();
         }
@@ -2763,6 +3133,8 @@ impl eframe::App for RustDjApp {
                 || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
                 || self.deck_a_ui.video_playing
                 || self.deck_b_ui.video_playing
+                || self.load_cancel_a.is_some()
+                || self.load_cancel_b.is_some()
                 || awaiting_video_dur
                 || self.prefetch_in_flight.is_some()
                 || self.automix.is_active()
@@ -2868,6 +3240,24 @@ mod tests {
         // Explicit autoplay always opens mpv immediately
         assert!(!should_defer_video_open(DeckId::A, true, false, true));
         assert!(!should_defer_video_open(DeckId::B, true, true, false));
+    }
+
+    #[test]
+    fn fallback_video_level_scales_with_gain_and_handles_empty() {
+        assert_eq!(estimate_fallback_video_level(&[], 1.0, 10.0, 1.0), 0.0);
+        assert_eq!(estimate_fallback_video_level(&[200, 200], 1.0, 0.0, 1.0), 0.0);
+        assert_eq!(estimate_fallback_video_level(&[200, 200], 1.0, 10.0, 0.0), 0.0);
+        assert_eq!(estimate_fallback_video_level(&[200, 200], f64::NAN, 10.0, 1.0), 0.0);
+
+        let peaks = [0u8, 0, 255, 255, 255, 0, 0];
+        let mid_full = estimate_fallback_video_level(&peaks, 5.0, 10.0, 1.0);
+        assert!((mid_full - 1.0).abs() < 1e-4, "got {mid_full}");
+
+        let mid_half = estimate_fallback_video_level(&peaks, 5.0, 10.0, 0.5);
+        assert!((mid_half - 0.5).abs() < 1e-4, "got {mid_half}");
+
+        let start_quiet = estimate_fallback_video_level(&peaks, 0.0, 10.0, 1.0);
+        assert_eq!(start_quiet, 0.0);
     }
 }
 

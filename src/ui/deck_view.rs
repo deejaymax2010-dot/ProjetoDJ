@@ -3,8 +3,8 @@ use crate::library::db::TrackRecord;
 use crate::ui::browser_view::{DragHoverTarget, DragTrackRef, DraggedTracksPayload};
 use crate::ui::theme::{
     BG_ELEVATED, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
-    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, draw_pill, draw_waveform,
-    format_time_tenths, scaled, slider_reset_on_double_click,
+    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER, WARN_RED, draw_pill,
+    draw_waveform, format_time_tenths, scaled, slider_reset_on_double_click,
 };
 use egui::{
     Align, Button, Color32, FontId, Frame, Layout, Pos2, Rect, RichText, Sense, Stroke,
@@ -210,11 +210,34 @@ pub fn draw_deck_panel(
                     } else {
                         "Total: --:--.-".to_string()
                     };
-                    ui.label(
-                        RichText::new(total_txt)
-                            .size(scaled(11.5, font_scale))
-                            .color(TEXT_MUTED),
-                    );
+                    let track_lufs = state.track.as_ref().and_then(|t| t.lufs_integrated);
+                    let lufs_gain = shared.lufs_gain();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(
+                            RichText::new(total_txt)
+                                .size(scaled(11.5, font_scale))
+                                .color(TEXT_MUTED),
+                        );
+                        if let Some(lufs) = track_lufs {
+                            ui.label(
+                                RichText::new(format!("• {lufs:.1} LUFS"))
+                                    .size(scaled(11.0, font_scale))
+                                    .monospace()
+                                    .color(TEXT_MUTED),
+                            );
+                            if (lufs_gain - 1.0).abs() > 0.02 {
+                                let db = 20.0 * lufs_gain.log10();
+                                let db_col = if db > 0.0 { WARN_AMBER } else { KEY_LOCK_GREEN };
+                                ui.label(
+                                    RichText::new(format!("({db:+.1} dB)"))
+                                        .size(scaled(11.0, font_scale))
+                                        .monospace()
+                                        .color(db_col),
+                                );
+                            }
+                        }
+                    });
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

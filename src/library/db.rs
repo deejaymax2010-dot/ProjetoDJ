@@ -61,6 +61,7 @@ pub struct TrackRecord {
     pub last_played_at: Option<i64>,
     pub file_mtime: i64,
     pub played_in_session: bool,
+    pub lufs_integrated: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,7 +150,8 @@ impl LibraryDb {
                 waveform_peaks BLOB,
                 play_count INTEGER NOT NULL DEFAULT 0,
                 last_played_at INTEGER,
-                file_mtime INTEGER NOT NULL DEFAULT 0
+                file_mtime INTEGER NOT NULL DEFAULT 0,
+                lufs_integrated REAL
             );
 
             CREATE TABLE IF NOT EXISTS session_played (
@@ -205,6 +207,10 @@ impl LibraryDb {
             END;
             "#,
         )?;
+
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tracks ADD COLUMN lufs_integrated REAL", []);
 
         let user_version: i64 = self
             .conn
@@ -307,12 +313,23 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn update_track_lufs(&self, track_id: i64, lufs: f32) -> Result<()> {
+        if !lufs.is_finite() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE tracks SET lufs_integrated = ?1 WHERE id = ?2",
+            params![lufs as f64, track_id],
+        )?;
+        Ok(())
+    }
+
     pub fn tracks_needing_analysis(&self, limit: usize) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, path
             FROM tracks
-            WHERE bpm IS NULL OR waveform_peaks IS NULL OR length(waveform_peaks) = 0
+            WHERE bpm IS NULL OR waveform_peaks IS NULL OR length(waveform_peaks) = 0 OR lufs_integrated IS NULL
             ORDER BY id ASC
             LIMIT ?1
             "#,
@@ -330,7 +347,8 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE t.id = ?1
@@ -344,7 +362,8 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE t.path = ?1
@@ -364,7 +383,8 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE t.path = ?1
@@ -472,7 +492,8 @@ impl LibraryDb {
                 r#"
                 SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                        t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                       t.lufs_integrated
                 FROM tracks_fts
                 INNER JOIN tracks t ON t.id = tracks_fts.rowid
                 LEFT JOIN session_played sp ON sp.track_id = t.id
@@ -484,7 +505,8 @@ impl LibraryDb {
                 r#"
                 SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                        t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                       t.lufs_integrated
                 FROM tracks t
                 LEFT JOIN session_played sp ON sp.track_id = t.id
                 WHERE 1 = 1
@@ -530,6 +552,7 @@ impl LibraryDb {
 
     fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
         let peaks: Option<Vec<u8>> = row.get(9)?;
+        let lufs: Option<f64> = row.get(14)?;
         Ok(TrackRecord {
             id: row.get(0)?,
             path: row.get(1)?,
@@ -545,6 +568,7 @@ impl LibraryDb {
             last_played_at: row.get(11)?,
             file_mtime: row.get(12)?,
             played_in_session: row.get::<_, i64>(13)? != 0,
+            lufs_integrated: lufs.map(|v| v as f32),
         })
     }
 
@@ -660,7 +684,8 @@ impl LibraryDb {
             SELECT pi.id, pi.playlist_id, pi.position,
                    t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM playlist_items pi
             JOIN tracks t ON t.id = pi.track_id
             LEFT JOIN session_played sp ON sp.track_id = t.id
@@ -670,6 +695,7 @@ impl LibraryDb {
         )?;
         let rows = stmt.query_map(params![playlist_id], |row| {
             let peaks: Option<Vec<u8>> = row.get(12)?;
+            let lufs: Option<f64> = row.get(17)?;
             Ok(PlaylistEntry {
                 item_id: row.get(0)?,
                 playlist_id: row.get(1)?,
@@ -689,6 +715,7 @@ impl LibraryDb {
                     last_played_at: row.get(14)?,
                     file_mtime: row.get(15)?,
                     played_in_session: row.get::<_, i64>(16)? != 0,
+                    lufs_integrated: lufs.map(|v| v as f32),
                 },
             })
         })?;
@@ -1204,5 +1231,39 @@ mod tests {
         assert!(db.get_playlist_tracks(pl1).unwrap().is_empty());
         assert_eq!(db.get_playlist_tracks(pl2).unwrap().len(), 1);
         assert!(db.get_track(track_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_update_track_lufs_roundtrip() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let track_id = db
+            .upsert_track(&sample_track(
+                "/music/lufs_test.mp3",
+                "LUFS Test",
+                "Artist",
+                Some(120.0),
+            ))
+            .unwrap();
+        let pl_id = db.create_playlist("LUFS PL").unwrap();
+        db.add_to_playlist(pl_id, track_id).unwrap();
+
+        assert!(db.get_track(track_id).unwrap().unwrap().lufs_integrated.is_none());
+        db.update_track_lufs(track_id, -13.4).unwrap();
+        db.update_track_lufs(track_id, f32::NAN).unwrap(); // ignored
+
+        let fetched = db.get_track(track_id).unwrap().unwrap();
+        assert!(
+            (fetched.lufs_integrated.unwrap() - (-13.4)).abs() < 0.05,
+            "got {:?}",
+            fetched.lufs_integrated
+        );
+
+        let pl_entries = db.get_playlist_tracks(pl_id).unwrap();
+        assert_eq!(pl_entries.len(), 1);
+        assert!(
+            (pl_entries[0].track.lufs_integrated.unwrap() - (-13.4)).abs() < 0.05,
+            "got {:?}",
+            pl_entries[0].track.lufs_integrated
+        );
     }
 }

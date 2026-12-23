@@ -51,6 +51,7 @@ pub struct DeckShared {
     pub formant_auto: AtomicBool,
     pub cue_frame: AtomicU64,
     pub volume_bits: AtomicU32,
+    pub lufs_gain_bits: AtomicU32,
     pub eq_low_bits: AtomicU32,
     pub eq_mid_bits: AtomicU32,
     pub eq_high_bits: AtomicU32,
@@ -76,6 +77,7 @@ impl DeckShared {
             formant_auto: AtomicBool::new(true),
             cue_frame: AtomicU64::new(0),
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
+            lufs_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             eq_low_bits: AtomicU32::new(0.0_f32.to_bits()),
             eq_mid_bits: AtomicU32::new(0.0_f32.to_bits()),
             eq_high_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -129,6 +131,21 @@ impl DeckShared {
     pub fn set_volume(&self, v: f32) {
         self.volume_bits
             .store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn lufs_gain(&self) -> f32 {
+        f32::from_bits(self.lufs_gain_bits.load(Ordering::Relaxed)).clamp(0.2, 3.0)
+    }
+
+    #[inline]
+    pub fn set_lufs_gain(&self, gain: f32) {
+        let g = if gain.is_finite() {
+            gain.clamp(0.2, 3.0)
+        } else {
+            1.0
+        };
+        self.lufs_gain_bits.store(g.to_bits(), Ordering::Relaxed);
     }
 
     #[inline]

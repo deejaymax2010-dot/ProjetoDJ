@@ -184,6 +184,8 @@ pub struct FloatingVideoPlayer {
     last_paused: Option<bool>,
     last_speed: f32,
     last_sync_at: Instant,
+    last_drift_sync_at: Instant,
+    last_vol_pct: f32,
     last_ipc_retry_at: Option<Instant>,
     mpv_binary: Option<PathBuf>,
     telemetry: Arc<VideoTelemetry>,
@@ -254,6 +256,8 @@ impl FloatingVideoPlayer {
             last_paused: None,
             last_speed: 1.0,
             last_sync_at: Instant::now(),
+            last_drift_sync_at: Instant::now(),
+            last_vol_pct: 100.0,
             last_ipc_retry_at: None,
             mpv_binary,
             telemetry: Arc::new(VideoTelemetry::default()),
@@ -346,6 +350,8 @@ impl FloatingVideoPlayer {
                     .to_string(),
                 serde_json::json!({ "command": ["set_property", "mute", mute_mpv_audio] })
                     .to_string(),
+                serde_json::json!({ "command": ["set_property", "volume", 100.0_f64] })
+                    .to_string(),
                 serde_json::json!({ "command": ["set_property", "speed", 1.0_f64] }).to_string(),
                 start_cmd.to_string(),
                 serde_json::json!({ "command": ["loadfile", path_str, "replace"] }).to_string(),
@@ -366,8 +372,38 @@ impl FloatingVideoPlayer {
         self.last_paused = Some(start_paused);
         self.last_speed = 1.0;
         self.last_sync_at = Instant::now();
+        self.last_drift_sync_at = Instant::now();
+        self.last_vol_pct = 100.0;
         self.last_ipc_retry_at = None;
         Ok(())
+    }
+
+    pub fn set_deck_mute(&mut self, deck: DeckId, mute: bool) {
+        if self.active_deck != Some(deck) || !self.is_open() {
+            return;
+        }
+        let cmd = serde_json::json!({
+            "command": ["set_property", "mute", mute]
+        });
+        if self.send_ipc(&cmd.to_string()) {
+            self.muted_by_deck_audio = mute;
+        }
+    }
+
+    pub fn set_deck_volume(&mut self, deck: DeckId, vol_linear: f32) {
+        if self.active_deck != Some(deck) || self.muted_by_deck_audio || !self.is_open() {
+            return;
+        }
+        let pct = (vol_linear.clamp(0.0, 1.5) * 100.0).round();
+        if (pct - self.last_vol_pct).abs() >= 1.5 && self.last_sync_at.elapsed().as_millis() >= 40 {
+            let cmd = serde_json::json!({
+                "command": ["set_property", "volume", pct as f64]
+            });
+            if self.send_ipc(&cmd.to_string()) {
+                self.last_vol_pct = pct;
+                self.last_sync_at = Instant::now();
+            }
+        }
     }
 
     fn spawn_mpv(
@@ -451,6 +487,7 @@ impl FloatingVideoPlayer {
             if ok {
                 self.last_paused = Some(paused);
                 self.last_ipc_retry_at = None;
+                self.last_drift_sync_at = Instant::now();
             } else {
                 self.last_ipc_retry_at = Some(Instant::now());
             }
@@ -464,6 +501,17 @@ impl FloatingVideoPlayer {
             if self.send_ipc(&cmd.to_string()) {
                 self.last_speed = speed;
                 self.last_sync_at = Instant::now();
+            }
+        }
+        if self.muted_by_deck_audio
+            && playing
+            && self.last_paused == Some(false)
+            && self.last_drift_sync_at.elapsed() >= Duration::from_millis(1200)
+        {
+            let (mpv_pos, mpv_dur, _) = self.telemetry.snapshot();
+            if mpv_dur > 0.0 && (mpv_pos - pos_secs).abs() > 0.22 {
+                let _ = self.send_seek(pos_secs.max(0.0));
+                self.last_drift_sync_at = Instant::now();
             }
         }
     }

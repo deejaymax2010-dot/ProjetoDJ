@@ -2,8 +2,9 @@ use crate::audio::AudioEngine;
 use crate::audio::deck::DeckShared;
 use crate::automix::AutomixState;
 use crate::ui::theme::{
-    AUTOMIX_PURPLE, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DECK_A, DECK_B, TEXT_MUTED, draw_vu_meter,
-    scaled, slider_reset_on_double_click,
+    AUTOMIX_PURPLE, BG_INPUT, BG_PANEL, BORDER_SUBTLE, DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED,
+    WARN_AMBER, WARN_RED, draw_lufs_meter_vertical, draw_vu_meter, scaled,
+    slider_reset_on_double_click,
 };
 use egui::{Align, Button, Color32, Frame, Layout, RichText, Sense, Slider, Stroke, Ui, Vec2};
 
@@ -38,7 +39,7 @@ fn eq_slider(
                 }
             },
         );
-        ui.spacing_mut().slider_width = (ui.available_width() - 36.0).clamp(48.0, 72.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 36.0).clamp(40.0, 68.0);
         let resp = ui
             .add(
                 Slider::new(val, -24.0..=12.0)
@@ -74,12 +75,13 @@ fn draw_channel_strip(
     ui: &mut Ui,
     title: &str,
     shared: &DeckShared,
+    peaks: (f32, f32),
     accent: Color32,
     font_scale: f32,
 ) {
     let (mut low, mut mid, mut high) = shared.eq_gains();
     let mut vol = shared.volume();
-    let (peak_l, peak_r) = shared.peaks();
+    let (peak_l, peak_r) = peaks;
 
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
@@ -159,14 +161,20 @@ fn draw_channel_strip(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_mixer_panel(
     ui: &mut Ui,
     audio: &AudioEngine,
     automix_state: &AutomixState,
+    peaks_a: (f32, f32),
+    peaks_b: (f32, f32),
+    master_lufs: (f32, f32),
+    lufs_target: f32,
     font_scale: f32,
     card_height: f32,
 ) {
     let mut crossfader = audio.mixer.crossfader();
+    let (lufs_m, lufs_s) = master_lufs;
 
     Frame::new()
         .fill(BG_PANEL)
@@ -177,21 +185,94 @@ pub fn draw_mixer_panel(
             ui.set_width(ui.available_width());
             ui.set_min_height((card_height - 16.0).max(170.0));
 
-            // Dual Channel Strips A | B (compact EQ + Volume + VU)
-            ui.columns(2, |cols| {
-                draw_channel_strip(
-                    &mut cols[0],
-                    "CANAL A",
-                    &audio.deck_a.shared,
-                    DECK_A,
-                    font_scale,
+            let avail_w = ui.available_width().max(260.0);
+            let lufs_col_w = scaled(64.0, font_scale).min(avail_w * 0.25);
+            let strip_w = ((avail_w - lufs_col_w - 16.0) * 0.5).max(95.0);
+            let strip_h = scaled(166.0, font_scale);
+
+            // Dual Channel Strips A | Center LUFS | B
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(strip_w, strip_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        draw_channel_strip(
+                            ui,
+                            "CANAL A",
+                            &audio.deck_a.shared,
+                            peaks_a,
+                            DECK_A,
+                            font_scale,
+                        );
+                    },
                 );
-                draw_channel_strip(
-                    &mut cols[1],
-                    "CANAL B",
-                    &audio.deck_b.shared,
-                    DECK_B,
-                    font_scale,
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(lufs_col_w, strip_h),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        let lufs_col = if lufs_m <= -55.0 {
+                            TEXT_MUTED
+                        } else if lufs_m >= -7.0 {
+                            WARN_RED
+                        } else if lufs_m >= -11.0 {
+                            WARN_AMBER
+                        } else {
+                            KEY_LOCK_GREEN
+                        };
+                        let readout = if lufs_m <= -55.0 {
+                            "—.-".to_string()
+                        } else {
+                            format!("{lufs_m:.1}")
+                        };
+                        ui.label(
+                            RichText::new(readout)
+                                .size(scaled(14.0, font_scale))
+                                .strong()
+                                .monospace()
+                                .color(lufs_col),
+                        );
+                        ui.label(
+                            RichText::new("LUFS")
+                                .size(scaled(9.5, font_scale))
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        draw_lufs_meter_vertical(
+                            ui,
+                            lufs_m,
+                            lufs_s,
+                            lufs_target,
+                            28.0,
+                            scaled(92.0, font_scale),
+                        );
+                        let short_txt = if lufs_s <= -55.0 {
+                            format!("Alvo {lufs_target:.0}")
+                        } else {
+                            format!("3s {lufs_s:.1}")
+                        };
+                        ui.label(
+                            RichText::new(short_txt)
+                                .size(scaled(9.5, font_scale))
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(strip_w, strip_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        draw_channel_strip(
+                            ui,
+                            "CANAL B",
+                            &audio.deck_b.shared,
+                            peaks_b,
+                            DECK_B,
+                            font_scale,
+                        );
+                    },
                 );
             });
 

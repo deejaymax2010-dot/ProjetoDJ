@@ -8,7 +8,7 @@ use crate::audio::deck::{AudioFrame, DeckHandle, DeckId, DeckShared};
 use crate::audio::devices::{
     ActiveAudioStatus, AudioDeviceInfo, enumerate_audio_devices, open_output_stream,
 };
-use crate::audio::dsp::{ThreeBandEq, equal_power_crossfade, soft_limit};
+use crate::audio::dsp::{LiveLufsMeter, ThreeBandEq, equal_power_crossfade, soft_limit};
 use crate::config::{AudioConfig, ChannelRouting};
 use cpal::Stream;
 use rtrb::Consumer;
@@ -21,6 +21,8 @@ pub struct MixerShared {
     pub cue_vol_bits: AtomicU32,
     pub master_peak_l_bits: AtomicU32,
     pub master_peak_r_bits: AtomicU32,
+    pub master_lufs_momentary_bits: AtomicU32,
+    pub master_lufs_short_bits: AtomicU32,
     pub routing_mode: AtomicU8,
     pub master_ch_l: AtomicU8,
     pub master_ch_r: AtomicU8,
@@ -36,6 +38,8 @@ impl MixerShared {
             cue_vol_bits: AtomicU32::new(0.85_f32.to_bits()),
             master_peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             master_peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
+            master_lufs_momentary_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            master_lufs_short_bits: AtomicU32::new((-60.0_f32).to_bits()),
             routing_mode: AtomicU8::new(0),
             master_ch_l: AtomicU8::new(0),
             master_ch_r: AtomicU8::new(1),
@@ -117,6 +121,14 @@ impl MixerShared {
             f32::from_bits(self.master_peak_r_bits.load(Ordering::Relaxed)),
         )
     }
+
+    #[inline]
+    pub fn master_lufs(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.master_lufs_momentary_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.master_lufs_short_bits.load(Ordering::Relaxed)),
+        )
+    }
 }
 
 struct DeckAudioSlot {
@@ -154,7 +166,7 @@ impl DeckAudioSlot {
     }
 
     #[inline]
-    fn next_processed_frame(&mut self, sample_rate: u32) -> (f32, f32, bool) {
+    fn next_processed_frame(&mut self, sample_rate: u32, peak_decay: f32) -> (f32, f32, bool) {
         self.eq.set_sample_rate(sample_rate);
         let (low, mid, high) = self.shared.eq_gains();
         self.eq.set_gains(low, mid, high);
@@ -185,13 +197,19 @@ impl DeckAudioSlot {
             self.ramp = (self.ramp - step).max(0.0);
         }
 
-        let vol = self.shared.volume() * self.ramp;
+        let vol = self.shared.volume() * self.shared.lufs_gain() * self.ramp;
         let (el, er) = self.eq.process_frame(raw_l, raw_r);
         let out_l = el * vol;
         let out_r = er * vol;
 
-        self.peak_l = (self.peak_l * 0.9992).max(out_l.abs().min(1.2));
-        self.peak_r = (self.peak_r * 0.9992).max(out_r.abs().min(1.2));
+        self.peak_l = (self.peak_l * peak_decay).max(out_l.abs().min(1.2));
+        self.peak_r = (self.peak_r * peak_decay).max(out_r.abs().min(1.2));
+        if self.peak_l < 1e-6 {
+            self.peak_l = 0.0;
+        }
+        if self.peak_r < 1e-6 {
+            self.peak_r = 0.0;
+        }
 
         let pfl = self.shared.pfl_cue.load(Ordering::Relaxed);
         (out_l, out_r, pfl)
@@ -212,6 +230,7 @@ struct CallbackState {
     deck_a: DeckAudioSlot,
     deck_b: DeckAudioSlot,
     mixer: Arc<MixerShared>,
+    lufs_meter: LiveLufsMeter,
     master_peak_l: f32,
     master_peak_r: f32,
 }
@@ -221,6 +240,10 @@ impl CallbackState {
         if channels == 0 {
             return;
         }
+        let sr = sample_rate.max(32_000);
+        self.lufs_meter.set_sample_rate(sr);
+        let peak_decay = (-1.0_f32 / (0.16_f32 * sr as f32)).exp();
+
         let crossfader = self.mixer.crossfader();
         let (gain_a, gain_b) = equal_power_crossfade(crossfader);
         let master_vol = self.mixer.master_vol();
@@ -233,14 +256,22 @@ impl CallbackState {
         let c_r_ch = (self.mixer.cue_ch_r.load(Ordering::Relaxed) as usize).min(channels - 1);
 
         for frame in output.chunks_exact_mut(channels) {
-            let (al, ar, pfl_a) = self.deck_a.next_processed_frame(sample_rate);
-            let (bl, br, pfl_b) = self.deck_b.next_processed_frame(sample_rate);
+            let (al, ar, pfl_a) = self.deck_a.next_processed_frame(sr, peak_decay);
+            let (bl, br, pfl_b) = self.deck_b.next_processed_frame(sr, peak_decay);
 
             let ml = soft_limit((al * gain_a + bl * gain_b) * master_vol);
             let mr = soft_limit((ar * gain_a + br * gain_b) * master_vol);
 
-            self.master_peak_l = (self.master_peak_l * 0.9992).max(ml.abs());
-            self.master_peak_r = (self.master_peak_r * 0.9992).max(mr.abs());
+            self.lufs_meter.process_frame(ml, mr);
+
+            self.master_peak_l = (self.master_peak_l * peak_decay).max(ml.abs());
+            self.master_peak_r = (self.master_peak_r * peak_decay).max(mr.abs());
+            if self.master_peak_l < 1e-6 {
+                self.master_peak_l = 0.0;
+            }
+            if self.master_peak_r < 1e-6 {
+                self.master_peak_r = 0.0;
+            }
 
             let cl_raw = (if pfl_a { al } else { 0.0 } + if pfl_b { bl } else { 0.0 }) * cue_vol;
             let cr_raw = (if pfl_a { ar } else { 0.0 } + if pfl_b { br } else { 0.0 }) * cue_vol;
@@ -283,6 +314,12 @@ impl CallbackState {
         self.mixer
             .master_peak_r_bits
             .store(self.master_peak_r.to_bits(), Ordering::Relaxed);
+        self.mixer
+            .master_lufs_momentary_bits
+            .store(self.lufs_meter.momentary_lufs().to_bits(), Ordering::Relaxed);
+        self.mixer
+            .master_lufs_short_bits
+            .store(self.lufs_meter.short_term_lufs().to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -309,6 +346,7 @@ impl AudioEngine {
             deck_a: DeckAudioSlot::new(Arc::clone(&deck_a.shared), cons_a, initial_sr),
             deck_b: DeckAudioSlot::new(Arc::clone(&deck_b.shared), cons_b, initial_sr),
             mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(initial_sr),
             master_peak_l: 0.0,
             master_peak_r: 0.0,
         }));
@@ -394,5 +432,80 @@ impl AudioEngine {
             DeckId::A => &self.deck_a,
             DeckId::B => &self.deck_b,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtrb::RingBuffer;
+
+    #[test]
+    fn test_callback_state_updates_vu_peaks_and_live_lufs() {
+        let sr = 48_000u32;
+        let shared_a = Arc::new(DeckShared::new());
+        let shared_b = Arc::new(DeckShared::new());
+        let (mut prod_a, cons_a) = RingBuffer::<AudioFrame>::new(sr as usize + 1024);
+        let (_prod_b, cons_b) = RingBuffer::<AudioFrame>::new(1024);
+        let mixer = Arc::new(MixerShared::new(&ChannelRouting::default()));
+
+        let mut cb = CallbackState {
+            deck_a: DeckAudioSlot::new(Arc::clone(&shared_a), cons_a, sr),
+            deck_b: DeckAudioSlot::new(Arc::clone(&shared_b), cons_b, sr),
+            mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(sr),
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        };
+
+        shared_a.playing.store(true, Ordering::Release);
+        let epoch = shared_a.epoch.load(Ordering::Acquire);
+        for i in 0..sr as usize {
+            let s = (std::f64::consts::TAU * 1000.0 * i as f64 / sr as f64).sin() as f32 * 0.6;
+            prod_a
+                .push(AudioFrame {
+                    epoch,
+                    source_frame: i as u64,
+                    left: s,
+                    right: s,
+                })
+                .unwrap();
+        }
+
+        let mut out = vec![0.0f32; 512 * 2];
+        let mut rendered = 0usize;
+        while rendered < sr as usize {
+            cb.render(&mut out, 2, sr);
+            rendered += 512;
+        }
+
+        let (pa_l, pa_r) = shared_a.peaks();
+        let (pm_l, pm_r) = mixer.master_peaks();
+        let (lufs_m, _) = mixer.master_lufs();
+        assert!(pa_l > 0.2 && pa_r > 0.2, "deck_a peaks=({pa_l}, {pa_r})");
+        assert!(pm_l > 0.2 && pm_r > 0.2, "master peaks=({pm_l}, {pm_r})");
+        assert!(lufs_m > -25.0, "expected momentary LUFS > -25, got {lufs_m}");
+
+        // Pause deck A and render 4.5s of silence so both peaks and momentary LUFS decay cleanly
+        shared_a.playing.store(false, Ordering::Release);
+        for _ in 0..((sr as f64 * 4.5) as usize / 512) {
+            cb.render(&mut out, 2, sr);
+        }
+
+        let (pa_l2, pa_r2) = shared_a.peaks();
+        let (pm_l2, pm_r2) = mixer.master_peaks();
+        let (lufs_m2, _) = mixer.master_lufs();
+        assert!(
+            pa_l2 < 0.01 && pa_r2 < 0.01,
+            "expected decayed deck_a peaks, got ({pa_l2}, {pa_r2})"
+        );
+        assert!(
+            pm_l2 < 0.01 && pm_r2 < 0.01,
+            "expected decayed master peaks, got ({pm_l2}, {pm_r2})"
+        );
+        assert!(
+            lufs_m2 < -45.0,
+            "expected decayed momentary LUFS < -45, got {lufs_m2}"
+        );
     }
 }

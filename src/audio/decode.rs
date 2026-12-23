@@ -36,6 +36,7 @@ pub struct FastAnalysisData {
     pub sample_rate: u32,
     pub waveform_peaks: Vec<u8>,
     pub duration_secs: f64,
+    pub lufs_integrated: Option<f32>,
 }
 
 fn linear_resample_stereo_i16(input: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
@@ -107,8 +108,9 @@ pub fn decode_audio_file_cancellable(
     }
 
     const IN_MEMORY_READ_LIMIT: u64 = 64 * 1024 * 1024;
+    let is_video = crate::library::is_supported_video_ext(path);
     let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
-    let mss = if file_len <= IN_MEMORY_READ_LIMIT {
+    let mss = if !is_video && file_len <= IN_MEMORY_READ_LIMIT {
         let bytes =
             std::fs::read(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
         MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default())
@@ -288,8 +290,9 @@ pub fn decode_for_fast_analysis_with_pause(
     pause_flag: Option<&AtomicBool>,
 ) -> Result<FastAnalysisData> {
     const ANALYSIS_IN_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+    let is_video = crate::library::is_supported_video_ext(path);
     let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
-    let mss = if file_len <= ANALYSIS_IN_MEMORY_LIMIT {
+    let mss = if !is_video && file_len <= ANALYSIS_IN_MEMORY_LIMIT {
         let bytes =
             std::fs::read(path).with_context(|| format!("Não foi possível abrir {:?}", path))?;
         MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default())
@@ -357,6 +360,7 @@ pub fn decode_for_fast_analysis_with_pause(
     let mut chunk_count: u64 = 0;
     let mut total_frames: u64 = 0;
     let mut sample_buf: Option<SampleBuffer<i16>> = None;
+    let mut lufs_acc = crate::audio::dsp::IntegratedLufsAccumulator::new(sample_rate);
     let mut packet_idx: u32 = 0;
 
     loop {
@@ -397,6 +401,9 @@ pub fn decode_for_fast_analysis_with_pause(
         let spec = *decoded.spec();
         if spec.rate > 0 && spec.rate != sample_rate {
             sample_rate = spec.rate;
+            if total_frames == 0 {
+                lufs_acc.set_sample_rate(sample_rate);
+            }
             if mono_window.is_empty() && decim_count == 0 {
                 decim_factor = bpm_downsample_factor(sample_rate);
             }
@@ -429,6 +436,8 @@ pub fn decode_for_fast_analysis_with_pause(
             } else {
                 (samples[f * ch], samples[f * ch + 1])
             };
+
+            lufs_acc.push_i16(l, r);
 
             let peak = (l as i32).abs().max((r as i32).abs());
             if peak > chunk_max {
@@ -492,6 +501,7 @@ pub fn decode_for_fast_analysis_with_pause(
         sample_rate: analysis_sr,
         waveform_peaks,
         duration_secs,
+        lufs_integrated: lufs_acc.finish(),
     })
 }
 
@@ -615,6 +625,7 @@ mod tests {
         assert!((fast.mono_window.len() as i64 - 11_025).abs() <= 4);
         assert_eq!(ext_sr, 11_025);
         assert!((mono_ext.len() as i64 - 11_025).abs() <= 4);
+        assert!(fast.lufs_integrated.is_some());
     }
 
     #[test]

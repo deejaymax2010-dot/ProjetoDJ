@@ -1,6 +1,7 @@
 use crate::audio::decode::{
     TrackAudio, decode_for_fast_analysis_with_pause, extract_mono_window_for_bpm,
 };
+use crate::audio::dsp::compute_integrated_lufs;
 use crate::library::db::LibraryDb;
 use crate::library::is_supported_video_ext;
 use crossbeam_channel::{Receiver, unbounded};
@@ -16,6 +17,7 @@ pub struct AnalysisResult {
     pub bpm: Option<f64>,
     pub peaks: Vec<u8>,
     pub duration_secs: f64,
+    pub lufs_integrated: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +203,7 @@ impl AnalysisWorker {
                             if let Ok(Some(existing)) = db.get_track(job.track_id)
                                 && existing.bpm.is_some()
                                 && !existing.waveform_peaks.is_empty()
+                                && existing.lufs_integrated.is_some()
                             {
                                 pending_bg.fetch_sub(1, Ordering::Relaxed);
                                 continue;
@@ -210,17 +213,22 @@ impl AnalysisWorker {
                         if let Some(audio) = job.predecoded {
                             let (mono, sr) = extract_mono_window_for_bpm(&audio, 32.0);
                             let bpm = analyze_samples_bpm(&mono, sr);
+                            let lufs = compute_integrated_lufs(&audio.pcm_i16, audio.sample_rate);
                             let _ = db.update_track_analysis(
                                 job.track_id,
                                 bpm,
                                 &audio.waveform_peaks,
                                 Some(audio.duration_secs),
                             );
+                            if let Some(v) = lufs {
+                                let _ = db.update_track_lufs(job.track_id, v);
+                            }
                             let _ = tx.send(AnalysisResult {
                                 track_id: job.track_id,
                                 bpm,
                                 peaks: audio.waveform_peaks.clone(),
                                 duration_secs: audio.duration_secs,
+                                lufs_integrated: lufs,
                             });
                         } else {
                             // Batch jobs yield immediately if a deck loads OR starts playing;
@@ -248,11 +256,15 @@ impl AnalysisWorker {
                                             job.track_id
                                         );
                                     }
+                                    if let Some(v) = fast.lufs_integrated {
+                                        let _ = db.update_track_lufs(job.track_id, v);
+                                    }
                                     let _ = tx.send(AnalysisResult {
                                         track_id: job.track_id,
                                         bpm,
                                         peaks: fast.waveform_peaks,
                                         duration_secs: fast.duration_secs,
+                                        lufs_integrated: fast.lufs_integrated,
                                     });
                                 }
                                 Err(err) => {

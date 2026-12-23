@@ -41,6 +41,7 @@ pub struct SettingsOutcome {
     pub rescan_folders: bool,
     pub prune_missing_tracks: bool,
     pub clear_library_cache: bool,
+    pub lufs_config_changed: bool,
 }
 
 pub fn key_from_code(code: &str) -> Option<Key> {
@@ -954,6 +955,41 @@ impl AudioSettingsModal {
                     }
                     ui.label(
                         RichText::new(format!("{} s no ar", config.played_threshold_secs as i32))
+                            .monospace(),
+                    );
+                });
+
+                ui.separator();
+
+                if ui
+                    .checkbox(
+                        &mut config.auto_lufs_normalize,
+                        "Normalização automática de volume (Auto-LUFS)",
+                    )
+                    .changed()
+                {
+                    outcome.lufs_config_changed = true;
+                    outcome.config_changed = true;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Alvo LUFS:");
+                    ui.spacing_mut().slider_width = 140.0;
+                    let mut target = config.lufs_target.clamp(-18.0, -9.0);
+                    let resp = ui
+                        .add(
+                            Slider::new(&mut target, -18.0..=-9.0)
+                                .show_value(false)
+                                .step_by(0.5),
+                        )
+                        .on_hover_text("Duplo clique para voltar ao padrão (-14.0 LUFS)");
+                    if slider_reset_on_double_click(ui, &resp, &mut target, -14.0) {
+                        config.lufs_target = target;
+                        outcome.lufs_config_changed = true;
+                        outcome.config_changed = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.1} LUFS", config.lufs_target))
                             .monospace(),
                     );
                 });

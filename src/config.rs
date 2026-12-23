@@ -546,6 +546,10 @@ impl ShortcutAction {
     }
 }
 
+fn default_lufs_target() -> f32 {
+    -14.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub audio: AudioConfig,
@@ -567,6 +571,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_analyze_bpm: bool,
     #[serde(default)]
+    pub auto_lufs_normalize: bool,
+    #[serde(default = "default_lufs_target")]
+    pub lufs_target: f32,
+    #[serde(default)]
     pub shortcuts: ShortcutsConfig,
 }
 
@@ -584,6 +592,8 @@ impl Default for AppConfig {
             default_key_lock: true,
             start_fullscreen: false,
             auto_analyze_bpm: true,
+            auto_lufs_normalize: false,
+            lufs_target: default_lufs_target(),
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -689,6 +699,8 @@ mod tests {
         assert!(cfg.default_key_lock);
         assert!(!cfg.start_fullscreen);
         assert!(cfg.auto_analyze_bpm);
+        assert!(!cfg.auto_lufs_normalize);
+        assert!((cfg.lufs_target - (-14.0)).abs() < f32::EPSILON);
         assert_eq!(cfg.shortcuts.deck_a_play, ShortcutBinding::key("Q"));
         assert_eq!(cfg.shortcuts.focus_search, ShortcutBinding::ctrl("F"));
         assert_eq!(cfg.shortcuts.toggle_fullscreen, ShortcutBinding::key("F11"));

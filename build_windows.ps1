@@ -24,7 +24,7 @@ if (-not $env:LIBCLANG_PATH) {
 
 if (-not $env:LIBCLANG_PATH) {
     Write-Warning "LIBCLANG_PATH nao encontrado! Para compilar com ASIO, instale LLVM (winget install LLVM.LLVM)."
-    Write-Warning "Alternativa sem ASIO (apenas WASAPI): cargo build --release --no-default-features"
+    Write-Warning "Alternativa sem ASIO (apenas WASAPI): cargo build --release"
     exit 1
 }
 
@@ -74,7 +74,7 @@ if (Test-Path $exePath) {
     Write-Host "  $exePath ($sizeMB MB)" -ForegroundColor White
     Write-Host ""
     Write-Host "Para compilar uma versao sem ASIO (apenas WASAPI), use:" -ForegroundColor DarkGray
-    Write-Host "  cargo build --release --no-default-features" -ForegroundColor DarkGray
+    Write-Host "  cargo build --release" -ForegroundColor DarkGray
 } else {
     Write-Error "Build terminou mas rustdj.exe nao foi encontrado em $exePath"
     exit 1

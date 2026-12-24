@@ -2456,7 +2456,7 @@ impl eframe::App for RustDjApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("v0.4")
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                             .size(scaled(11.5, font_scale))
                             .color(TEXT_MUTED),
                     );

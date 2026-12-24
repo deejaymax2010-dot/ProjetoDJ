@@ -12,6 +12,16 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 pub const WAVEFORM_BUCKETS: usize = 400;
+/// Safe upper bound (~30 min stereo at 48 kHz ≈ 330 MiB of `i16` PCM) to prevent OOM on long mixes.
+pub const MAX_DECODED_PCM_SAMPLES: usize = 48_000 * 60 * 30 * 2;
+
+fn validate_pcm_sample_count(samples: usize) -> Result<()> {
+    anyhow::ensure!(
+        samples <= MAX_DECODED_PCM_SAMPLES,
+        "Faixa excede o limite de memória segura (máx. ~30 min em RAM)"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct TrackAudio {
@@ -240,6 +250,7 @@ fn decode_via_symphonia_cancellable(
         if frames == 0 {
             continue;
         }
+        validate_pcm_sample_count(pcm_i16.len().saturating_add(frames.saturating_mul(2)))?;
 
         let buf = sample_buf.get_or_insert_with(|| {
             SampleBuffer::<i16>::new(decoded.capacity() as u64, spec)
@@ -344,6 +355,7 @@ pub fn parse_raw_stereo_s16_pcm(
 ) -> Result<TrackAudio> {
     let usable_bytes = bytes.len() & !3usize; // multiple of 4 bytes (L: i16 + R: i16)
     anyhow::ensure!(usable_bytes >= 4, "Saída PCM vazia ou incompleta do mpv");
+    validate_pcm_sample_count(usable_bytes / 2)?;
 
     let mut pcm_i16 = Vec::with_capacity(usable_bytes / 2);
     for chunk in bytes[..usable_bytes].chunks_exact(2) {
@@ -444,6 +456,15 @@ fn decode_via_mpv_pcm(
     anyhow::ensure!(
         status.success(),
         "mpv retornou erro ao extrair áudio PCM: {status}"
+    );
+
+    let pcm_len = std::fs::metadata(&guard.0)
+        .with_context(|| format!("Falha ao inspecionar PCM temporário {:?}", guard.0))?
+        .len();
+    let max_bytes = (MAX_DECODED_PCM_SAMPLES as u64) * 2;
+    anyhow::ensure!(
+        pcm_len <= max_bytes,
+        "Faixa excede o limite de memória segura (máx. ~30 min em RAM)"
     );
 
     let bytes = std::fs::read(&guard.0)
@@ -878,5 +899,13 @@ mod tests {
         assert_eq!(parsed.waveform_peaks.len(), WAVEFORM_BUCKETS);
 
         assert!(parse_raw_stereo_s16_pcm(&[1, 2], 48_000, None).is_err());
+    }
+
+    #[test]
+    fn test_validate_pcm_sample_count_guard() {
+        assert!(validate_pcm_sample_count(MAX_DECODED_PCM_SAMPLES).is_ok());
+        let err = validate_pcm_sample_count(MAX_DECODED_PCM_SAMPLES + 2)
+            .expect_err("oversized PCM should fail");
+        assert!(err.to_string().contains("memória segura"));
     }
 }

@@ -471,7 +471,11 @@ impl AudioSettingsModal {
             }
             let asio_count = audio.cached_devices.iter().filter(|d| d.is_asio).count();
             let info = if asio_compiled_in() {
-                format!("Drivers ASIO: {asio_count}")
+                if audio.asio_scanned {
+                    format!("Drivers ASIO: {asio_count}")
+                } else {
+                    "ASIO: clique em 'Atualizar Drivers' para escanear".to_string()
+                }
             } else if cfg!(target_os = "windows") {
                 "Sem recurso ASIO".to_string()
             } else {

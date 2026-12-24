@@ -245,13 +245,18 @@ impl MonoFormantChannel {
     }
 }
 
+const CROSSFADE_SAMPLES: f32 = 512.0;
+
 /// Real-time stereo cepstral formant shifter with zero-overhead bypass when
-/// `formant_semitones` is near `0.0`.
+/// `formant_semitones` is near `0.0` and smooth dry/wet crossfading on transitions.
 pub struct StereoFormantShifter {
     fft: Fft1024,
     left: MonoFormantChannel,
     right: MonoFormantChannel,
     was_active: bool,
+    wet_mix: f32,
+    warmup_remaining: usize,
+    last_ratio: f32,
 }
 
 impl StereoFormantShifter {
@@ -261,6 +266,9 @@ impl StereoFormantShifter {
             left: MonoFormantChannel::new(),
             right: MonoFormantChannel::new(),
             was_active: false,
+            wet_mix: 0.0,
+            warmup_remaining: 0,
+            last_ratio: 1.0,
         }
     }
 
@@ -268,6 +276,9 @@ impl StereoFormantShifter {
         self.left.reset();
         self.right.reset();
         self.was_active = false;
+        self.wet_mix = 0.0;
+        self.warmup_remaining = 0;
+        self.last_ratio = 1.0;
     }
 
     pub fn process_interleaved(
@@ -276,22 +287,50 @@ impl StereoFormantShifter {
         formant_semitones: f32,
         sample_rate: u32,
     ) {
-        if formant_semitones.abs() < 0.05 {
-            if self.was_active {
-                self.reset();
-            }
+        let want_active = formant_semitones.abs() >= 0.05;
+        if !want_active && !self.was_active {
             return;
         }
 
-        self.was_active = true;
-        let ratio = 2.0_f32.powf(formant_semitones.clamp(-12.0, 12.0) / 12.0);
+        if want_active {
+            self.last_ratio = 2.0_f32.powf(formant_semitones.clamp(-12.0, 12.0) / 12.0);
+            if !self.was_active {
+                self.was_active = true;
+                self.warmup_remaining = FFT_SIZE;
+                self.wet_mix = 0.0;
+            }
+        }
+
+        let mix_step = 1.0 / CROSSFADE_SAMPLES;
         for frame in interleaved.as_chunks_mut::<2>().0 {
-            frame[0] = self
+            let dry_l = frame[0];
+            let dry_r = frame[1];
+            let wet_l = self
                 .left
-                .process_sample(frame[0], &self.fft, ratio, sample_rate);
-            frame[1] = self
+                .process_sample(dry_l, &self.fft, self.last_ratio, sample_rate);
+            let wet_r = self
                 .right
-                .process_sample(frame[1], &self.fft, ratio, sample_rate);
+                .process_sample(dry_r, &self.fft, self.last_ratio, sample_rate);
+
+            if want_active {
+                if self.warmup_remaining > 0 {
+                    self.warmup_remaining -= 1;
+                } else {
+                    self.wet_mix = (self.wet_mix + mix_step).min(1.0);
+                    let w = self.wet_mix;
+                    frame[0] = dry_l * (1.0 - w) + wet_l * w;
+                    frame[1] = dry_r * (1.0 - w) + wet_r * w;
+                }
+            } else if self.wet_mix > 0.0 {
+                self.wet_mix = (self.wet_mix - mix_step).max(0.0);
+                let w = self.wet_mix;
+                frame[0] = dry_l * (1.0 - w) + wet_l * w;
+                frame[1] = dry_r * (1.0 - w) + wet_r * w;
+            }
+        }
+
+        if !want_active && self.wet_mix <= 0.0 {
+            self.reset();
         }
     }
 }
@@ -349,5 +388,38 @@ mod tests {
         let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
         assert!(tail.iter().all(|x| x.is_finite()));
         assert!(rms > 0.05 && rms < 2.0, "Unexpected RMS: {rms}");
+    }
+
+    #[test]
+    fn test_formant_toggle_has_no_silence_drop() {
+        let mut shifter = StereoFormantShifter::new();
+        let sr = 44_100u32;
+        let block_frames = 256usize;
+        let make_block = |offset: usize| {
+            let mut buf = Vec::with_capacity(block_frames * 2);
+            for i in 0..block_frames {
+                let t = (offset + i) as f32 / sr as f32;
+                let s = 0.4 * (2.0 * PI * 440.0 * t).sin() + 0.25 * (2.0 * PI * 1200.0 * t).sin();
+                buf.push(s);
+                buf.push(s);
+            }
+            buf
+        };
+
+        let stages = [(0.0f32, 8usize), (-2.0f32, 16usize), (0.0f32, 16usize)];
+        let mut frame_offset = 0usize;
+        for (semitones, blocks) in stages {
+            for b in 0..blocks {
+                let mut buf = make_block(frame_offset);
+                frame_offset += block_frames;
+                shifter.process_interleaved(&mut buf, semitones, sr);
+                assert!(buf.iter().all(|x| x.is_finite()));
+                let rms = (buf.iter().map(|x| x * x).sum::<f32>() / buf.len() as f32).sqrt();
+                assert!(
+                    rms > 0.05,
+                    "Silence drop detected at semitones={semitones}, block={b}, rms={rms}"
+                );
+            }
+        }
     }
 }

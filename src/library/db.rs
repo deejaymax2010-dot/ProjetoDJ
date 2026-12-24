@@ -224,6 +224,53 @@ impl LibraryDb {
                 "#,
             )?;
         }
+        if user_version < 3 {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, path FROM tracks WHERE path LIKE '\\\\?\\%'")?;
+            let verbatim_rows: Vec<(i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let tx = self.conn.unchecked_transaction()?;
+            let mut changed = false;
+            for (id, path) in verbatim_rows {
+                let clean = crate::library::strip_windows_verbatim_prefix(&path);
+                if clean != path {
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM tracks WHERE path = ?1",
+                            params![&clean],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(existing_id) = exists {
+                        tx.execute(
+                            "UPDATE playlist_items SET track_id = ?1 WHERE track_id = ?2",
+                            params![existing_id, id],
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO session_played (track_id, played_at) \
+                             SELECT ?1, played_at FROM session_played WHERE track_id = ?2",
+                            params![existing_id, id],
+                        )?;
+                        tx.execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
+                    } else {
+                        tx.execute(
+                            "UPDATE tracks SET path = ?1 WHERE id = ?2",
+                            params![&clean, id],
+                        )?;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')", [])?;
+            }
+            tx.execute_batch("PRAGMA user_version = 3;")?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -247,6 +294,7 @@ impl LibraryDb {
                 END,
                 bpm_source = CASE
                     WHEN tracks.bpm IS NULL AND excluded.bpm IS NOT NULL THEN excluded.bpm_source
+                    WHEN excluded.file_mtime != tracks.file_mtime AND tracks.bpm_source IN ('failed', 'unanalyzable') THEN excluded.bpm_source
                     ELSE tracks.bpm_source
                 END,
                 file_mtime = excluded.file_mtime
@@ -295,7 +343,8 @@ impl LibraryDb {
             self.conn.execute(
                 r#"
                 UPDATE tracks
-                SET waveform_peaks = ?1,
+                SET bpm_source = CASE WHEN bpm IS NULL AND bpm_source = 'none' THEN 'unanalyzable' ELSE bpm_source END,
+                    waveform_peaks = ?1,
                     duration_secs = CASE WHEN ?2 IS NOT NULL AND ?2 > 0.0 THEN ?2 ELSE duration_secs END
                 WHERE id = ?3
                 "#,
@@ -309,6 +358,14 @@ impl LibraryDb {
         self.conn.execute(
             "UPDATE tracks SET bpm = ?1, bpm_source = ?2 WHERE id = ?3",
             params![bpm, source, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_bpm_analysis_failed(&self, track_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET bpm_source = 'failed' WHERE id = ?1 AND bpm IS NULL AND bpm_source = 'none'",
+            params![track_id],
         )?;
         Ok(())
     }
@@ -329,7 +386,18 @@ impl LibraryDb {
             r#"
             SELECT id, path
             FROM tracks
-            WHERE bpm IS NULL OR waveform_peaks IS NULL OR length(waveform_peaks) = 0 OR lufs_integrated IS NULL
+            WHERE (bpm IS NULL OR waveform_peaks IS NULL OR length(waveform_peaks) = 0 OR lufs_integrated IS NULL)
+              AND bpm_source NOT IN ('failed', 'unanalyzable')
+              AND LOWER(path) NOT LIKE '%.mp4'
+              AND LOWER(path) NOT LIKE '%.m4v'
+              AND LOWER(path) NOT LIKE '%.mkv'
+              AND LOWER(path) NOT LIKE '%.avi'
+              AND LOWER(path) NOT LIKE '%.mov'
+              AND LOWER(path) NOT LIKE '%.wmv'
+              AND LOWER(path) NOT LIKE '%.webm'
+              AND LOWER(path) NOT LIKE '%.flv'
+              AND LOWER(path) NOT LIKE '%.mpg'
+              AND LOWER(path) NOT LIKE '%.mpeg'
             ORDER BY id ASC
             LIMIT ?1
             "#,
@@ -887,7 +955,9 @@ impl LibraryDb {
                 format!("{} - {}", entry.track.artist, entry.track.title)
             };
             content.push_str(&format!("#EXTINF:{secs},{display}\n"));
-            content.push_str(&entry.track.path);
+            content.push_str(&crate::library::strip_windows_verbatim_prefix(
+                &entry.track.path,
+            ));
             content.push('\n');
         }
         fs::write(path, content)?;
@@ -921,7 +991,7 @@ impl LibraryDb {
             let canonical = resolved
                 .canonicalize()
                 .unwrap_or_else(|_| resolved.clone());
-            let path_str = canonical.to_string_lossy().to_string();
+            let path_str = crate::library::strip_windows_verbatim_prefix(&canonical.to_string_lossy());
 
             let track_id = if let Some(existing) = self.get_track_by_path(&path_str)? {
                 existing.id
@@ -1265,5 +1335,57 @@ mod tests {
             "got {:?}",
             pl_entries[0].track.lufs_integrated
         );
+    }
+
+    #[test]
+    fn test_tracks_needing_analysis_skips_videos_and_failed_tracks() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let pending_audio = db
+            .upsert_track(&sample_track("/music/good.mp3", "Good Track", "DJ", None))
+            .unwrap();
+        let _video = db
+            .upsert_track(&sample_track("/videos/clip.mp4", "Video Clip", "VJ", None))
+            .unwrap();
+        let failed = db
+            .upsert_track(&sample_track(
+                "/music/corrupt.mp3",
+                "Corrupt",
+                "DJ",
+                None,
+            ))
+            .unwrap();
+        db.mark_bpm_analysis_failed(failed).unwrap();
+
+        let unanalyzable = db
+            .upsert_track(&sample_track("/music/jingle.wav", "Jingle", "DJ", None))
+            .unwrap();
+        db.update_track_analysis(unanalyzable, None, &[1, 2, 3, 4], Some(2.0))
+            .unwrap();
+
+        let queue = db.tracks_needing_analysis(50).unwrap();
+        assert_eq!(queue, vec![(pending_audio, "/music/good.mp3".to_string())]);
+    }
+
+    #[test]
+    fn test_export_m3u8_strips_windows_verbatim_prefix() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let tid = db
+            .upsert_track(&sample_track(
+                r"\\?\C:\Musicas\set.mp3",
+                "Set Verbatim",
+                "DJ",
+                Some(128.0),
+            ))
+            .unwrap();
+        let pid = db.create_playlist("Export Win").unwrap();
+        db.add_to_playlist(pid, tid).unwrap();
+
+        let m3u_path = std::env::temp_dir().join("rustdj_test_strip_verbatim.m3u8");
+        db.export_m3u8(pid, &m3u_path).unwrap();
+        let content = fs::read_to_string(&m3u_path).unwrap();
+        let _ = fs::remove_file(&m3u_path);
+
+        assert!(content.contains(r"C:\Musicas\set.mp3"), "got:\n{content}");
+        assert!(!content.contains(r"\\?\"), "unexpected verbatim prefix:\n{content}");
     }
 }

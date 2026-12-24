@@ -61,7 +61,11 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            preferred_host: Some("ASIO".to_string()),
+            preferred_host: if cfg!(target_os = "windows") {
+                Some("WASAPI".to_string())
+            } else {
+                None
+            },
             device_id: None,
             sample_rate: 48_000,
             buffer_size: 256,
@@ -721,5 +725,11 @@ mod tests {
         let json = serde_json::to_string(&sc).unwrap();
         let parsed: ShortcutsConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, sc);
+    }
+
+    #[test]
+    fn default_audio_config_avoids_forced_asio_on_first_run() {
+        let cfg = AudioConfig::default();
+        assert_ne!(cfg.preferred_host.as_deref(), Some("ASIO"));
     }
 }

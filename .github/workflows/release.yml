@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (ex.: v0.1.0)'
+        description: 'Release tag (ex.: v0.4.2)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.4.2'
         type: string
       title:
         description: 'Release title'
         required: true
-        default: 'RustDJ v0.1.0 (Windows x64 + ASIO)'
+        default: 'RustDJ v0.4.2 (Windows x64 + ASIO)'
         type: string
       run_id:
         description: 'ID da execucao bem-sucedida do workflow Build Windows'
@@ -54,25 +54,29 @@ jobs:
           TITLE: ${{ inputs.title }}
         run: |
           set -euo pipefail
-          cat <<'EOF' > release_notes.md
-          ## RustDJ (Windows x64 + ASIO + Vídeo + Instalador)
+          SETUP_FILE="$(find dist -maxdepth 1 -type f -name 'RustDJ-Setup*.exe' | head -n 1 || true)"
+          if [ -n "$SETUP_FILE" ]; then
+            SETUP_NAME="$(basename "$SETUP_FILE")"
+          else
+            SETUP_NAME="RustDJ-Setup-${TAG}.exe"
+          fi
+          cat <<EOF > release_notes.md
+          ## RustDJ ${TAG} (Windows x64 + ASIO + Vídeo + Instalador)
 
-          Aplicativo de DJ leve em **Rust** otimizado para notebooks (Core i3 / 8 GB RAM), com suporte nativo a **ASIO** + fallback automático para a placa de som interna, vídeo em janela flutuante (**mpv**) e instalador Windows com atalho na Área de Trabalho.
+          Aplicativo de DJ leve em **Rust** otimizado para notebooks (Core i3 / 8 GB RAM), com suporte nativo a **ASIO** (seleção segura sob demanda) + **WASAPI** como padrão na placa de som interna, vídeo em janela sem borda (**mpv**) e instalador Windows com atalho na Área de Trabalho.
 
           ### Como instalar (Recomendado)
-          1. Baixe o instalador **`RustDJ-Setup-v0.4.0.exe`** em **Assets** abaixo e execute.
-          2. Ele instala o **RustDJ** + player de vídeo **`mpv`** leve (GPU), cria o **atalho na Área de Trabalho** e configura a pasta de **cache rápido** (`%LOCALAPPDATA%\RustDJ\cache`).
-          3. *(Opcional)* Se preferir a versão portátil sem instalar, baixe **`rustdj.exe`** ou **`rustdj-windows-x64-asio.zip`**.
+          1. Baixe o instalador **\`${SETUP_NAME}\`** em **Assets** abaixo e execute.
+          2. Ele instala o **RustDJ** + player de vídeo **\`mpv\`** leve (GPU), cria o **atalho na Área de Trabalho** e configura a pasta de **cache rápido** (\`%LOCALAPPDATA%\\RustDJ\\cache\`).
+          3. *(Opcional)* Se preferir a versão portátil sem instalar, baixe **\`rustdj.exe\`** ou **\`rustdj-windows-x64-asio.zip\`**.
 
-          ### Novidades desta versão
-          - **Visual VirtualDJ Preto & Cinza Neutro** limpo (sem poluição de FX/Loop), Deck A Ciano e Deck B Vermelho
-          - **Reconhecimento automático de músicas já tocadas** (`✔` verde automático ao tocar no ar — sem precisar marcar manualmente)
-          - **Botão direito em qualquer pasta** no navegador do HD para **guardar a pasta na busca e no cache**
-          - **Duplo clique inteligente** em qualquer música ou vídeo para subir automaticamente no deck livre (ou no deck que não está tocando)
-          - **Análise de BPM/waveform muito mais rápida e carregamento instantâneo** (2 threads paralelas em streaming, decodificação direta `i16`, cache SQLite WAL + cache RAM dos últimos decks)
-          - **Fallback automático para a placa interna do notebook** quando a interface/ASIO externa estiver desconectada + botão rápido *"Placa Interna (Padrão)"*
-          - **Vídeo em janela flutuante (`mpv`)** sincronizada com Play/Pause, Seek e Pitch do deck (`.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, etc.)
-          - **Instalador Windows** com atalho na Área de Trabalho e pasta de cache dedicada
+          ### Novidades e correções desta versão
+          - **Áudio & DSP corrigidos**: PFL verdadeiro (pré-fader do volume do canal), ramp suave anti-clique ao pausar, dreno completo de epochs no Seek, menor latência de resposta para Pitch/Key Lock/Tom/Formant (~42 ms), re-prefill ao ajustar controles pausado e proteção contra loop de CPU em falhas DSP
+          - **Formant Shift suave**: crossfade dry/wet sem corte de silêncio ao ativar/desativar e desativação automática do modo \`AUTO\` ao ajustar manualmente
+          - **ASIO seguro e sob demanda**: padrão inicial em WASAPI (Windows), evitando carregar DLLs COM ASIO de terceiros até o usuário clicar em *Atualizar Drivers* ou selecionar ASIO
+          - **Vídeo em tela limpa (\`mpv\`)**: janela sem borda/cabeçalho/OSD, telemetria e seek em tempo real, troca rápida via IPC e fallback \`mpv --ao=pcm\`
+          - **Busca FTS5 sem acentos & HD assíncrono**: pesquisa instantânea ignorando acentos, navegador Explorer assíncrono com monitoramento \`notify\`, limpeza de cache/faixas ausentes e normalização de caminhos Windows (sem prefixo \`\\\\?\\\`) em SQLite e \`.m3u8\`
+          - **Análise BPM/LUFS & Estabilidade**: decimação 4×, fila livre de travamento por vídeos/arquivos com falha, suporte nativo a AIFF e limite seguro de memória RAM (~30 min por deck)
           EOF
 
           ASSETS=(dist/rustdj.exe dist/rustdj-windows-x64-asio.zip)

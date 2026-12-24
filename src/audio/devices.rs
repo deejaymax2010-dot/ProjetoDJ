@@ -94,6 +94,10 @@ pub fn default_internal_audio_config(devices: &[AudioDeviceInfo]) -> AudioConfig
 }
 
 pub fn enumerate_audio_devices() -> Vec<AudioDeviceInfo> {
+    enumerate_audio_devices_safe(true)
+}
+
+pub fn enumerate_audio_devices_safe(include_asio: bool) -> Vec<AudioDeviceInfo> {
     let mut hosts = cpal::available_hosts();
     // Place ASIO first when available, then WASAPI
     hosts.sort_by_key(|h| {
@@ -110,6 +114,9 @@ pub fn enumerate_audio_devices() -> Vec<AudioDeviceInfo> {
     for host_id in hosts {
         let host_name = host_id.name().to_string();
         let is_asio = host_name.eq_ignore_ascii_case("ASIO");
+        if is_asio && !include_asio {
+            continue;
+        }
         let Ok(host) = cpal::host_from_id(host_id) else {
             continue;
         };
@@ -206,6 +213,11 @@ fn collect_candidate_devices(cfg: &AudioConfig) -> Vec<(HostId, Device, bool)> {
         }
     };
 
+    let wants_asio = cfg
+        .preferred_host
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case("ASIO"));
+
     // Build ordered preferred hosts
     let mut preferred_hosts: Vec<HostId> = Vec::new();
     if let Some(pref) = &cfg.preferred_host
@@ -216,10 +228,11 @@ fn collect_candidate_devices(cfg: &AudioConfig) -> Vec<(HostId, Device, bool)> {
     {
         preferred_hosts.push(h);
     }
-    if let Some(asio) = available
-        .iter()
-        .copied()
-        .find(|h| h.name().eq_ignore_ascii_case("ASIO"))
+    if wants_asio
+        && let Some(asio) = available
+            .iter()
+            .copied()
+            .find(|h| h.name().eq_ignore_ascii_case("ASIO"))
         && !preferred_hosts.contains(&asio)
     {
         preferred_hosts.push(asio);
@@ -229,6 +242,9 @@ fn collect_candidate_devices(cfg: &AudioConfig) -> Vec<(HostId, Device, bool)> {
     if let Some(target_id) = &cfg.device_id {
         let mut search_hosts = preferred_hosts.clone();
         for &h in &available {
+            if !wants_asio && h.name().eq_ignore_ascii_case("ASIO") {
+                continue;
+            }
             if !search_hosts.contains(&h) {
                 search_hosts.push(h);
             }
@@ -293,8 +309,11 @@ fn collect_candidate_devices(cfg: &AudioConfig) -> Vec<(HostId, Device, bool)> {
         }
     }
 
-    // Tier 4: Any remaining host/device in the system
+    // Tier 4: Any remaining host/device in the system (skipping ASIO unless explicitly requested)
     for host_id in available {
+        if !wants_asio && host_id.name().eq_ignore_ascii_case("ASIO") {
+            continue;
+        }
         let Ok(host) = cpal::host_from_id(host_id) else {
             continue;
         };

@@ -268,6 +268,9 @@ impl AnalysisWorker {
                                     });
                                 }
                                 Err(err) => {
+                                    if Path::new(&job.path).is_file() {
+                                        let _ = db.mark_bpm_analysis_failed(job.track_id);
+                                    }
                                     log::warn!(
                                         "Falha ao decodificar {:?} para BPM: {err}",
                                         job.path

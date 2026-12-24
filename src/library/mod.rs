@@ -20,16 +20,25 @@ pub enum ScanProgress {
     Finished { imported: usize, failed: usize },
 }
 
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    }
+}
+
 pub fn canonical_path_string(path: &Path) -> String {
-    path.canonicalize()
+    let raw = path
+        .canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
-        .to_string()
+        .to_string();
+    strip_windows_verbatim_prefix(&raw)
 }
 
 pub fn display_path_string(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    strip_windows_verbatim_prefix(&path.to_string_lossy())
 }
 
 pub fn is_supported_audio_ext(path: &Path) -> bool {
@@ -129,7 +138,7 @@ fn extract_metadata(path: &Path) -> (String, String, String, f64, Option<f64>) {
 
 pub fn index_single_file(db: &LibraryDb, path: &Path) -> anyhow::Result<TrackRecord> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let path_str = canonical.to_string_lossy().to_string();
+    let path_str = strip_windows_verbatim_prefix(&canonical.to_string_lossy());
 
     if let Some(existing) = db.get_track_by_path(&path_str)? {
         return Ok(existing);
@@ -216,7 +225,7 @@ pub fn scan_folders_bg(
                     }
 
                     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                    let path_str = canonical.to_string_lossy().to_string();
+                    let path_str = strip_windows_verbatim_prefix(&canonical.to_string_lossy());
 
                     let file_mtime = entry
                         .metadata()
@@ -288,21 +297,20 @@ enum WatchCmd {
     SetFolders(Vec<String>),
 }
 
-/// Resolves the canonical path string that was stored in SQLite even after the
-/// file has been deleted from disk (canonicalizes the parent directory on Windows
-/// so the `\\?\` prefix still matches).
+/// Resolves the normalized canonical path string stored in SQLite even after the
+/// file has been deleted from disk (without Windows `\\?\` verbatim prefixes).
 fn resolve_deleted_canonical_path(path: &Path) -> String {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && let Ok(canon_parent) = parent.canonicalize()
     {
-        return canon_parent.join(name).to_string_lossy().to_string();
+        return strip_windows_verbatim_prefix(&canon_parent.join(name).to_string_lossy());
     }
-    path.to_string_lossy().to_string()
+    strip_windows_verbatim_prefix(&path.to_string_lossy())
 }
 
 fn upsert_changed_file(db: &LibraryDb, path: &Path) -> anyhow::Result<Option<(i64, String, bool)>> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let path_str = canonical.to_string_lossy().to_string();
+    let path_str = strip_windows_verbatim_prefix(&canonical.to_string_lossy());
     let file_mtime = std::fs::metadata(&canonical)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -501,5 +509,26 @@ impl FolderWatcher {
 
     pub fn update_folders(&self, folders: Vec<String>) {
         let _ = self.cmd_tx.send(WatchCmd::SetFolders(folders));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_windows_verbatim_prefix() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dj\Music\song.mp3"),
+            r"C:\Users\dj\Music\song.mp3"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\set.wav"),
+            r"\\server\share\set.wav"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/home/dj/music/song.mp3"),
+            "/home/dj/music/song.mp3"
+        );
     }
 }

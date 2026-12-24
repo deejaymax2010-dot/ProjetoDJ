@@ -772,6 +772,7 @@ pub fn draw_deck_panel(
                             .on_hover_text("Baixar Formant Shift (-0.5 semitom)")
                             .clicked()
                         {
+                            formant_auto = false;
                             formant_st = ((formant_st - 0.5) * 2.0).round() / 2.0;
                             formant_st = formant_st.clamp(-6.0, 6.0);
                             deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
@@ -795,6 +796,7 @@ pub fn draw_deck_panel(
                             .on_hover_text("Duplo clique para resetar Formant Shift para 0.0st")
                             .double_clicked()
                         {
+                            formant_auto = false;
                             formant_st = 0.0;
                             deck.set_pitch_formant(pitch_st, formant_st, formant_auto);
                         }
@@ -807,6 +809,7 @@ pub fn draw_deck_panel(
                             .on_hover_text("Subir Formant Shift (+0.5 semitom)")
                             .clicked()
                         {
+                            formant_auto = false;
                             formant_st = ((formant_st + 0.5) * 2.0).round() / 2.0;
                             formant_st = formant_st.clamp(-6.0, 6.0);
                             deck.set_pitch_formant(pitch_st, formant_st, formant_auto);

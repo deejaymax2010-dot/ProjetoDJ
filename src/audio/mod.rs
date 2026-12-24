@@ -690,7 +690,7 @@ mod tests {
             .map(|i| out[i * 4 + 2].abs().max(out[i * 4 + 3].abs()))
             .fold(0.0f32, f32::max);
 
-        assert!(max_master.abs() < 1e-6, "expected silent master, got {max_master}");
+        assert!(max_master < 1e-6, "expected silent master, got {max_master}");
         assert!(max_cue > 0.1, "expected audible pre-fader cue, got {max_cue}");
     }
 

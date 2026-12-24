@@ -93,6 +93,7 @@ pub fn default_internal_audio_config(devices: &[AudioDeviceInfo]) -> AudioConfig
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn enumerate_audio_devices() -> Vec<AudioDeviceInfo> {
     enumerate_audio_devices_safe(true)
 }

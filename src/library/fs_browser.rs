@@ -206,7 +206,7 @@ pub fn read_dir_contents(
 
     // Canonicalize the parent directory ONCE instead of calling GetFinalPathNameByHandleW
     // on every single media file inside the folder.
-    let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let canonical_dir = PathBuf::from(canonical_path_string(dir));
 
     let mut subdirs = Vec::new();
     let mut files = Vec::new();

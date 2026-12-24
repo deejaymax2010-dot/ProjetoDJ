@@ -778,7 +778,7 @@ impl DeckWorker {
                 paused_stall_steps = 0;
             } else if is_playing {
                 std::thread::sleep(Duration::from_millis(1));
-            } else if self.session.is_none() || self.session.as_ref().is_some_and(|s| s.finished())
+            } else if self.session.as_ref().is_none_or(|s| s.finished())
             {
                 let Ok(cmd) = self.cmd_rx.recv() else {
                     break;

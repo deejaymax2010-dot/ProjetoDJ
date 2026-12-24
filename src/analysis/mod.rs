@@ -555,7 +555,9 @@ mod tests {
         let full = synth_kick_128(sr, 16);
         // 4x box-filter decimation: 44_100 Hz -> 11_025 Hz
         let decimated: Vec<f32> = full
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| (c[0] + c[1] + c[2] + c[3]) * 0.25)
             .collect();
         let detected =

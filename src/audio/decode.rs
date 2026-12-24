@@ -358,8 +358,8 @@ pub fn parse_raw_stereo_s16_pcm(
     validate_pcm_sample_count(usable_bytes / 2)?;
 
     let mut pcm_i16 = Vec::with_capacity(usable_bytes / 2);
-    for chunk in bytes[..usable_bytes].chunks_exact(2) {
-        pcm_i16.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    for &chunk in bytes[..usable_bytes].as_chunks::<2>().0 {
+        pcm_i16.push(i16::from_le_bytes(chunk));
     }
 
     let sr = sample_rate.clamp(32_000, 192_000);

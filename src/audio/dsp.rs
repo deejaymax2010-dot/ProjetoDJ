@@ -467,7 +467,7 @@ pub fn compute_integrated_lufs(samples_i16: &[i16], sample_rate: u32) -> Option<
     }
 
     let mut acc = IntegratedLufsAccumulator::new(sr);
-    for chunk in samples_i16.chunks_exact(2) {
+    for chunk in samples_i16.as_chunks::<2>().0 {
         acc.push_i16(chunk[0], chunk[1]);
     }
     acc.finish()

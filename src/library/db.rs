@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,6 +61,7 @@ pub struct TrackRecord {
     pub last_played_at: Option<i64>,
     pub file_mtime: i64,
     pub played_in_session: bool,
+    pub lufs_integrated: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,7 +150,8 @@ impl LibraryDb {
                 waveform_peaks BLOB,
                 play_count INTEGER NOT NULL DEFAULT 0,
                 last_played_at INTEGER,
-                file_mtime INTEGER NOT NULL DEFAULT 0
+                file_mtime INTEGER NOT NULL DEFAULT 0,
+                lufs_integrated REAL
             );
 
             CREATE TABLE IF NOT EXISTS session_played (
@@ -173,8 +176,101 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_tracks_bpm ON tracks(bpm);
             CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
             CREATE INDEX IF NOT EXISTS idx_playlist_items_pos ON playlist_items(playlist_id, position);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+                title,
+                artist,
+                album,
+                filename,
+                path,
+                content='tracks',
+                content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS tracks_fts_ai AFTER INSERT ON tracks BEGIN
+                INSERT INTO tracks_fts(rowid, title, artist, album, filename, path)
+                VALUES (new.id, new.title, new.artist, new.album, new.filename, new.path);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tracks_fts_ad AFTER DELETE ON tracks BEGIN
+                INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, filename, path)
+                VALUES ('delete', old.id, old.title, old.artist, old.album, old.filename, old.path);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tracks_fts_au
+            AFTER UPDATE OF title, artist, album, filename, path ON tracks BEGIN
+                INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, filename, path)
+                VALUES ('delete', old.id, old.title, old.artist, old.album, old.filename, old.path);
+                INSERT INTO tracks_fts(rowid, title, artist, album, filename, path)
+                VALUES (new.id, new.title, new.artist, new.album, new.filename, new.path);
+            END;
             "#,
         )?;
+
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tracks ADD COLUMN lufs_integrated REAL", []);
+
+        let user_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if user_version < 2 {
+            self.conn.execute_batch(
+                r#"
+                INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
+                PRAGMA user_version = 2;
+                "#,
+            )?;
+        }
+        if user_version < 3 {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, path FROM tracks WHERE path LIKE '\\\\?\\%'")?;
+            let verbatim_rows: Vec<(i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let tx = self.conn.unchecked_transaction()?;
+            let mut changed = false;
+            for (id, path) in verbatim_rows {
+                let clean = crate::library::strip_windows_verbatim_prefix(&path);
+                if clean != path {
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM tracks WHERE path = ?1",
+                            params![&clean],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(existing_id) = exists {
+                        tx.execute(
+                            "UPDATE playlist_items SET track_id = ?1 WHERE track_id = ?2",
+                            params![existing_id, id],
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO session_played (track_id, played_at) \
+                             SELECT ?1, played_at FROM session_played WHERE track_id = ?2",
+                            params![existing_id, id],
+                        )?;
+                        tx.execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
+                    } else {
+                        tx.execute(
+                            "UPDATE tracks SET path = ?1 WHERE id = ?2",
+                            params![&clean, id],
+                        )?;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')", [])?;
+            }
+            tx.execute_batch("PRAGMA user_version = 3;")?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -198,6 +294,7 @@ impl LibraryDb {
                 END,
                 bpm_source = CASE
                     WHEN tracks.bpm IS NULL AND excluded.bpm IS NOT NULL THEN excluded.bpm_source
+                    WHEN excluded.file_mtime != tracks.file_mtime AND tracks.bpm_source IN ('failed', 'unanalyzable') THEN excluded.bpm_source
                     ELSE tracks.bpm_source
                 END,
                 file_mtime = excluded.file_mtime
@@ -246,7 +343,8 @@ impl LibraryDb {
             self.conn.execute(
                 r#"
                 UPDATE tracks
-                SET waveform_peaks = ?1,
+                SET bpm_source = CASE WHEN bpm IS NULL AND bpm_source = 'none' THEN 'unanalyzable' ELSE bpm_source END,
+                    waveform_peaks = ?1,
                     duration_secs = CASE WHEN ?2 IS NOT NULL AND ?2 > 0.0 THEN ?2 ELSE duration_secs END
                 WHERE id = ?3
                 "#,
@@ -264,12 +362,42 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn mark_bpm_analysis_failed(&self, track_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET bpm_source = 'failed' WHERE id = ?1 AND bpm IS NULL AND bpm_source = 'none'",
+            params![track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_track_lufs(&self, track_id: i64, lufs: f32) -> Result<()> {
+        if !lufs.is_finite() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE tracks SET lufs_integrated = ?1 WHERE id = ?2",
+            params![lufs as f64, track_id],
+        )?;
+        Ok(())
+    }
+
     pub fn tracks_needing_analysis(&self, limit: usize) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, path
             FROM tracks
-            WHERE bpm IS NULL OR waveform_peaks IS NULL OR length(waveform_peaks) = 0
+            WHERE (bpm IS NULL OR waveform_peaks IS NULL OR length(waveform_peaks) = 0 OR lufs_integrated IS NULL)
+              AND bpm_source NOT IN ('failed', 'unanalyzable')
+              AND LOWER(path) NOT LIKE '%.mp4'
+              AND LOWER(path) NOT LIKE '%.m4v'
+              AND LOWER(path) NOT LIKE '%.mkv'
+              AND LOWER(path) NOT LIKE '%.avi'
+              AND LOWER(path) NOT LIKE '%.mov'
+              AND LOWER(path) NOT LIKE '%.wmv'
+              AND LOWER(path) NOT LIKE '%.webm'
+              AND LOWER(path) NOT LIKE '%.flv'
+              AND LOWER(path) NOT LIKE '%.mpg'
+              AND LOWER(path) NOT LIKE '%.mpeg'
             ORDER BY id ASC
             LIMIT ?1
             "#,
@@ -287,7 +415,8 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE t.id = ?1
@@ -301,7 +430,8 @@ impl LibraryDb {
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
             WHERE t.path = ?1
@@ -310,37 +440,147 @@ impl LibraryDb {
         Ok(stmt.query_row(params![path], Self::map_track_row).optional()?)
     }
 
-    pub fn search_tracks(&self, filter: &SearchFilter) -> Result<Vec<TrackRecord>> {
-        let mut sql = String::from(
+    /// Looks up many tracks by path using a single prepared statement, avoiding
+    /// N SQLite parse/plan cycles when opening folders with hundreds of files.
+    pub fn get_tracks_by_paths(&self, paths: &[String]) -> Result<HashMap<String, TrackRecord>> {
+        let mut map = HashMap::with_capacity(paths.len());
+        if paths.is_empty() {
+            return Ok(map);
+        }
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM tracks t
             LEFT JOIN session_played sp ON sp.track_id = t.id
-            WHERE 1 = 1
+            WHERE t.path = ?1
             "#,
-        );
-        let mut bind_values: Vec<Value> = Vec::new();
-
-        for token in filter.query.split_whitespace() {
-            let escaped = token
-                .to_lowercase()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let pattern = format!("%{escaped}%");
-            sql.push_str(
-                " AND (LOWER(t.title) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.artist) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.album) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.filename) LIKE ? ESCAPE '\\' \
-                 OR LOWER(t.path) LIKE ? ESCAPE '\\')",
-            );
-            for _ in 0..5 {
-                bind_values.push(Value::Text(pattern.clone()));
+        )?;
+        for p in paths {
+            if let Some(track) = stmt.query_row(params![p], Self::map_track_row).optional()? {
+                map.insert(p.clone(), track);
             }
         }
+        Ok(map)
+    }
+
+    /// Returns a map of indexed file paths to their last stored modification time so
+    /// background folder rescans can skip re-reading tags from unchanged files.
+    pub fn get_all_path_mtimes(&self) -> Result<HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare("SELECT path, file_mtime FROM tracks")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (p, mtime) = r?;
+            out.insert(p, mtime);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_track_by_path(&self, path: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM tracks WHERE path = ?1", params![path])?;
+        Ok(changed > 0)
+    }
+
+    /// Removes indexed tracks whose files no longer exist on disk (e.g. moved or deleted).
+    pub fn prune_missing_tracks(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT id, path FROM tracks")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        let mut missing_ids = Vec::new();
+        for r in rows {
+            let (id, path) = r?;
+            if !Path::new(&path).is_file() {
+                missing_ids.push(id);
+            }
+        }
+        drop(stmt);
+
+        if missing_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut del = tx.prepare("DELETE FROM tracks WHERE id = ?1")?;
+            for id in &missing_ids {
+                del.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(missing_ids.len())
+    }
+
+    /// Wipes all cached tracks, FTS5 search index, and session-played markers so the DJ
+    /// can cleanly re-index after moving music folders to a new location.
+    pub fn clear_library_cache(&self) -> Result<usize> {
+        let existing: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            r#"
+            DELETE FROM session_played;
+            DELETE FROM tracks;
+            INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
+            "#,
+        )?;
+        tx.commit()?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(existing.max(0) as usize)
+    }
+
+    /// Converts a free-text user search into a safe FTS5 prefix-match expression
+    /// (e.g. `"João - Música"` -> `"João"* "Música"*`). Punctuation/operators are
+    /// stripped so malformed user input never causes an FTS5 syntax error.
+    fn build_fts5_query(raw: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        for token in raw.split(|c: char| !c.is_alphanumeric()) {
+            if token.is_empty() {
+                continue;
+            }
+            parts.push(format!("\"{token}\"*"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+
+    pub fn search_tracks(&self, filter: &SearchFilter) -> Result<Vec<TrackRecord>> {
+        let fts_query = Self::build_fts5_query(&filter.query);
+        let mut bind_values: Vec<Value> = Vec::new();
+        let mut sql = if let Some(fts_q) = fts_query {
+            bind_values.push(Value::Text(fts_q));
+            String::from(
+                r#"
+                SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                       t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                       t.lufs_integrated
+                FROM tracks_fts
+                INNER JOIN tracks t ON t.id = tracks_fts.rowid
+                LEFT JOIN session_played sp ON sp.track_id = t.id
+                WHERE tracks_fts MATCH ?
+                "#,
+            )
+        } else {
+            String::from(
+                r#"
+                SELECT t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
+                       t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
+                       t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                       t.lufs_integrated
+                FROM tracks t
+                LEFT JOIN session_played sp ON sp.track_id = t.id
+                WHERE 1 = 1
+                "#,
+            )
+        };
 
         match filter.played_filter {
             PlayedFilter::All => {}
@@ -380,6 +620,7 @@ impl LibraryDb {
 
     fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
         let peaks: Option<Vec<u8>> = row.get(9)?;
+        let lufs: Option<f64> = row.get(14)?;
         Ok(TrackRecord {
             id: row.get(0)?,
             path: row.get(1)?,
@@ -395,6 +636,7 @@ impl LibraryDb {
             last_played_at: row.get(11)?,
             file_mtime: row.get(12)?,
             played_in_session: row.get::<_, i64>(13)? != 0,
+            lufs_integrated: lufs.map(|v| v as f32),
         })
     }
 
@@ -510,7 +752,8 @@ impl LibraryDb {
             SELECT pi.id, pi.playlist_id, pi.position,
                    t.id, t.path, t.filename, t.title, t.artist, t.album, t.duration_secs,
                    t.bpm, t.bpm_source, t.waveform_peaks, t.play_count, t.last_played_at,
-                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session
+                   t.file_mtime, (sp.track_id IS NOT NULL) AS played_in_session,
+                   t.lufs_integrated
             FROM playlist_items pi
             JOIN tracks t ON t.id = pi.track_id
             LEFT JOIN session_played sp ON sp.track_id = t.id
@@ -520,6 +763,7 @@ impl LibraryDb {
         )?;
         let rows = stmt.query_map(params![playlist_id], |row| {
             let peaks: Option<Vec<u8>> = row.get(12)?;
+            let lufs: Option<f64> = row.get(17)?;
             Ok(PlaylistEntry {
                 item_id: row.get(0)?,
                 playlist_id: row.get(1)?,
@@ -539,6 +783,7 @@ impl LibraryDb {
                     last_played_at: row.get(14)?,
                     file_mtime: row.get(15)?,
                     played_in_session: row.get::<_, i64>(16)? != 0,
+                    lufs_integrated: lufs.map(|v| v as f32),
                 },
             })
         })?;
@@ -560,6 +805,24 @@ impl LibraryDb {
             params![playlist_id, track_id, next_pos],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn playlist_contains_track(&self, playlist_id: i64, track_id: i64) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlist_items WHERE playlist_id = ?1 AND track_id = ?2)",
+            params![playlist_id, track_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Adds a shortcut entry referencing `track_id` in `playlist_id` only if not already present.
+    /// Returns `Ok(None)` when the shortcut already exists, never modifying the underlying track.
+    pub fn add_to_playlist_unique(&self, playlist_id: i64, track_id: i64) -> Result<Option<i64>> {
+        if self.playlist_contains_track(playlist_id, track_id)? {
+            return Ok(None);
+        }
+        Ok(Some(self.add_to_playlist(playlist_id, track_id)?))
     }
 
     pub fn remove_playlist_item(&self, item_id: i64) -> Result<()> {
@@ -692,7 +955,9 @@ impl LibraryDb {
                 format!("{} - {}", entry.track.artist, entry.track.title)
             };
             content.push_str(&format!("#EXTINF:{secs},{display}\n"));
-            content.push_str(&entry.track.path);
+            content.push_str(&crate::library::strip_windows_verbatim_prefix(
+                &entry.track.path,
+            ));
             content.push('\n');
         }
         fs::write(path, content)?;
@@ -726,7 +991,7 @@ impl LibraryDb {
             let canonical = resolved
                 .canonicalize()
                 .unwrap_or_else(|_| resolved.clone());
-            let path_str = canonical.to_string_lossy().to_string();
+            let path_str = crate::library::strip_windows_verbatim_prefix(&canonical.to_string_lossy());
 
             let track_id = if let Some(existing) = self.get_track_by_path(&path_str)? {
                 existing.id
@@ -884,5 +1149,243 @@ mod tests {
         let imported = db.get_playlist_tracks(pid2).unwrap();
         assert_eq!(imported.len(), 3);
         let _ = fs::remove_file(m3u_path);
+    }
+
+    #[test]
+    fn test_fts5_accent_insensitive_and_triggers() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let id1 = db
+            .upsert_track(&sample_track(
+                "/music/sertanejo/coracao.mp3",
+                "Coração Apaixonado",
+                "João & José",
+                Some(126.0),
+            ))
+            .unwrap();
+        let _id2 = db
+            .upsert_track(&sample_track(
+                "/music/eletronica/musica_boa.mp3",
+                "Música Eletrônica",
+                "DJ Águia",
+                Some(128.0),
+            ))
+            .unwrap();
+
+        // Diacritics removed in both directions + prefix matching
+        let res = db
+            .search_tracks(&SearchFilter {
+                query: "joao corac".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, id1);
+
+        let res2 = db
+            .search_tracks(&SearchFilter {
+                query: "musica aguia".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res2.len(), 1);
+
+        // Punctuation / FTS5 operators do not error
+        let res_punct = db
+            .search_tracks(&SearchFilter {
+                query: "NOT (\"***\")".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(res_punct.len() <= 2);
+
+        // Update trigger keeps FTS5 synchronized
+        db.upsert_track(&sample_track(
+            "/music/sertanejo/coracao.mp3",
+            "Saudade Nova",
+            "João & José",
+            Some(126.0),
+        ))
+        .unwrap();
+        let old_res = db
+            .search_tracks(&SearchFilter {
+                query: "apaixonado".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(old_res.is_empty());
+        let new_res = db
+            .search_tracks(&SearchFilter {
+                query: "saudade joao".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(new_res.len(), 1);
+        assert_eq!(new_res[0].id, id1);
+
+        // Delete trigger removes entry from FTS5
+        assert!(db.delete_track_by_path("/music/sertanejo/coracao.mp3").unwrap());
+        let after_del = db
+            .search_tracks(&SearchFilter {
+                query: "saudade".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_del.is_empty());
+    }
+
+    #[test]
+    fn test_prune_missing_and_clear_cache() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let real_file = std::env::temp_dir().join("rustdj_cache_test_real.mp3");
+        fs::write(&real_file, b"dummy").unwrap();
+        let real_path = real_file.to_string_lossy().to_string();
+
+        db.upsert_track(&sample_track(&real_path, "Faixa Existente", "DJ Real", Some(125.0)))
+            .unwrap();
+        db.upsert_track(&sample_track(
+            "/caminho/inexistente/antiga.mp3",
+            "Faixa Movida",
+            "DJ Antigo",
+            Some(128.0),
+        ))
+        .unwrap();
+
+        let pruned = db.prune_missing_tracks().unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(db.count_tracks().unwrap(), (1, 0));
+
+        let cleared = db.clear_library_cache().unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(db.count_tracks().unwrap(), (0, 0));
+        let fts_after = db
+            .search_tracks(&SearchFilter {
+                query: "existente".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(fts_after.is_empty());
+
+        let _ = fs::remove_file(real_file);
+    }
+
+    #[test]
+    fn test_playlist_shortcut_unique_and_non_destructive() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let track_id = db
+            .upsert_track(&sample_track(
+                "/music/set/faixa_atalho.mp3",
+                "Faixa Atalho",
+                "DJ Teste",
+                Some(126.0),
+            ))
+            .unwrap();
+        let pl1 = db.create_playlist("Sexta").unwrap();
+        let pl2 = db.create_playlist("Sábado").unwrap();
+
+        let item1 = db.add_to_playlist_unique(pl1, track_id).unwrap();
+        assert!(item1.is_some());
+        assert!(db.playlist_contains_track(pl1, track_id).unwrap());
+
+        // Duplicate shortcut in the same playlist is ignored
+        let dup = db.add_to_playlist_unique(pl1, track_id).unwrap();
+        assert!(dup.is_none());
+        assert_eq!(db.get_playlist_tracks(pl1).unwrap().len(), 1);
+
+        // Same track can have shortcuts in multiple playlists
+        let item2 = db.add_to_playlist_unique(pl2, track_id).unwrap();
+        assert!(item2.is_some());
+        assert_eq!(db.get_playlist_tracks(pl2).unwrap().len(), 1);
+
+        // Removing the shortcut keeps the track intact in the library
+        db.remove_playlist_item(item1.unwrap()).unwrap();
+        assert!(db.get_playlist_tracks(pl1).unwrap().is_empty());
+        assert_eq!(db.get_playlist_tracks(pl2).unwrap().len(), 1);
+        assert!(db.get_track(track_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_update_track_lufs_roundtrip() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let track_id = db
+            .upsert_track(&sample_track(
+                "/music/lufs_test.mp3",
+                "LUFS Test",
+                "Artist",
+                Some(120.0),
+            ))
+            .unwrap();
+        let pl_id = db.create_playlist("LUFS PL").unwrap();
+        db.add_to_playlist(pl_id, track_id).unwrap();
+
+        assert!(db.get_track(track_id).unwrap().unwrap().lufs_integrated.is_none());
+        db.update_track_lufs(track_id, -13.4).unwrap();
+        db.update_track_lufs(track_id, f32::NAN).unwrap(); // ignored
+
+        let fetched = db.get_track(track_id).unwrap().unwrap();
+        assert!(
+            (fetched.lufs_integrated.unwrap() - (-13.4)).abs() < 0.05,
+            "got {:?}",
+            fetched.lufs_integrated
+        );
+
+        let pl_entries = db.get_playlist_tracks(pl_id).unwrap();
+        assert_eq!(pl_entries.len(), 1);
+        assert!(
+            (pl_entries[0].track.lufs_integrated.unwrap() - (-13.4)).abs() < 0.05,
+            "got {:?}",
+            pl_entries[0].track.lufs_integrated
+        );
+    }
+
+    #[test]
+    fn test_tracks_needing_analysis_skips_videos_and_failed_tracks() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let pending_audio = db
+            .upsert_track(&sample_track("/music/good.mp3", "Good Track", "DJ", None))
+            .unwrap();
+        let _video = db
+            .upsert_track(&sample_track("/videos/clip.mp4", "Video Clip", "VJ", None))
+            .unwrap();
+        let failed = db
+            .upsert_track(&sample_track(
+                "/music/corrupt.mp3",
+                "Corrupt",
+                "DJ",
+                None,
+            ))
+            .unwrap();
+        db.mark_bpm_analysis_failed(failed).unwrap();
+
+        let unanalyzable = db
+            .upsert_track(&sample_track("/music/jingle.wav", "Jingle", "DJ", None))
+            .unwrap();
+        db.update_track_analysis(unanalyzable, None, &[1, 2, 3, 4], Some(2.0))
+            .unwrap();
+
+        let queue = db.tracks_needing_analysis(50).unwrap();
+        assert_eq!(queue, vec![(pending_audio, "/music/good.mp3".to_string())]);
+    }
+
+    #[test]
+    fn test_export_m3u8_strips_windows_verbatim_prefix() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let tid = db
+            .upsert_track(&sample_track(
+                r"\\?\C:\Musicas\set.mp3",
+                "Set Verbatim",
+                "DJ",
+                Some(128.0),
+            ))
+            .unwrap();
+        let pid = db.create_playlist("Export Win").unwrap();
+        db.add_to_playlist(pid, tid).unwrap();
+
+        let m3u_path = std::env::temp_dir().join("rustdj_test_strip_verbatim.m3u8");
+        db.export_m3u8(pid, &m3u_path).unwrap();
+        let content = fs::read_to_string(&m3u_path).unwrap();
+        let _ = fs::remove_file(&m3u_path);
+
+        assert!(content.contains(r"C:\Musicas\set.mp3"), "got:\n{content}");
+        assert!(!content.contains(r"\\?\"), "unexpected verbatim prefix:\n{content}");
     }
 }

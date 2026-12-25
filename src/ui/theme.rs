@@ -17,6 +17,7 @@ pub const DECK_B: Color32 = Color32::from_rgb(224, 59, 59);
 pub const KEY_LOCK_GREEN: Color32 = Color32::from_rgb(46, 204, 113);
 pub const AUTOMIX_PURPLE: Color32 = Color32::from_rgb(176, 102, 238);
 pub const WARN_RED: Color32 = Color32::from_rgb(235, 77, 75);
+pub const WARN_AMBER: Color32 = Color32::from_rgb(255, 195, 48);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(196, 196, 202);
@@ -127,6 +128,71 @@ pub fn draw_pill(
     });
 }
 
+#[derive(Clone, Copy, Default)]
+struct SliderDblClickState {
+    last_press_time: f64,
+    last_press_pos: Pos2,
+    reset_lock: bool,
+}
+
+/// Reliable double-click reset for `egui::Slider` widgets.
+/// `egui::Slider::show_value(false)` senses drag-only internally, so `resp.double_clicked()`
+/// never fires on the slider track; additionally, the 2nd click's press/release would pull
+/// the knob back to the cursor unless locked until pointer release.
+/// Returns `true` whenever `val` changed (either via double-click reset or normal drag).
+pub fn slider_reset_on_double_click(
+    ui: &Ui,
+    resp: &egui::Response,
+    val: &mut f32,
+    default_val: f32,
+) -> bool {
+    let (time, primary_pressed, primary_down, primary_dbl, pointer_pos) = ui.input(|i| {
+        (
+            i.time,
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+            i.pointer.interact_pos(),
+        )
+    });
+    let state_id = resp.id.with("dbl_reset");
+    let mut st = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<SliderDblClickState>(state_id).unwrap_or_default());
+    let in_rect = pointer_pos.is_some_and(|p| resp.rect.expand(4.0).contains(p));
+    let mut did_reset = false;
+
+    if st.reset_lock {
+        *val = default_val;
+        did_reset = true;
+        if !primary_down {
+            st.reset_lock = false;
+        }
+    } else if primary_pressed && in_rect {
+        if let Some(pos) = pointer_pos {
+            if st.last_press_time > 0.0
+                && (time - st.last_press_time) <= 0.42
+                && pos.distance(st.last_press_pos) <= 14.0
+            {
+                *val = default_val;
+                st.last_press_time = 0.0;
+                st.reset_lock = true;
+                did_reset = true;
+            } else {
+                st.last_press_time = time;
+                st.last_press_pos = pos;
+            }
+        }
+    } else if resp.double_clicked() || (primary_dbl && in_rect) {
+        *val = default_val;
+        st.last_press_time = 0.0;
+        did_reset = true;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
+    did_reset || resp.changed()
+}
+
 pub fn format_time(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
         return "00:00".to_string();
@@ -149,6 +215,15 @@ pub fn format_time_tenths(secs: f64) -> String {
     format!("{mins:02}:{rem:02}.{tenths}")
 }
 
+/// Maps linear peak amplitude (`0.0..=1.2`) into perceptual `0.0..=1.0` over `-42..0 dBFS`.
+pub fn peak_to_vu_norm(linear_peak: f32) -> f32 {
+    if !linear_peak.is_finite() || linear_peak <= 0.001 {
+        return 0.0;
+    }
+    let db = 20.0 * linear_peak.log10();
+    ((db + 42.0) / 42.0).clamp(0.0, 1.0)
+}
+
 pub fn draw_vu_meter(ui: &mut Ui, left: f32, right: f32, width: f32, height: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -162,7 +237,7 @@ pub fn draw_vu_meter(ui: &mut Ui, left: f32, right: f32, width: f32, height: f32
 
     let inner = rect.shrink(2.5);
     let col_w = ((inner.width() - 2.0) * 0.5).max(2.0);
-    let levels = [left.clamp(0.0, 1.0), right.clamp(0.0, 1.0)];
+    let levels = [peak_to_vu_norm(left), peak_to_vu_norm(right)];
     let segments = ((inner.height() / 5.5).floor() as usize).clamp(8, 14);
     let seg_gap = 1.5;
     let seg_h =
@@ -170,7 +245,11 @@ pub fn draw_vu_meter(ui: &mut Ui, left: f32, right: f32, width: f32, height: f32
 
     for (ch_idx, level) in levels.into_iter().enumerate() {
         let x0 = inner.min.x + ch_idx as f32 * (col_w + 2.0);
-        let lit_count = (level * segments as f32).ceil() as usize;
+        let lit_count = if level <= 0.001 {
+            0
+        } else {
+            (level * segments as f32).ceil() as usize
+        };
         for s in 0..segments {
             let y1 = inner.max.y - s as f32 * (seg_h + seg_gap);
             let y0 = (y1 - seg_h).max(inner.min.y);
@@ -181,7 +260,7 @@ pub fn draw_vu_meter(ui: &mut Ui, left: f32, right: f32, width: f32, height: f32
             } else if s >= segments - 2 {
                 WARN_RED
             } else if s >= segments - 5 {
-                Color32::from_rgb(255, 200, 48)
+                WARN_AMBER
             } else {
                 KEY_LOCK_GREEN
             };
@@ -204,7 +283,7 @@ pub fn draw_vu_meter_horizontal(ui: &mut Ui, left: f32, right: f32, width: f32, 
     let inner = rect.shrink(2.0);
     let row_gap = 1.5;
     let row_h = ((inner.height() - row_gap) * 0.5).max(2.0);
-    let levels = [left.clamp(0.0, 1.0), right.clamp(0.0, 1.0)];
+    let levels = [peak_to_vu_norm(left), peak_to_vu_norm(right)];
     let segments = 12usize;
     let seg_gap = 1.2;
     let seg_w =
@@ -213,7 +292,11 @@ pub fn draw_vu_meter_horizontal(ui: &mut Ui, left: f32, right: f32, width: f32, 
     for (ch_idx, level) in levels.into_iter().enumerate() {
         let y0 = inner.min.y + ch_idx as f32 * (row_h + row_gap);
         let y1 = (y0 + row_h).min(inner.max.y);
-        let lit_count = (level * segments as f32).ceil() as usize;
+        let lit_count = if level <= 0.001 {
+            0
+        } else {
+            (level * segments as f32).ceil() as usize
+        };
         for s in 0..segments {
             let x0 = inner.min.x + s as f32 * (seg_w + seg_gap);
             let x1 = (x0 + seg_w).min(inner.max.x);
@@ -224,13 +307,104 @@ pub fn draw_vu_meter_horizontal(ui: &mut Ui, left: f32, right: f32, width: f32, 
             } else if s >= segments - 2 {
                 WARN_RED
             } else if s >= segments - 4 {
-                Color32::from_rgb(255, 200, 48)
+                WARN_AMBER
             } else {
                 KEY_LOCK_GREEN
             };
             painter.rect_filled(seg_rect, 1.0, color);
         }
     }
+}
+
+pub fn draw_lufs_meter_vertical(
+    ui: &mut Ui,
+    momentary_lufs: f32,
+    short_term_lufs: f32,
+    target_lufs: f32,
+    width: f32,
+    height: f32,
+) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 5.0, BG_INPUT);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(3.0);
+    let min_lufs = -48.0_f32;
+    let max_lufs = 0.0_f32;
+    let norm = |v: f32| {
+        if !v.is_finite() {
+            0.0
+        } else {
+            ((v - min_lufs) / (max_lufs - min_lufs)).clamp(0.0, 1.0)
+        }
+    };
+
+    let m_level = norm(momentary_lufs);
+    let s_level = norm(short_term_lufs);
+    let target_norm = norm(target_lufs);
+
+    let col_w = ((inner.width() - 3.0) * 0.5).max(4.0);
+    let segments = ((inner.height() / 5.5).floor() as usize).clamp(10, 22);
+    let seg_gap = 1.5;
+    let seg_h =
+        ((inner.height() - (segments as f32 - 1.0) * seg_gap) / segments as f32).max(1.5);
+
+    let levels = [m_level, s_level];
+    for (ch_idx, level) in levels.into_iter().enumerate() {
+        let x0 = inner.min.x + ch_idx as f32 * (col_w + 3.0);
+        let lit = if level <= 0.001 {
+            0
+        } else {
+            (level * segments as f32).ceil() as usize
+        };
+        for s in 0..segments {
+            let y1 = inner.max.y - s as f32 * (seg_h + seg_gap);
+            let y0 = (y1 - seg_h).max(inner.min.y);
+            let seg_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + col_w, y1));
+            let frac = (s as f32 + 0.5) / segments as f32;
+            let seg_lufs = min_lufs + frac * (max_lufs - min_lufs);
+            let color = if s >= lit {
+                Color32::from_rgb(20, 24, 33)
+            } else if seg_lufs >= -6.0 {
+                WARN_RED
+            } else if seg_lufs >= -11.0 {
+                WARN_AMBER
+            } else {
+                KEY_LOCK_GREEN
+            };
+            painter.rect_filled(seg_rect, 1.5, color);
+        }
+    }
+
+    // Crisp horizontal reference marker at target LUFS (e.g. -14 LUFS)
+    let target_y = inner.max.y - target_norm * inner.height();
+    painter.line_segment(
+        [
+            Pos2::new(rect.min.x + 1.0, target_y),
+            Pos2::new(rect.max.x - 1.0, target_y),
+        ],
+        Stroke::new(1.5_f32, Color32::WHITE),
+    );
+
+    let m_txt = if momentary_lufs <= -55.0 {
+        "—.-".to_string()
+    } else {
+        format!("{momentary_lufs:.1} LUFS")
+    };
+    let s_txt = if short_term_lufs <= -55.0 {
+        "—.-".to_string()
+    } else {
+        format!("{short_term_lufs:.1} LUFS")
+    };
+    response.on_hover_text(format!(
+        "Momentâneo (400ms): {m_txt}\nCurto prazo (3s): {s_txt}\nAlvo: {target_lufs:.1} LUFS"
+    ));
 }
 
 pub fn draw_waveform(
@@ -355,4 +529,26 @@ pub fn draw_waveform(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_peak_to_vu_norm_dbfs_scale() {
+        assert_eq!(peak_to_vu_norm(0.0), 0.0);
+        assert_eq!(peak_to_vu_norm(0.0005), 0.0);
+        assert_eq!(peak_to_vu_norm(f32::NAN), 0.0);
+
+        let minus_21db = 10.0_f32.powf(-21.0 / 20.0);
+        let norm_mid = peak_to_vu_norm(minus_21db);
+        assert!(
+            (norm_mid - 0.5).abs() < 0.01,
+            "expected -21 dBFS to map near 0.5, got {norm_mid}"
+        );
+
+        assert!((peak_to_vu_norm(1.0) - 1.0).abs() < 1e-5);
+        assert!((peak_to_vu_norm(1.2) - 1.0).abs() < 1e-5);
+    }
 }

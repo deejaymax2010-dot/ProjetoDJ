@@ -6,9 +6,9 @@ pub mod formant;
 
 use crate::audio::deck::{AudioFrame, DeckHandle, DeckId, DeckShared};
 use crate::audio::devices::{
-    ActiveAudioStatus, AudioDeviceInfo, enumerate_audio_devices, open_output_stream,
+    ActiveAudioStatus, AudioDeviceInfo, enumerate_audio_devices_safe, open_output_stream,
 };
-use crate::audio::dsp::{ThreeBandEq, equal_power_crossfade, soft_limit};
+use crate::audio::dsp::{LiveLufsMeter, ThreeBandEq, equal_power_crossfade, soft_limit};
 use crate::config::{AudioConfig, ChannelRouting};
 use cpal::Stream;
 use rtrb::Consumer;
@@ -21,6 +21,8 @@ pub struct MixerShared {
     pub cue_vol_bits: AtomicU32,
     pub master_peak_l_bits: AtomicU32,
     pub master_peak_r_bits: AtomicU32,
+    pub master_lufs_momentary_bits: AtomicU32,
+    pub master_lufs_short_bits: AtomicU32,
     pub routing_mode: AtomicU8,
     pub master_ch_l: AtomicU8,
     pub master_ch_r: AtomicU8,
@@ -36,6 +38,8 @@ impl MixerShared {
             cue_vol_bits: AtomicU32::new(0.85_f32.to_bits()),
             master_peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             master_peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
+            master_lufs_momentary_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            master_lufs_short_bits: AtomicU32::new((-60.0_f32).to_bits()),
             routing_mode: AtomicU8::new(0),
             master_ch_l: AtomicU8::new(0),
             master_ch_r: AtomicU8::new(1),
@@ -117,12 +121,30 @@ impl MixerShared {
             f32::from_bits(self.master_peak_r_bits.load(Ordering::Relaxed)),
         )
     }
+
+    #[inline]
+    pub fn master_lufs(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.master_lufs_momentary_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.master_lufs_short_bits.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BlockParams {
+    current_epoch: u64,
+    is_playing: bool,
+    channel_vol: f32,
+    lufs_gain: f32,
+    pfl: bool,
 }
 
 struct DeckAudioSlot {
     shared: Arc<DeckShared>,
     cons: Consumer<AudioFrame>,
     eq: ThreeBandEq,
+    last_epoch: u64,
     ramp: f32,
     peak_l: f32,
     peak_r: f32,
@@ -130,10 +152,12 @@ struct DeckAudioSlot {
 
 impl DeckAudioSlot {
     fn new(shared: Arc<DeckShared>, cons: Consumer<AudioFrame>, sample_rate: u32) -> Self {
+        let last_epoch = shared.epoch.load(Ordering::Acquire);
         Self {
             shared,
             cons,
             eq: ThreeBandEq::new(sample_rate),
+            last_epoch,
             ramp: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
@@ -142,7 +166,7 @@ impl DeckAudioSlot {
 
     #[inline]
     fn drain_stale_epochs(&mut self, current_epoch: u64) {
-        for _ in 0..4096 {
+        for _ in 0..16_384 {
             let Ok(front) = self.cons.peek() else {
                 break;
             };
@@ -154,30 +178,47 @@ impl DeckAudioSlot {
     }
 
     #[inline]
-    fn next_processed_frame(&mut self, sample_rate: u32) -> (f32, f32, bool) {
+    fn prepare_block(&mut self, sample_rate: u32) -> BlockParams {
         self.eq.set_sample_rate(sample_rate);
         let (low, mid, high) = self.shared.eq_gains();
         self.eq.set_gains(low, mid, high);
 
         let current_epoch = self.shared.epoch.load(Ordering::Acquire);
+        let is_playing = self.shared.playing.load(Ordering::Acquire);
+        if current_epoch != self.last_epoch {
+            self.last_epoch = current_epoch;
+            self.ramp = 0.0;
+        }
         self.drain_stale_epochs(current_epoch);
 
-        let is_playing = self.shared.playing.load(Ordering::Acquire);
+        BlockParams {
+            current_epoch,
+            is_playing,
+            channel_vol: self.shared.volume(),
+            lufs_gain: self.shared.lufs_gain(),
+            pfl: self.shared.pfl_cue.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn next_processed_frame(&mut self, params: &BlockParams, peak_decay: f32) -> (f32, f32, f32, f32) {
         let mut raw_l = 0.0f32;
         let mut raw_r = 0.0f32;
 
-        if is_playing
+        if (params.is_playing || self.ramp > 0.0)
             && let Ok(frame) = self.cons.pop()
-            && frame.epoch == current_epoch
+            && frame.epoch == params.current_epoch
         {
             raw_l = frame.left;
             raw_r = frame.right;
-            self.shared
-                .position_frames
-                .store(frame.source_frame, Ordering::Relaxed);
+            if params.is_playing {
+                self.shared
+                    .position_frames
+                    .store(frame.source_frame, Ordering::Relaxed);
+            }
         }
 
-        let target_ramp = if is_playing { 1.0 } else { 0.0 };
+        let target_ramp = if params.is_playing { 1.0 } else { 0.0 };
         let step = 1.0 / 128.0;
         if self.ramp < target_ramp {
             self.ramp = (self.ramp + step).min(1.0);
@@ -185,16 +226,23 @@ impl DeckAudioSlot {
             self.ramp = (self.ramp - step).max(0.0);
         }
 
-        let vol = self.shared.volume() * self.ramp;
         let (el, er) = self.eq.process_frame(raw_l, raw_r);
-        let out_l = el * vol;
-        let out_r = er * vol;
+        let pre_fader = params.lufs_gain * self.ramp;
+        let pfl_l = el * pre_fader;
+        let pfl_r = er * pre_fader;
+        let out_l = pfl_l * params.channel_vol;
+        let out_r = pfl_r * params.channel_vol;
 
-        self.peak_l = (self.peak_l * 0.9992).max(out_l.abs().min(1.2));
-        self.peak_r = (self.peak_r * 0.9992).max(out_r.abs().min(1.2));
+        self.peak_l = (self.peak_l * peak_decay).max(out_l.abs().min(1.2));
+        self.peak_r = (self.peak_r * peak_decay).max(out_r.abs().min(1.2));
+        if self.peak_l < 1e-6 {
+            self.peak_l = 0.0;
+        }
+        if self.peak_r < 1e-6 {
+            self.peak_r = 0.0;
+        }
 
-        let pfl = self.shared.pfl_cue.load(Ordering::Relaxed);
-        (out_l, out_r, pfl)
+        (out_l, out_r, pfl_l, pfl_r)
     }
 
     #[inline]
@@ -212,6 +260,7 @@ struct CallbackState {
     deck_a: DeckAudioSlot,
     deck_b: DeckAudioSlot,
     mixer: Arc<MixerShared>,
+    lufs_meter: LiveLufsMeter,
     master_peak_l: f32,
     master_peak_r: f32,
 }
@@ -221,6 +270,10 @@ impl CallbackState {
         if channels == 0 {
             return;
         }
+        let sr = sample_rate.max(32_000);
+        self.lufs_meter.set_sample_rate(sr);
+        let peak_decay = (-1.0_f32 / (0.16_f32 * sr as f32)).exp();
+
         let crossfader = self.mixer.crossfader();
         let (gain_a, gain_b) = equal_power_crossfade(crossfader);
         let master_vol = self.mixer.master_vol();
@@ -232,18 +285,33 @@ impl CallbackState {
         let c_l_ch = (self.mixer.cue_ch_l.load(Ordering::Relaxed) as usize).min(channels - 1);
         let c_r_ch = (self.mixer.cue_ch_r.load(Ordering::Relaxed) as usize).min(channels - 1);
 
+        let params_a = self.deck_a.prepare_block(sr);
+        let params_b = self.deck_b.prepare_block(sr);
+
         for frame in output.chunks_exact_mut(channels) {
-            let (al, ar, pfl_a) = self.deck_a.next_processed_frame(sample_rate);
-            let (bl, br, pfl_b) = self.deck_b.next_processed_frame(sample_rate);
+            let (al, ar, pfl_al, pfl_ar) = self.deck_a.next_processed_frame(&params_a, peak_decay);
+            let (bl, br, pfl_bl, pfl_br) = self.deck_b.next_processed_frame(&params_b, peak_decay);
 
             let ml = soft_limit((al * gain_a + bl * gain_b) * master_vol);
             let mr = soft_limit((ar * gain_a + br * gain_b) * master_vol);
 
-            self.master_peak_l = (self.master_peak_l * 0.9992).max(ml.abs());
-            self.master_peak_r = (self.master_peak_r * 0.9992).max(mr.abs());
+            self.lufs_meter.process_frame(ml, mr);
 
-            let cl_raw = (if pfl_a { al } else { 0.0 } + if pfl_b { bl } else { 0.0 }) * cue_vol;
-            let cr_raw = (if pfl_a { ar } else { 0.0 } + if pfl_b { br } else { 0.0 }) * cue_vol;
+            self.master_peak_l = (self.master_peak_l * peak_decay).max(ml.abs());
+            self.master_peak_r = (self.master_peak_r * peak_decay).max(mr.abs());
+            if self.master_peak_l < 1e-6 {
+                self.master_peak_l = 0.0;
+            }
+            if self.master_peak_r < 1e-6 {
+                self.master_peak_r = 0.0;
+            }
+
+            let cl_raw = (if params_a.pfl { pfl_al } else { 0.0 }
+                + if params_b.pfl { pfl_bl } else { 0.0 })
+                * cue_vol;
+            let cr_raw = (if params_a.pfl { pfl_ar } else { 0.0 }
+                + if params_b.pfl { pfl_br } else { 0.0 })
+                * cue_vol;
             let cl = soft_limit(cl_raw);
             let cr = soft_limit(cr_raw);
 
@@ -283,6 +351,12 @@ impl CallbackState {
         self.mixer
             .master_peak_r_bits
             .store(self.master_peak_r.to_bits(), Ordering::Relaxed);
+        self.mixer
+            .master_lufs_momentary_bits
+            .store(self.lufs_meter.momentary_lufs().to_bits(), Ordering::Relaxed);
+        self.mixer
+            .master_lufs_short_bits
+            .store(self.lufs_meter.short_term_lufs().to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -295,11 +369,16 @@ pub struct AudioEngine {
     stream: Option<Stream>,
     pub status: ActiveAudioStatus,
     pub cached_devices: Vec<AudioDeviceInfo>,
+    pub asio_scanned: bool,
 }
 
 impl AudioEngine {
     pub fn start(cfg: &AudioConfig) -> Self {
-        let cached_devices = enumerate_audio_devices();
+        let wants_asio = cfg
+            .preferred_host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case("ASIO"));
+        let cached_devices = enumerate_audio_devices_safe(wants_asio);
         let initial_sr = cfg.sample_rate.clamp(32_000, 192_000);
         let (deck_a, cons_a) = DeckHandle::spawn(DeckId::A, initial_sr);
         let (deck_b, cons_b) = DeckHandle::spawn(DeckId::B, initial_sr);
@@ -309,6 +388,7 @@ impl AudioEngine {
             deck_a: DeckAudioSlot::new(Arc::clone(&deck_a.shared), cons_a, initial_sr),
             deck_b: DeckAudioSlot::new(Arc::clone(&deck_b.shared), cons_b, initial_sr),
             mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(initial_sr),
             master_peak_l: 0.0,
             master_peak_r: 0.0,
         }));
@@ -322,6 +402,7 @@ impl AudioEngine {
             stream: None,
             status: ActiveAudioStatus::default(),
             cached_devices,
+            asio_scanned: wants_asio,
         };
         engine.reconfigure(cfg);
         engine
@@ -333,7 +414,8 @@ impl AudioEngine {
             // ASIO only permits one loaded driver at a time globally; release before scanning all drivers
             self.stream = None;
         }
-        self.cached_devices = enumerate_audio_devices();
+        self.cached_devices = enumerate_audio_devices_safe(true);
+        self.asio_scanned = true;
         if was_asio || !self.status.active || self.status.fallback_used {
             self.reconfigure(cfg);
         }
@@ -377,7 +459,12 @@ impl AudioEngine {
             return None;
         }
         self.stream = None;
-        self.cached_devices = enumerate_audio_devices();
+        let wants_asio = cfg
+            .preferred_host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case("ASIO"));
+        self.cached_devices = enumerate_audio_devices_safe(wants_asio);
+        self.asio_scanned = wants_asio;
         self.reconfigure(cfg);
         if self.status.active {
             Some(format!(
@@ -394,5 +481,327 @@ impl AudioEngine {
             DeckId::A => &self.deck_a,
             DeckId::B => &self.deck_b,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtrb::RingBuffer;
+
+    #[test]
+    fn test_callback_state_updates_vu_peaks_and_live_lufs() {
+        let sr = 48_000u32;
+        let shared_a = Arc::new(DeckShared::new());
+        let shared_b = Arc::new(DeckShared::new());
+        let (mut prod_a, cons_a) = RingBuffer::<AudioFrame>::new(sr as usize + 1024);
+        let (_prod_b, cons_b) = RingBuffer::<AudioFrame>::new(1024);
+        let mixer = Arc::new(MixerShared::new(&ChannelRouting::default()));
+
+        let mut cb = CallbackState {
+            deck_a: DeckAudioSlot::new(Arc::clone(&shared_a), cons_a, sr),
+            deck_b: DeckAudioSlot::new(Arc::clone(&shared_b), cons_b, sr),
+            mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(sr),
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        };
+
+        shared_a.playing.store(true, Ordering::Release);
+        let epoch = shared_a.epoch.load(Ordering::Acquire);
+        for i in 0..sr as usize {
+            let s = (std::f64::consts::TAU * 1000.0 * i as f64 / sr as f64).sin() as f32 * 0.6;
+            prod_a
+                .push(AudioFrame {
+                    epoch,
+                    source_frame: i as u64,
+                    left: s,
+                    right: s,
+                })
+                .unwrap();
+        }
+
+        let mut out = vec![0.0f32; 512 * 2];
+        let mut rendered = 0usize;
+        while rendered < sr as usize {
+            cb.render(&mut out, 2, sr);
+            rendered += 512;
+        }
+
+        let (pa_l, pa_r) = shared_a.peaks();
+        let (pm_l, pm_r) = mixer.master_peaks();
+        let (lufs_m, _) = mixer.master_lufs();
+        assert!(pa_l > 0.2 && pa_r > 0.2, "deck_a peaks=({pa_l}, {pa_r})");
+        assert!(pm_l > 0.2 && pm_r > 0.2, "master peaks=({pm_l}, {pm_r})");
+        assert!(lufs_m > -25.0, "expected momentary LUFS > -25, got {lufs_m}");
+
+        // Pause deck A and render 4.5s of silence so both peaks and momentary LUFS decay cleanly
+        shared_a.playing.store(false, Ordering::Release);
+        for _ in 0..((sr as f64 * 4.5) as usize / 512) {
+            cb.render(&mut out, 2, sr);
+        }
+
+        let (pa_l2, pa_r2) = shared_a.peaks();
+        let (pm_l2, pm_r2) = mixer.master_peaks();
+        let (lufs_m2, _) = mixer.master_lufs();
+        assert!(
+            pa_l2 < 0.01 && pa_r2 < 0.01,
+            "expected decayed deck_a peaks, got ({pa_l2}, {pa_r2})"
+        );
+        assert!(
+            pm_l2 < 0.01 && pm_r2 < 0.01,
+            "expected decayed master peaks, got ({pm_l2}, {pm_r2})"
+        );
+        assert!(
+            lufs_m2 < -45.0,
+            "expected decayed momentary LUFS < -45, got {lufs_m2}"
+        );
+    }
+
+    #[test]
+    fn test_callback_state_mixes_both_decks_simultaneously() {
+        let sr = 48_000u32;
+        let shared_a = Arc::new(DeckShared::new());
+        let shared_b = Arc::new(DeckShared::new());
+        let (mut prod_a, cons_a) = RingBuffer::<AudioFrame>::new(sr as usize + 1024);
+        let (mut prod_b, cons_b) = RingBuffer::<AudioFrame>::new(sr as usize + 1024);
+        let mixer = Arc::new(MixerShared::new(&ChannelRouting::default()));
+        mixer.set_crossfader(0.0);
+
+        let mut cb = CallbackState {
+            deck_a: DeckAudioSlot::new(Arc::clone(&shared_a), cons_a, sr),
+            deck_b: DeckAudioSlot::new(Arc::clone(&shared_b), cons_b, sr),
+            mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(sr),
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        };
+
+        shared_a.playing.store(true, Ordering::Release);
+        shared_b.playing.store(true, Ordering::Release);
+        let epoch_a = shared_a.epoch.load(Ordering::Acquire);
+        let epoch_b = shared_b.epoch.load(Ordering::Acquire);
+        for i in 0..sr as usize {
+            let sa = (std::f64::consts::TAU * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+            let sb = (std::f64::consts::TAU * 880.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+            prod_a
+                .push(AudioFrame {
+                    epoch: epoch_a,
+                    source_frame: i as u64,
+                    left: sa,
+                    right: sa,
+                })
+                .unwrap();
+            prod_b
+                .push(AudioFrame {
+                    epoch: epoch_b,
+                    source_frame: i as u64,
+                    left: sb,
+                    right: sb,
+                })
+                .unwrap();
+        }
+
+        let (ga, gb) = equal_power_crossfade(0.0);
+        let master_vol = mixer.master_vol();
+        let mut out = vec![0.0f32; 512 * 2];
+        let mut rendered = 0usize;
+        let mut max_diff_vs_a = 0.0_f32;
+        let mut max_diff_vs_b = 0.0_f32;
+        while rendered + 512 <= sr as usize {
+            cb.render(&mut out, 2, sr);
+            // After ramp completes, compare rendered output against each single deck alone
+            if rendered >= 1024 {
+                for frame in 0..512 {
+                    let i = rendered + frame;
+                    let sa =
+                        (std::f64::consts::TAU * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+                    let sb =
+                        (std::f64::consts::TAU * 880.0 * i as f64 / sr as f64).sin() as f32 * 0.45;
+                    let only_a = soft_limit(sa * ga * master_vol);
+                    let only_b = soft_limit(sb * gb * master_vol);
+                    let mixed = out[frame * 2];
+                    max_diff_vs_a = max_diff_vs_a.max((mixed - only_a).abs());
+                    max_diff_vs_b = max_diff_vs_b.max((mixed - only_b).abs());
+                }
+            }
+            rendered += 512;
+        }
+
+        let (pa_l, pa_r) = shared_a.peaks();
+        let (pb_l, pb_r) = shared_b.peaks();
+        let (pm_l, pm_r) = mixer.master_peaks();
+        let (lufs_m, _) = mixer.master_lufs();
+        assert!(pa_l > 0.2 && pa_r > 0.2, "deck_a peaks=({pa_l}, {pa_r})");
+        assert!(pb_l > 0.2 && pb_r > 0.2, "deck_b peaks=({pb_l}, {pb_r})");
+        assert!(pm_l > 0.2 && pm_r > 0.2, "master peaks=({pm_l}, {pm_r})");
+        assert!(lufs_m > -25.0, "expected momentary LUFS > -25, got {lufs_m}");
+        assert!(
+            max_diff_vs_a > 0.2 && max_diff_vs_b > 0.2,
+            "expected both decks summed simultaneously (diff_a={max_diff_vs_a}, diff_b={max_diff_vs_b})"
+        );
+    }
+
+    #[test]
+    fn test_pfl_is_pre_fader_when_channel_volume_is_zero() {
+        let sr = 48_000u32;
+        let shared_a = Arc::new(DeckShared::new());
+        let shared_b = Arc::new(DeckShared::new());
+        let (_prod_a, cons_a) = RingBuffer::<AudioFrame>::new(1024);
+        let (mut prod_b, cons_b) = RingBuffer::<AudioFrame>::new(2048);
+        let routing = ChannelRouting::MultiChannel {
+            master_pair: (0, 1),
+            cue_pair: (2, 3),
+        };
+        let mixer = Arc::new(MixerShared::new(&routing));
+
+        let mut cb = CallbackState {
+            deck_a: DeckAudioSlot::new(Arc::clone(&shared_a), cons_a, sr),
+            deck_b: DeckAudioSlot::new(Arc::clone(&shared_b), cons_b, sr),
+            mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(sr),
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        };
+
+        shared_b.set_volume(0.0);
+        shared_b.pfl_cue.store(true, Ordering::Release);
+        shared_b.playing.store(true, Ordering::Release);
+        let epoch_b = shared_b.epoch.load(Ordering::Acquire);
+        for i in 0..1024 {
+            let s = (std::f64::consts::TAU * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.5;
+            prod_b
+                .push(AudioFrame {
+                    epoch: epoch_b,
+                    source_frame: i as u64,
+                    left: s,
+                    right: s,
+                })
+                .unwrap();
+        }
+
+        let mut out = vec![0.0f32; 512 * 4];
+        cb.render(&mut out, 4, sr);
+
+        let max_master = (0..512)
+            .map(|i| out[i * 4].abs().max(out[i * 4 + 1].abs()))
+            .fold(0.0f32, f32::max);
+        let max_cue = (256..512)
+            .map(|i| out[i * 4 + 2].abs().max(out[i * 4 + 3].abs()))
+            .fold(0.0f32, f32::max);
+
+        assert!(max_master < 1e-6, "expected silent master, got {max_master}");
+        assert!(max_cue > 0.1, "expected audible pre-fader cue, got {max_cue}");
+    }
+
+    #[test]
+    fn test_pause_ramps_down_smoothly_without_hard_cut() {
+        let sr = 48_000u32;
+        let shared_a = Arc::new(DeckShared::new());
+        let shared_b = Arc::new(DeckShared::new());
+        let (mut prod_a, cons_a) = RingBuffer::<AudioFrame>::new(2048);
+        let (_prod_b, cons_b) = RingBuffer::<AudioFrame>::new(1024);
+        let mixer = Arc::new(MixerShared::new(&ChannelRouting::default()));
+
+        let mut cb = CallbackState {
+            deck_a: DeckAudioSlot::new(Arc::clone(&shared_a), cons_a, sr),
+            deck_b: DeckAudioSlot::new(Arc::clone(&shared_b), cons_b, sr),
+            mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(sr),
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        };
+
+        shared_a.playing.store(true, Ordering::Release);
+        let epoch = shared_a.epoch.load(Ordering::Acquire);
+        for i in 0..1024 {
+            prod_a
+                .push(AudioFrame {
+                    epoch,
+                    source_frame: i as u64,
+                    left: 0.5,
+                    right: 0.5,
+                })
+                .unwrap();
+        }
+
+        let mut warmup = vec![0.0f32; 256 * 2];
+        cb.render(&mut warmup, 2, sr);
+
+        shared_a.playing.store(false, Ordering::Release);
+        let mut paused_out = vec![0.0f32; 256 * 2];
+        cb.render(&mut paused_out, 2, sr);
+
+        assert!(
+            paused_out[0].abs() > 0.05,
+            "expected smooth ramp-down start, got {}",
+            paused_out[0]
+        );
+        assert!(
+            paused_out[64 * 2].abs() < paused_out[0].abs(),
+            "expected ramp-down to attenuate over time"
+        );
+        assert!(
+            paused_out[128 * 2..].iter().all(|s| s.abs() < 1e-6),
+            "expected silence after 128-sample pause ramp"
+        );
+    }
+
+    #[test]
+    fn test_seek_drains_over_4096_stale_frames_without_zero_glitch() {
+        let sr = 48_000u32;
+        let shared_a = Arc::new(DeckShared::new());
+        let shared_b = Arc::new(DeckShared::new());
+        let (mut prod_a, cons_a) = RingBuffer::<AudioFrame>::new(8_192);
+        let (_prod_b, cons_b) = RingBuffer::<AudioFrame>::new(1024);
+        let mixer = Arc::new(MixerShared::new(&ChannelRouting::default()));
+
+        let mut cb = CallbackState {
+            deck_a: DeckAudioSlot::new(Arc::clone(&shared_a), cons_a, sr),
+            deck_b: DeckAudioSlot::new(Arc::clone(&shared_b), cons_b, sr),
+            mixer: Arc::clone(&mixer),
+            lufs_meter: LiveLufsMeter::new(sr),
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        };
+
+        for i in 0..6_000 {
+            prod_a
+                .push(AudioFrame {
+                    epoch: 1,
+                    source_frame: i as u64,
+                    left: 0.1,
+                    right: 0.1,
+                })
+                .unwrap();
+        }
+        for i in 0..512 {
+            prod_a
+                .push(AudioFrame {
+                    epoch: 2,
+                    source_frame: 10_000 + i as u64,
+                    left: 0.6,
+                    right: 0.6,
+                })
+                .unwrap();
+        }
+
+        shared_a.epoch.store(2, Ordering::Release);
+        shared_a.playing.store(true, Ordering::Release);
+
+        let mut out = vec![0.0f32; 256 * 2];
+        cb.render(&mut out, 2, sr);
+
+        assert!(
+            out[0] > 0.002,
+            "expected epoch 2 immediately on first sample without zero gap, got {}",
+            out[0]
+        );
+        assert!(
+            out[128 * 2] > 0.35,
+            "expected full epoch 2 amplitude after ramp-in, got {}",
+            out[128 * 2]
+        );
+        assert_eq!(shared_a.position_frames.load(Ordering::Relaxed), 10_255);
     }
 }

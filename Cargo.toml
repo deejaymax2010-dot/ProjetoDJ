@@ -1,11 +1,11 @@
 [package]
 name = "rustdj"
-version = "0.1.0"
+version = "0.4.2"
 edition = "2024"
 description = "Software leve de DJ em Rust com Key Lock (pitch sem alterar timbre), BPM, pesquisa rápida, marcação de tocadas, playlists com Modo Auto e suporte ASIO"
 
 [features]
-default = ["asio"]
+default = []
 asio = ["cpal/asio"]
 
 [dependencies]
@@ -20,6 +20,7 @@ symphonia = { version = "0.5.5", features = [
     "ogg",
     "vorbis",
     "wav",
+    "aiff",
     "pcm",
     "isomp4",
     "adpcm",
@@ -32,6 +33,7 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 lofty = "0.26.0"
 rfd = "0.18.0"
 walkdir = "3.1.1"
+notify = "8"
 dirs = "7.0.0"
 crossbeam-channel = "0.5.17"
 serde = { version = "1", features = ["derive"] }

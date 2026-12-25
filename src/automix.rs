@@ -505,6 +505,7 @@ mod tests {
                 last_played_at: None,
                 file_mtime: 0,
                 played_in_session: played,
+                lufs_integrated: None,
             },
         }
     }

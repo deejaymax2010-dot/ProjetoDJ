@@ -11,9 +11,9 @@ use timestretch::{
 };
 
 const RING_CAPACITY: usize = 16_384;
-const TARGET_PLAYING_FILL: usize = 6_144;
-const TARGET_PAUSED_PREFILL: usize = 2_048;
-const OUTPUT_READ_BLOCK: usize = 512;
+const TARGET_PLAYING_FILL: usize = 2_048;
+const TARGET_PAUSED_PREFILL: usize = 1_536;
+const OUTPUT_READ_BLOCK: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AudioFrame {
@@ -51,6 +51,7 @@ pub struct DeckShared {
     pub formant_auto: AtomicBool,
     pub cue_frame: AtomicU64,
     pub volume_bits: AtomicU32,
+    pub lufs_gain_bits: AtomicU32,
     pub eq_low_bits: AtomicU32,
     pub eq_mid_bits: AtomicU32,
     pub eq_high_bits: AtomicU32,
@@ -76,6 +77,7 @@ impl DeckShared {
             formant_auto: AtomicBool::new(true),
             cue_frame: AtomicU64::new(0),
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
+            lufs_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             eq_low_bits: AtomicU32::new(0.0_f32.to_bits()),
             eq_mid_bits: AtomicU32::new(0.0_f32.to_bits()),
             eq_high_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -129,6 +131,21 @@ impl DeckShared {
     pub fn set_volume(&self, v: f32) {
         self.volume_bits
             .store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn lufs_gain(&self) -> f32 {
+        f32::from_bits(self.lufs_gain_bits.load(Ordering::Relaxed)).clamp(0.2, 3.0)
+    }
+
+    #[inline]
+    pub fn set_lufs_gain(&self, gain: f32) {
+        let g = if gain.is_finite() {
+            gain.clamp(0.2, 3.0)
+        } else {
+            1.0
+        };
+        self.lufs_gain_bits.store(g.to_bits(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -410,6 +427,28 @@ impl DeckWorker {
         self.shared.epoch.store(self.epoch, Ordering::Release);
     }
 
+    fn invalidate_paused_prefill(&mut self) {
+        if self.shared.playing.load(Ordering::Acquire)
+            || self.prefilled_for_epoch == 0
+            || self.session.is_none()
+        {
+            return;
+        }
+        let pos = self.shared.position_frames.load(Ordering::Acquire);
+        self.bump_epoch();
+        self.formant_shifter.reset();
+        if let Some(session) = &mut self.session {
+            if let Err(err) = session.seek(pos) {
+                log::warn!("Erro ao re-sincronizar prefill pausado em {pos}: {err}");
+            } else {
+                self.last_pos_f64 = pos as f64;
+            }
+        }
+        self.last_schedule_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+    }
+
     fn handle_command(&mut self, cmd: DeckCommand) {
         match cmd {
             DeckCommand::LoadTrack(audio, out_sr) => {
@@ -463,15 +502,28 @@ impl DeckWorker {
                 }
             }
             DeckCommand::SetTempo { ratio, key_lock } => {
-                self.desired_ratio = ratio.clamp(0.5, 2.0);
+                let new_ratio = ratio.clamp(0.5, 2.0);
+                let changed = (new_ratio - self.desired_ratio).abs() > 0.0001
+                    || key_lock != self.desired_key_lock;
+                self.desired_ratio = new_ratio;
                 self.desired_key_lock = key_lock;
+                if changed {
+                    self.invalidate_paused_prefill();
+                }
             }
             DeckCommand::SetPitchFormant {
                 pitch_semitones,
                 formant_semitones,
             } => {
-                self.desired_pitch_st = pitch_semitones.clamp(-12.0, 12.0);
-                self.desired_formant_st = formant_semitones.clamp(-12.0, 12.0);
+                let new_pitch = pitch_semitones.clamp(-12.0, 12.0);
+                let new_formant = formant_semitones.clamp(-12.0, 12.0);
+                let changed = (new_pitch - self.desired_pitch_st).abs() > 0.005
+                    || (new_formant - self.desired_formant_st).abs() > 0.005;
+                self.desired_pitch_st = new_pitch;
+                self.desired_formant_st = new_formant;
+                if changed {
+                    self.invalidate_paused_prefill();
+                }
             }
             DeckCommand::SetOutputSampleRate(new_sr) => {
                 let clamped = new_sr.clamp(32_000, 192_000);
@@ -553,130 +605,149 @@ impl DeckWorker {
     fn render_step(&mut self) -> bool {
         self.maybe_apply_tempo_change();
 
-        let (Some(audio), Some(session)) = (&self.audio, &mut self.session) else {
-            return false;
-        };
+        let mut faulted = false;
+        let produced = 'step: {
+            let (Some(audio), Some(session)) = (&self.audio, &mut self.session) else {
+                break 'step false;
+            };
 
-        while session.next_applied().is_some() {}
+            while session.next_applied().is_some() {}
 
-        if session.finished() {
-            self.shared.track_finished.store(true, Ordering::Release);
-            self.shared.playing.store(false, Ordering::Release);
-            return false;
-        }
-
-        if self.prod.slots() < OUTPUT_READ_BLOCK {
-            return false;
-        }
-
-        let report = session.advance(4);
-        while session.next_applied().is_some() {}
-
-        match report.status {
-            ProcessStatus::NeedSource => {
-                if let Some(req) = session.source_request() {
-                    let start = req.start_frame as usize;
-                    let total = audio.total_frames as usize;
-                    let avail = total.saturating_sub(start);
-                    let frames = req.frames.min(avail);
-                    if frames > 0 {
-                        let sample_start = start * 2;
-                        let sample_count = frames * 2;
-                        if self.supply_buf.len() < sample_count {
-                            self.supply_buf.resize(sample_count, 0.0);
-                        }
-                        let inv = 1.0 / 32768.0;
-                        for (dst, &src) in self.supply_buf[..sample_count]
-                            .iter_mut()
-                            .zip(&audio.pcm_i16[sample_start..sample_start + sample_count])
-                        {
-                            *dst = src as f32 * inv;
-                        }
-                        if let Err(err) = session.supply(req, &self.supply_buf[..sample_count]) {
-                            log::warn!("Erro em session.supply: {err}");
-                        }
-                    } else {
-                        let _ = session.finish_input();
-                    }
-                }
-            }
-            ProcessStatus::Fault => {
-                if let Some(fault) = session.fault() {
-                    log::error!("Falha DSP timestretch: {fault}");
-                }
-                self.shared.playing.store(false, Ordering::Release);
-                return false;
-            }
-            ProcessStatus::Finished => {
-                self.shared.track_finished.store(true, Ordering::Release);
-                self.shared.playing.store(false, Ordering::Release);
-                return false;
-            }
-            _ => {}
-        }
-
-        let max_read = self.prod.slots().min(OUTPUT_READ_BLOCK);
-        if max_read == 0 {
-            return false;
-        }
-        let stamp = match session.read_output(&mut self.output_buf[..max_read * 2]) {
-            Ok(s) => s,
-            Err(err) => {
-                log::warn!("Erro em read_output: {err}");
-                return false;
-            }
-        };
-
-        if stamp.frames > 0 {
-            let prev_pos = self.last_pos_f64;
-            if let Ok(receipt) = stamp.consumed(stamp.frames)
-                && let Err(err) = session.acknowledge(receipt)
-            {
-                log::warn!("Erro em acknowledge: {err}");
-            }
-            let new_pos = session.position();
-            self.last_pos_f64 = new_pos;
-
-            // Real-time cepstral Formant Shift (zero-cost bypass when formant_semitones == 0)
-            self.formant_shifter.process_interleaved(
-                &mut self.output_buf[..stamp.frames * 2],
-                self.desired_formant_st,
-                self.output_sr,
-            );
-
-            let n = stamp.frames as f64;
-            for i in 0..stamp.frames {
-                let frac = (i + 1) as f64 / n;
-                let frame_pos = (prev_pos + (new_pos - prev_pos) * frac).max(0.0).round() as u64;
-                let _ = self.prod.push(AudioFrame {
-                    epoch: self.epoch,
-                    source_frame: frame_pos,
-                    left: self.output_buf[i * 2],
-                    right: self.output_buf[i * 2 + 1],
-                });
-            }
-            self.prefilled_for_epoch += stamp.frames;
             if session.finished() {
                 self.shared.track_finished.store(true, Ordering::Release);
                 self.shared.playing.store(false, Ordering::Release);
+                break 'step false;
             }
-            return true;
-        }
 
-        false
+            if self.prod.slots() < OUTPUT_READ_BLOCK {
+                break 'step false;
+            }
+
+            let report = session.advance(4);
+            while session.next_applied().is_some() {}
+
+            match report.status {
+                ProcessStatus::NeedSource => {
+                    if let Some(req) = session.source_request() {
+                        let start = req.start_frame as usize;
+                        let total = audio.total_frames as usize;
+                        let avail = total.saturating_sub(start);
+                        let frames = req.frames.min(avail);
+                        if frames > 0 {
+                            let sample_start = start * 2;
+                            let sample_count = frames * 2;
+                            if self.supply_buf.len() < sample_count {
+                                self.supply_buf.resize(sample_count, 0.0);
+                            }
+                            let inv = 1.0 / 32768.0;
+                            for (dst, &src) in self.supply_buf[..sample_count]
+                                .iter_mut()
+                                .zip(&audio.pcm_i16[sample_start..sample_start + sample_count])
+                            {
+                                *dst = src as f32 * inv;
+                            }
+                            if let Err(err) = session.supply(req, &self.supply_buf[..sample_count])
+                            {
+                                log::warn!("Erro em session.supply: {err}");
+                            }
+                        } else {
+                            let _ = session.finish_input();
+                        }
+                    }
+                }
+                ProcessStatus::Fault => {
+                    if let Some(fault) = session.fault() {
+                        log::error!("Falha DSP timestretch: {fault}");
+                    }
+                    self.shared.playing.store(false, Ordering::Release);
+                    faulted = true;
+                    break 'step false;
+                }
+                ProcessStatus::Finished => {
+                    self.shared.track_finished.store(true, Ordering::Release);
+                    self.shared.playing.store(false, Ordering::Release);
+                    break 'step false;
+                }
+                _ => {}
+            }
+
+            let max_read = self.prod.slots().min(OUTPUT_READ_BLOCK);
+            if max_read == 0 {
+                break 'step false;
+            }
+            let stamp = match session.read_output(&mut self.output_buf[..max_read * 2]) {
+                Ok(s) => s,
+                Err(err) => {
+                    log::warn!("Erro em read_output: {err}");
+                    break 'step false;
+                }
+            };
+
+            if stamp.frames > 0 {
+                let prev_pos = self.last_pos_f64;
+                if let Ok(receipt) = stamp.consumed(stamp.frames)
+                    && let Err(err) = session.acknowledge(receipt)
+                {
+                    log::warn!("Erro em acknowledge: {err}");
+                }
+                let new_pos = session.position();
+                self.last_pos_f64 = new_pos;
+
+                // Real-time cepstral Formant Shift (zero-cost bypass when formant_semitones == 0)
+                self.formant_shifter.process_interleaved(
+                    &mut self.output_buf[..stamp.frames * 2],
+                    self.desired_formant_st,
+                    self.output_sr,
+                );
+
+                let n = stamp.frames as f64;
+                for i in 0..stamp.frames {
+                    let frac = (i + 1) as f64 / n;
+                    let frame_pos =
+                        (prev_pos + (new_pos - prev_pos) * frac).max(0.0).round() as u64;
+                    let _ = self.prod.push(AudioFrame {
+                        epoch: self.epoch,
+                        source_frame: frame_pos,
+                        left: self.output_buf[i * 2],
+                        right: self.output_buf[i * 2 + 1],
+                    });
+                }
+                self.prefilled_for_epoch += stamp.frames;
+                if session.finished() {
+                    self.shared.track_finished.store(true, Ordering::Release);
+                    self.shared.playing.store(false, Ordering::Release);
+                }
+                break 'step true;
+            }
+
+            false
+        };
+
+        if faulted {
+            self.session = None;
+            return false;
+        }
+        produced
     }
 
     fn run(&mut self) {
+        let mut paused_stall_steps: u32 = 0;
         loop {
-            self.drain_commands_nonblocking();
+            if self.drain_commands_nonblocking() {
+                paused_stall_steps = 0;
+            }
 
             let is_playing = self.shared.playing.load(Ordering::Acquire);
+            if is_playing {
+                paused_stall_steps = 0;
+            }
             let has_session = self.session.is_some();
 
             if !has_session {
                 let Ok(cmd) = self.cmd_rx.recv() else {
                     break;
                 };
+                paused_stall_steps = 0;
                 self.handle_command(cmd);
                 continue;
             }
@@ -685,7 +756,8 @@ impl DeckWorker {
             let need_more = if is_playing {
                 queued_slots < TARGET_PLAYING_FILL
             } else {
-                self.prefilled_for_epoch < TARGET_PAUSED_PREFILL && self.prod.slots() >= OUTPUT_READ_BLOCK
+                self.prefilled_for_epoch < TARGET_PAUSED_PREFILL
+                    && self.prod.slots() >= OUTPUT_READ_BLOCK
             };
 
             if !need_more {
@@ -695,20 +767,34 @@ impl DeckWorker {
                     let Ok(cmd) = self.cmd_rx.recv() else {
                         break;
                     };
+                    paused_stall_steps = 0;
                     self.handle_command(cmd);
                 }
                 continue;
             }
 
             let produced = self.render_step();
-            if !produced {
-                if is_playing {
-                    std::thread::sleep(Duration::from_millis(1));
-                } else if self.session.as_ref().is_some_and(|s| s.finished()) {
+            if produced {
+                paused_stall_steps = 0;
+            } else if is_playing {
+                std::thread::sleep(Duration::from_millis(1));
+            } else if self.session.as_ref().is_none_or(|s| s.finished())
+            {
+                let Ok(cmd) = self.cmd_rx.recv() else {
+                    break;
+                };
+                paused_stall_steps = 0;
+                self.handle_command(cmd);
+            } else {
+                paused_stall_steps = paused_stall_steps.saturating_add(1);
+                if paused_stall_steps > 64 {
                     let Ok(cmd) = self.cmd_rx.recv() else {
                         break;
                     };
+                    paused_stall_steps = 0;
                     self.handle_command(cmd);
+                } else if paused_stall_steps > 8 {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
         }

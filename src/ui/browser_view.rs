@@ -11,13 +11,64 @@ use crate::library::fs_browser::{
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B,
     KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, format_time, scaled,
+    slider_reset_on_double_click,
 };
 use egui::{
-    Align, Button, Color32, Frame, Layout, RichText, Slider, Stroke, TextEdit, TextWrapMode, Ui,
-    Vec2,
+    Align, Button, Color32, CursorIcon, DragAndDrop, Frame, Layout, PointerButton, Rect, RichText,
+    Slider, Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub enum DragTrackRef {
+    LibraryTrack {
+        track: TrackRecord,
+    },
+    HdFile {
+        path: PathBuf,
+        display_title: String,
+        db_track: Option<TrackRecord>,
+    },
+}
+
+impl DragTrackRef {
+    pub fn display_title(&self) -> &str {
+        match self {
+            Self::LibraryTrack { track } => &track.title,
+            Self::HdFile {
+                display_title,
+                db_track,
+                ..
+            } => db_track
+                .as_ref()
+                .filter(|t| !t.title.is_empty())
+                .map(|t| t.title.as_str())
+                .unwrap_or(display_title.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DraggedTracksPayload {
+    pub items: Vec<DragTrackRef>,
+    pub source_playlist_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum DragHoverTarget {
+    #[default]
+    None,
+    Playlist {
+        name: String,
+        already_source: bool,
+    },
+    Deck {
+        deck: DeckId,
+        is_playing: bool,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSelection {
@@ -34,6 +85,12 @@ pub struct BrowserUiState {
     pub focus_search_requested: bool,
     pub bpm_filter_enabled: bool,
     pub scan_status: Option<String>,
+    pub selected_library_ids: BTreeSet<i64>,
+    pub last_selected_library_idx: Option<usize>,
+    pub selected_hd_paths: BTreeSet<PathBuf>,
+    pub last_selected_hd_idx: Option<usize>,
+    pub selected_playlist_item_ids: BTreeSet<i64>,
+    pub last_selected_playlist_idx: Option<usize>,
 }
 
 impl Default for BrowserUiState {
@@ -46,6 +103,12 @@ impl Default for BrowserUiState {
             focus_search_requested: false,
             bpm_filter_enabled: false,
             scan_status: None,
+            selected_library_ids: BTreeSet::new(),
+            last_selected_library_idx: None,
+            selected_hd_paths: BTreeSet::new(),
+            last_selected_hd_idx: None,
+            selected_playlist_item_ids: BTreeSet::new(),
+            last_selected_playlist_idx: None,
         }
     }
 }
@@ -55,6 +118,8 @@ pub enum BrowserAction {
     RescanFolders,
     AnalyzePendingBpms,
     ResetSessionPlayed,
+    PruneMissingTracks,
+    ClearLibraryCache,
     SelectLibrary,
     SelectHardDrive,
     SelectPlaylist,
@@ -67,6 +132,7 @@ pub enum BrowserAction {
     LoadTrack { deck: DeckId, track: Box<TrackRecord> },
     LoadTrackAuto { track: Box<TrackRecord> },
     AddToPlaylist { playlist_id: i64, track_id: i64 },
+    DropTracksToPlaylist { playlist_id: i64, items: Vec<DragTrackRef> },
     RemovePlaylistItem(i64),
     MovePlaylistItem { playlist_id: i64, from_idx: usize, to_idx: usize },
     ShufflePlaylist(i64),
@@ -85,6 +151,7 @@ pub enum BrowserAction {
     HdLoadFile { deck: DeckId, path: PathBuf },
     HdLoadFileAuto { path: PathBuf },
     HdAddFileToPlaylist { playlist_id: i64, path: PathBuf },
+    PrefetchTrack { path: PathBuf, cached_peaks: Option<Vec<u8>> },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -103,8 +170,14 @@ pub fn draw_browser_panel(
     reference_bpm: Option<f64>,
     analysis_pending: usize,
     font_scale: f32,
+    allow_drop: bool,
+    drag_hover_target: &mut DragHoverTarget,
+    playlist_drop_rects: &mut Vec<(i64, Rect)>,
 ) -> Vec<BrowserAction> {
     let mut actions = Vec::new();
+    let is_dragging_tracks =
+        allow_drop && DragAndDrop::has_payload_of_type::<DraggedTracksPayload>(ui.ctx());
+    let os_files_hovered = allow_drop && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 
     if let Some(tid) = ui_state.target_playlist_id
         && !playlists.iter().any(|p| p.id == tid)
@@ -179,7 +252,7 @@ pub fn draw_browser_panel(
                                                 .frame(lib_selected),
                                             )
                                             .on_hover_text(format!(
-                                                "{} faixas indexadas • {}✔ tocadas\nBotão direito: Reescanear, BPM ou Nova Sessão",
+                                                "{} faixas indexadas • {}✔ tocadas\nBotão direito: Reescanear, BPM, Nova Sessão ou Limpar Cache",
                                                 total_counts.0, total_counts.1
                                             ));
                                         if lib_resp.clicked() {
@@ -201,6 +274,32 @@ pub fn draw_browser_panel(
                                                 .clicked()
                                             {
                                                 actions.push(BrowserAction::ResetSessionPlayed);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .button("↻ Limpar faixas movidas / ausentes")
+                                                .on_hover_text(
+                                                    "Remove apenas músicas cujos arquivos foram movidos ou apagados",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(BrowserAction::PruneMissingTracks);
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(
+                                                    RichText::new(
+                                                        "✖ Limpar cache (zerar biblioteca)",
+                                                    )
+                                                    .color(WARN_RED),
+                                                )
+                                                .on_hover_text(
+                                                    "Zera o índice de busca, cache RAM e pastas salvas (ideal ao mudar o local das músicas)",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(BrowserAction::ClearLibraryCache);
                                                 ui.close();
                                             }
                                         });
@@ -427,12 +526,21 @@ pub fn draw_browser_panel(
 
                                             // PLAYLISTS section
                                             ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("PLAYLISTS")
-                                                        .size(scaled(12.0, font_scale))
-                                                        .strong()
-                                                        .color(TEXT_MUTED),
-                                                );
+                                                if is_dragging_tracks || os_files_hovered {
+                                                    ui.label(
+                                                        RichText::new("PLAYLISTS (solte aqui)")
+                                                            .size(scaled(11.5, font_scale))
+                                                            .strong()
+                                                            .color(KEY_LOCK_GREEN),
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new("PLAYLISTS")
+                                                            .size(scaled(12.0, font_scale))
+                                                            .strong()
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
@@ -487,6 +595,21 @@ pub fn draw_browser_panel(
                                             });
 
                                             ui.add_space(4.0);
+
+                                            let pointer_pos = if is_dragging_tracks
+                                                || os_files_hovered
+                                            {
+                                                ui.ctx().input(|i| i.pointer.latest_pos())
+                                            } else {
+                                                None
+                                            };
+                                            let active_drag_payload = if is_dragging_tracks {
+                                                DragAndDrop::payload::<DraggedTracksPayload>(
+                                                    ui.ctx(),
+                                                )
+                                            } else {
+                                                None
+                                            };
 
                                             for pl in playlists {
                                                 let is_selected = ui_state.selection
@@ -555,23 +678,137 @@ pub fn draw_browser_panel(
                                                 } else {
                                                     BORDER_SUBTLE
                                                 };
-                                                if ui
-                                                    .add(
-                                                        Button::new(
-                                                            RichText::new(label)
-                                                                .size(scaled(13.0, font_scale))
-                                                                .color(TEXT_PRIMARY),
-                                                        )
-                                                        .wrap_mode(TextWrapMode::Truncate)
-                                                        .fill(fill)
-                                                        .stroke(Stroke::new(1.0_f32, stroke_col))
-                                                        .min_size(Vec2::new(
-                                                            (inner_w - 10.0).max(150.0),
-                                                            scaled(26.0, font_scale),
-                                                        )),
+                                                let btn_resp = ui.add(
+                                                    Button::new(
+                                                        RichText::new(label)
+                                                            .size(scaled(13.0, font_scale))
+                                                            .color(TEXT_PRIMARY),
                                                     )
-                                                    .clicked()
-                                                {
+                                                    .wrap_mode(TextWrapMode::Truncate)
+                                                    .fill(fill)
+                                                    .stroke(Stroke::new(1.0_f32, stroke_col))
+                                                    .min_size(Vec2::new(
+                                                        (inner_w - 10.0).max(150.0),
+                                                        scaled(26.0, font_scale),
+                                                    )),
+                                                );
+                                                let clip = ui.clip_rect();
+                                                if clip.intersects(btn_resp.rect) {
+                                                    playlist_drop_rects
+                                                        .push((pl.id, btn_resp.rect.intersect(clip)));
+                                                }
+                                                if is_dragging_tracks || os_files_hovered {
+                                                    let over_btn = pointer_pos.is_some_and(|p| {
+                                                        clip.contains(p)
+                                                            && btn_resp.rect.contains(p)
+                                                    });
+                                                    if is_dragging_tracks {
+                                                        let already_source = active_drag_payload
+                                                            .as_ref()
+                                                            .is_some_and(|p| {
+                                                                p.source_playlist_id == Some(pl.id)
+                                                            });
+                                                        if over_btn {
+                                                            *drag_hover_target =
+                                                                DragHoverTarget::Playlist {
+                                                                    name: pl.name.clone(),
+                                                                    already_source,
+                                                                };
+                                                            if !already_source {
+                                                                ui.painter().rect_filled(
+                                                                    btn_resp.rect,
+                                                                    7.0,
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        KEY_LOCK_GREEN.r(),
+                                                                        KEY_LOCK_GREEN.g(),
+                                                                        KEY_LOCK_GREEN.b(),
+                                                                        50,
+                                                                    ),
+                                                                );
+                                                                ui.painter().rect_stroke(
+                                                                    btn_resp.rect,
+                                                                    7.0,
+                                                                    Stroke::new(
+                                                                        2.0_f32,
+                                                                        KEY_LOCK_GREEN,
+                                                                    ),
+                                                                    StrokeKind::Inside,
+                                                                );
+                                                            } else {
+                                                                ui.painter().rect_stroke(
+                                                                    btn_resp.rect,
+                                                                    7.0,
+                                                                    Stroke::new(1.5_f32, TEXT_MUTED),
+                                                                    StrokeKind::Inside,
+                                                                );
+                                                            }
+                                                            if ui.ctx().input(|i| {
+                                                                i.pointer.primary_released()
+                                                            }) && let Some(dropped) =
+                                                                DragAndDrop::take_payload::<
+                                                                    DraggedTracksPayload,
+                                                                >(
+                                                                    ui.ctx()
+                                                                )
+                                                                && dropped.source_playlist_id
+                                                                    != Some(pl.id)
+                                                            {
+                                                                actions.push(
+                                                                    BrowserAction::DropTracksToPlaylist {
+                                                                        playlist_id: pl.id,
+                                                                        items: dropped.items.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                        } else if !already_source {
+                                                            ui.painter().rect_stroke(
+                                                                btn_resp.rect,
+                                                                7.0,
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        KEY_LOCK_GREEN.r(),
+                                                                        KEY_LOCK_GREEN.g(),
+                                                                        KEY_LOCK_GREEN.b(),
+                                                                        90,
+                                                                    ),
+                                                                ),
+                                                                StrokeKind::Inside,
+                                                            );
+                                                        }
+                                                    } else if os_files_hovered && over_btn {
+                                                        *drag_hover_target =
+                                                            DragHoverTarget::Playlist {
+                                                                name: pl.name.clone(),
+                                                                already_source: false,
+                                                            };
+                                                        ui.painter().rect_filled(
+                                                            btn_resp.rect,
+                                                            7.0,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                KEY_LOCK_GREEN.r(),
+                                                                KEY_LOCK_GREEN.g(),
+                                                                KEY_LOCK_GREEN.b(),
+                                                                50,
+                                                            ),
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            btn_resp.rect,
+                                                            7.0,
+                                                            Stroke::new(2.0_f32, KEY_LOCK_GREEN),
+                                                            StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                }
+                                                if btn_resp.clicked() {
+                                                    if ui_state.selection
+                                                        != BrowserSelection::Playlist(pl.id)
+                                                    {
+                                                        ui_state
+                                                            .selected_playlist_item_ids
+                                                            .clear();
+                                                        ui_state.last_selected_playlist_idx = None;
+                                                    }
                                                     ui_state.selection =
                                                         BrowserSelection::Playlist(pl.id);
                                                     ui_state.target_playlist_id = Some(pl.id);
@@ -666,8 +903,10 @@ pub fn draw_browser_panel(
                                 .unwrap_or("Playlist");
                             draw_playlist_area(
                                 ui,
+                                ui_state,
                                 pid,
                                 pl_name,
+                                playlists,
                                 playlist_entries,
                                 automix,
                                 automix_cfg,
@@ -781,6 +1020,120 @@ fn render_hd_tree_node(
                 actions,
             );
         }
+    }
+}
+
+fn hd_file_drag_ref(file: &HdAudioFileEntry) -> DragTrackRef {
+    let display_title = file
+        .db_track
+        .as_ref()
+        .filter(|t| !t.title.is_empty())
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| file.stem.clone());
+    DragTrackRef::HdFile {
+        path: file.path.clone(),
+        display_title,
+        db_track: file.db_track.clone(),
+    }
+}
+
+fn build_hd_drag_items(
+    files: &[&HdAudioFileEntry],
+    selected: &BTreeSet<PathBuf>,
+    fallback_idx: usize,
+) -> Vec<DragTrackRef> {
+    if selected.len() > 1 && selected.contains(&files[fallback_idx].path) {
+        files
+            .iter()
+            .filter(|f| selected.contains(&f.path))
+            .map(|f| hd_file_drag_ref(f))
+            .collect()
+    } else {
+        vec![hd_file_drag_ref(files[fallback_idx])]
+    }
+}
+
+fn build_library_drag_items(
+    tracks: &[TrackRecord],
+    selected: &BTreeSet<i64>,
+    fallback_idx: usize,
+) -> Vec<DragTrackRef> {
+    if selected.len() > 1 && selected.contains(&tracks[fallback_idx].id) {
+        tracks
+            .iter()
+            .filter(|t| selected.contains(&t.id))
+            .map(|t| DragTrackRef::LibraryTrack { track: t.clone() })
+            .collect()
+    } else {
+        vec![DragTrackRef::LibraryTrack {
+            track: tracks[fallback_idx].clone(),
+        }]
+    }
+}
+
+fn build_playlist_drag_items(
+    entries: &[PlaylistEntry],
+    selected: &BTreeSet<i64>,
+    fallback_idx: usize,
+) -> Vec<DragTrackRef> {
+    if selected.len() > 1 && selected.contains(&entries[fallback_idx].item_id) {
+        entries
+            .iter()
+            .filter(|e| selected.contains(&e.item_id))
+            .map(|e| DragTrackRef::LibraryTrack {
+                track: e.track.clone(),
+            })
+            .collect()
+    } else {
+        vec![DragTrackRef::LibraryTrack {
+            track: entries[fallback_idx].track.clone(),
+        }]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_track_context_menu(
+    ui: &mut Ui,
+    playlists: &[PlaylistRecord],
+    exclude_playlist_id: Option<i64>,
+    load_auto: BrowserAction,
+    load_a: BrowserAction,
+    load_b: BrowserAction,
+    items_for_pl: impl FnOnce() -> Vec<DragTrackRef>,
+    actions: &mut Vec<BrowserAction>,
+) {
+    if ui.button("▶ Carregar no deck livre").clicked() {
+        actions.push(load_auto);
+        ui.close();
+    }
+    if ui.button("Carregar no Deck A").clicked() {
+        actions.push(load_a);
+        ui.close();
+    }
+    if ui.button("Carregar no Deck B").clicked() {
+        actions.push(load_b);
+        ui.close();
+    }
+    let targets: Vec<&PlaylistRecord> = playlists
+        .iter()
+        .filter(|p| exclude_playlist_id != Some(p.id))
+        .collect();
+    if !targets.is_empty() {
+        ui.separator();
+        let mut items_fn = Some(items_for_pl);
+        ui.menu_button("➕ Adicionar atalho à playlist", |ui| {
+            for pl in targets {
+                if ui.button(format!("♪ {}", pl.name)).clicked() {
+                    if let Some(build) = items_fn.take() {
+                        actions.push(BrowserAction::DropTracksToPlaylist {
+                            playlist_id: pl.id,
+                            items: build(),
+                        });
+                    }
+                    ui.close();
+                }
+            }
+        });
     }
 }
 
@@ -958,14 +1311,19 @@ fn draw_hd_area(
                                 }
                             });
                     }
-                    ui.label(
-                        RichText::new(format!(
+                    let status_text = if hd.loading_dir {
+                        "Carregando pasta...".to_string()
+                    } else {
+                        format!(
                             "{} pastas • {} músicas",
                             hd.subdirs.len(),
                             hd.audio_files.len()
-                        ))
-                        .size(scaled(13.0, font_scale))
-                        .color(TEXT_MUTED),
+                        )
+                    };
+                    ui.label(
+                        RichText::new(status_text)
+                            .size(scaled(13.0, font_scale))
+                            .color(if hd.loading_dir { DECK_A } else { TEXT_MUTED }),
                     );
                 });
             });
@@ -1031,7 +1389,8 @@ fn draw_hd_area(
         .id_salt("hd_browser_table")
         .striped(true)
         .resizable(true)
-        .sense(egui::Sense::click())
+        .drag_to_scroll(false)
+        .sense(egui::Sense::click_and_drag())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(38.0, font_scale))) // Tipo / ✔
         .column(Column::remainder().at_least(180.0)) // Nome / Título
@@ -1163,7 +1522,13 @@ fn draw_hd_area(
                         }
                     });
                 } else {
-                    let file = filtered_files[idx - filtered_dirs.len()];
+                    let file_idx = idx - filtered_dirs.len();
+                    let file = filtered_files[file_idx];
+                    let is_selected = ui_state.selected_hd_paths.contains(&file.path);
+                    row.set_selected(is_selected);
+
+                    let mut label_clicked = false;
+                    let mut label_drag_started = false;
                     let played = file
                         .db_track
                         .as_ref()
@@ -1181,7 +1546,7 @@ fn draw_hd_area(
                                 .on_hover_text("Reconhecida automaticamente como já tocada nesta sessão");
                         } else if file.is_video {
                             ui.label(RichText::new("▶").size(meta_sz).strong().color(DECK_A))
-                                .on_hover_text("Arquivo de vídeo (abre janela flutuante)");
+                                .on_hover_text("Arquivo de vídeo (abre tela limpa sem cabeçalho)");
                         } else {
                             ui.label(RichText::new("♪").size(meta_sz).color(TEXT_MUTED));
                         }
@@ -1200,15 +1565,45 @@ fn draw_hd_area(
                                     RichText::new(display_title).size(item_sz).color(col),
                                 )
                                 .truncate()
-                                .sense(egui::Sense::click()),
+                                .sense(egui::Sense::click_and_drag()),
                             )
                             .on_hover_text(format!(
-                                "{}\nDuplo clique: carregar no deck livre / parado",
+                                "{}\nDuplo clique: deck vazio/parado • Arraste para uma Playlist (atalho) ou Deck A / B",
                                 display_path_string(&file.path)
                             ));
-                        if resp.double_clicked() {
+                        if resp.drag_started_by(PointerButton::Primary) {
+                            label_drag_started = true;
+                        } else if resp.double_clicked() {
                             label_dbl_clicked = true;
+                        } else if resp.clicked() {
+                            label_clicked = true;
                         }
+                        resp.context_menu(|ui| {
+                            show_track_context_menu(
+                                ui,
+                                playlists,
+                                None,
+                                BrowserAction::HdLoadFileAuto {
+                                    path: file.path.clone(),
+                                },
+                                BrowserAction::HdLoadFile {
+                                    deck: DeckId::A,
+                                    path: file.path.clone(),
+                                },
+                                BrowserAction::HdLoadFile {
+                                    deck: DeckId::B,
+                                    path: file.path.clone(),
+                                },
+                                || {
+                                    build_hd_drag_items(
+                                        &filtered_files,
+                                        &ui_state.selected_hd_paths,
+                                        file_idx,
+                                    )
+                                },
+                                actions,
+                            );
+                        });
                     });
 
                     row.col(|ui| {
@@ -1225,11 +1620,41 @@ fn draw_hd_area(
                                     .color(TEXT_SECONDARY),
                             )
                             .truncate()
-                            .sense(egui::Sense::click()),
+                            .sense(egui::Sense::click_and_drag()),
                         );
-                        if resp.double_clicked() {
+                        if resp.drag_started_by(PointerButton::Primary) {
+                            label_drag_started = true;
+                        } else if resp.double_clicked() {
                             label_dbl_clicked = true;
+                        } else if resp.clicked() {
+                            label_clicked = true;
                         }
+                        resp.context_menu(|ui| {
+                            show_track_context_menu(
+                                ui,
+                                playlists,
+                                None,
+                                BrowserAction::HdLoadFileAuto {
+                                    path: file.path.clone(),
+                                },
+                                BrowserAction::HdLoadFile {
+                                    deck: DeckId::A,
+                                    path: file.path.clone(),
+                                },
+                                BrowserAction::HdLoadFile {
+                                    deck: DeckId::B,
+                                    path: file.path.clone(),
+                                },
+                                || {
+                                    build_hd_drag_items(
+                                        &filtered_files,
+                                        &ui_state.selected_hd_paths,
+                                        file_idx,
+                                    )
+                                },
+                                actions,
+                            );
+                        });
                     });
 
                     row.col(|ui| {
@@ -1322,12 +1747,98 @@ fn draw_hd_area(
                         });
                     });
 
-                    if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked())
+                    let row_resp = row.response();
+                    let drag_started = !action_btn_clicked
+                        && (label_drag_started || row_resp.drag_started_by(PointerButton::Primary));
+                    if drag_started {
+                        if !is_selected {
+                            ui_state.selected_hd_paths.clear();
+                            ui_state.selected_hd_paths.insert(file.path.clone());
+                            ui_state.last_selected_hd_idx = Some(file_idx);
+                        }
+                        let items = build_hd_drag_items(
+                            &filtered_files,
+                            &ui_state.selected_hd_paths,
+                            file_idx,
+                        );
+                        DragAndDrop::set_payload(
+                            &row_resp.ctx,
+                            DraggedTracksPayload {
+                                items,
+                                source_playlist_id: None,
+                            },
+                        );
+                        row_resp.ctx.set_cursor_icon(CursorIcon::Grabbing);
+                    } else if !action_btn_clicked && (label_dbl_clicked || row_resp.double_clicked())
                     {
                         actions.push(BrowserAction::HdLoadFileAuto {
                             path: file.path.clone(),
                         });
+                    } else if !action_btn_clicked && (label_clicked || row_resp.clicked()) {
+                        let mods = row_resp.ctx.input(|i| i.modifiers);
+                        if mods.shift
+                            && let Some(anchor) = ui_state.last_selected_hd_idx
+                            && anchor < filtered_files.len()
+                        {
+                            let (lo, hi) = if anchor <= file_idx {
+                                (anchor, file_idx)
+                            } else {
+                                (file_idx, anchor)
+                            };
+                            if !mods.command {
+                                ui_state.selected_hd_paths.clear();
+                            }
+                            for f in &filtered_files[lo..=hi] {
+                                ui_state.selected_hd_paths.insert(f.path.clone());
+                            }
+                        } else if mods.command {
+                            if !ui_state.selected_hd_paths.insert(file.path.clone()) {
+                                ui_state.selected_hd_paths.remove(&file.path);
+                            }
+                            ui_state.last_selected_hd_idx = Some(file_idx);
+                        } else {
+                            ui_state.selected_hd_paths.clear();
+                            ui_state.selected_hd_paths.insert(file.path.clone());
+                            ui_state.last_selected_hd_idx = Some(file_idx);
+                        }
+                        if !file.is_video {
+                            let cached_peaks = file
+                                .db_track
+                                .as_ref()
+                                .filter(|t| !t.waveform_peaks.is_empty())
+                                .map(|t| t.waveform_peaks.clone());
+                            actions.push(BrowserAction::PrefetchTrack {
+                                path: file.path.clone(),
+                                cached_peaks,
+                            });
+                        }
                     }
+                    row_resp.context_menu(|ui| {
+                        show_track_context_menu(
+                            ui,
+                            playlists,
+                            None,
+                            BrowserAction::HdLoadFileAuto {
+                                path: file.path.clone(),
+                            },
+                            BrowserAction::HdLoadFile {
+                                deck: DeckId::A,
+                                path: file.path.clone(),
+                            },
+                            BrowserAction::HdLoadFile {
+                                deck: DeckId::B,
+                                path: file.path.clone(),
+                            },
+                            || {
+                                build_hd_drag_items(
+                                    &filtered_files,
+                                    &ui_state.selected_hd_paths,
+                                    file_idx,
+                                )
+                            },
+                            actions,
+                        );
+                    });
                 }
             });
         });
@@ -1454,7 +1965,8 @@ fn draw_library_area(
         .id_salt("library_tracks_table")
         .striped(true)
         .resizable(true)
-        .sense(egui::Sense::click())
+        .drag_to_scroll(false)
+        .sense(egui::Sense::click_and_drag())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(38.0, font_scale))) // Played ✔
         .column(Column::remainder().at_least(170.0)) // Title
@@ -1504,7 +2016,11 @@ fn draw_library_area(
         })
         .body(|body| {
             body.rows(row_h, tracks.len(), |mut row| {
-                let track = &tracks[row.index()];
+                let idx = row.index();
+                let track = &tracks[idx];
+                let is_selected = ui_state.selected_library_ids.contains(&track.id);
+                row.set_selected(is_selected);
+
                 let is_video = is_supported_video_ext(Path::new(&track.path));
                 let text_col = if track.played_in_session {
                     KEY_LOCK_GREEN
@@ -1516,12 +2032,14 @@ fn draw_library_area(
                 let btn_h = scaled(24.0, font_scale);
                 let mut action_btn_clicked = false;
                 let mut label_dbl_clicked = false;
+                let mut label_clicked = false;
+                let mut label_drag_started = false;
 
                 row.col(|ui| {
                     let (badge, col, tip) = if track.played_in_session {
                         ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
+                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)")
                     } else {
                         ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
@@ -1541,15 +2059,45 @@ fn draw_library_area(
                                 RichText::new(title_text).size(item_sz).color(text_col),
                             )
                             .truncate()
-                            .sense(egui::Sense::click()),
+                            .sense(egui::Sense::click_and_drag()),
                         )
                         .on_hover_text(format!(
-                            "{}\nDuplo clique: carregar no deck livre",
+                            "{}\nDuplo clique: deck vazio/parado • Arraste para uma Playlist (atalho) ou Deck A / B",
                             display_path_string(Path::new(&track.path))
                         ));
-                    if r.double_clicked() {
+                    if r.drag_started_by(PointerButton::Primary) {
+                        label_drag_started = true;
+                    } else if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
+                    r.context_menu(|ui| {
+                        show_track_context_menu(
+                            ui,
+                            playlists,
+                            None,
+                            BrowserAction::LoadTrackAuto {
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::A,
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::B,
+                                track: Box::new(track.clone()),
+                            },
+                            || {
+                                build_library_drag_items(
+                                    tracks,
+                                    &ui_state.selected_library_ids,
+                                    idx,
+                                )
+                            },
+                            actions,
+                        );
+                    });
                 });
 
                 row.col(|ui| {
@@ -1560,11 +2108,41 @@ fn draw_library_area(
                                 .color(TEXT_SECONDARY),
                         )
                         .truncate()
-                        .sense(egui::Sense::click()),
+                        .sense(egui::Sense::click_and_drag()),
                     );
-                    if r.double_clicked() {
+                    if r.drag_started_by(PointerButton::Primary) {
+                        label_drag_started = true;
+                    } else if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
+                    r.context_menu(|ui| {
+                        show_track_context_menu(
+                            ui,
+                            playlists,
+                            None,
+                            BrowserAction::LoadTrackAuto {
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::A,
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::B,
+                                track: Box::new(track.clone()),
+                            },
+                            || {
+                                build_library_drag_items(
+                                    tracks,
+                                    &ui_state.selected_library_ids,
+                                    idx,
+                                )
+                            },
+                            actions,
+                        );
+                    });
                 });
 
                 row.col(|ui| {
@@ -1658,11 +2236,94 @@ fn draw_library_area(
                     });
                 });
 
-                if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked()) {
+                let row_resp = row.response();
+                let drag_started = !action_btn_clicked
+                    && (label_drag_started || row_resp.drag_started_by(PointerButton::Primary));
+                if drag_started {
+                    if !is_selected {
+                        ui_state.selected_library_ids.clear();
+                        ui_state.selected_library_ids.insert(track.id);
+                        ui_state.last_selected_library_idx = Some(idx);
+                    }
+                    let items =
+                        build_library_drag_items(tracks, &ui_state.selected_library_ids, idx);
+                    DragAndDrop::set_payload(
+                        &row_resp.ctx,
+                        DraggedTracksPayload {
+                            items,
+                            source_playlist_id: None,
+                        },
+                    );
+                    row_resp.ctx.set_cursor_icon(CursorIcon::Grabbing);
+                } else if !action_btn_clicked && (label_dbl_clicked || row_resp.double_clicked()) {
                     actions.push(BrowserAction::LoadTrackAuto {
                         track: Box::new(track.clone()),
                     });
+                } else if !action_btn_clicked && (label_clicked || row_resp.clicked()) {
+                    let mods = row_resp.ctx.input(|i| i.modifiers);
+                    if mods.shift
+                        && let Some(anchor) = ui_state.last_selected_library_idx
+                        && anchor < tracks.len()
+                    {
+                        let (lo, hi) = if anchor <= idx {
+                            (anchor, idx)
+                        } else {
+                            (idx, anchor)
+                        };
+                        if !mods.command {
+                            ui_state.selected_library_ids.clear();
+                        }
+                        for t in &tracks[lo..=hi] {
+                            ui_state.selected_library_ids.insert(t.id);
+                        }
+                    } else if mods.command {
+                        if !ui_state.selected_library_ids.insert(track.id) {
+                            ui_state.selected_library_ids.remove(&track.id);
+                        }
+                        ui_state.last_selected_library_idx = Some(idx);
+                    } else {
+                        ui_state.selected_library_ids.clear();
+                        ui_state.selected_library_ids.insert(track.id);
+                        ui_state.last_selected_library_idx = Some(idx);
+                    }
+                    if !is_video {
+                        let cached_peaks = if track.waveform_peaks.is_empty() {
+                            None
+                        } else {
+                            Some(track.waveform_peaks.clone())
+                        };
+                        actions.push(BrowserAction::PrefetchTrack {
+                            path: PathBuf::from(&track.path),
+                            cached_peaks,
+                        });
+                    }
                 }
+                row_resp.context_menu(|ui| {
+                    show_track_context_menu(
+                        ui,
+                        playlists,
+                        None,
+                        BrowserAction::LoadTrackAuto {
+                            track: Box::new(track.clone()),
+                        },
+                        BrowserAction::LoadTrack {
+                            deck: DeckId::A,
+                            track: Box::new(track.clone()),
+                        },
+                        BrowserAction::LoadTrack {
+                            deck: DeckId::B,
+                            track: Box::new(track.clone()),
+                        },
+                        || {
+                            build_library_drag_items(
+                                tracks,
+                                &ui_state.selected_library_ids,
+                                idx,
+                            )
+                        },
+                        actions,
+                    );
+                });
             });
         });
 }
@@ -1707,8 +2368,10 @@ fn sort_header_btn(
 #[allow(clippy::too_many_arguments)]
 fn draw_playlist_area(
     ui: &mut Ui,
+    ui_state: &mut BrowserUiState,
     playlist_id: i64,
     playlist_name: &str,
+    playlists: &[PlaylistRecord],
     entries: &[PlaylistEntry],
     automix: &AutomixController,
     cfg: &mut AutomixConfig,
@@ -1785,10 +2448,14 @@ fn draw_playlist_area(
                         .color(TEXT_MUTED),
                 );
                 ui.spacing_mut().slider_width = 76.0;
-                if ui
-                    .add(Slider::new(&mut cfg.crossfade_secs, 2.0..=16.0).step_by(1.0).suffix("s"))
-                    .changed()
-                {
+                let xf_resp = ui
+                    .add(
+                        Slider::new(&mut cfg.crossfade_secs, 2.0..=16.0)
+                            .step_by(1.0)
+                            .suffix("s"),
+                    )
+                    .on_hover_text("Duplo clique para voltar a 6s");
+                if slider_reset_on_double_click(ui, &xf_resp, &mut cfg.crossfade_secs, 6.0) {
                     cfg.trigger_remaining_secs = cfg.crossfade_secs + 1.0;
                     actions.push(BrowserAction::SaveAutomixConfig);
                 }
@@ -1840,7 +2507,8 @@ fn draw_playlist_area(
         .id_salt("playlist_items_table")
         .striped(true)
         .resizable(true)
-        .sense(egui::Sense::click())
+        .drag_to_scroll(false)
+        .sense(egui::Sense::click_and_drag())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(scaled(34.0, font_scale))) // #
         .column(Column::exact(scaled(36.0, font_scale))) // ✔
@@ -1898,6 +2566,9 @@ fn draw_playlist_area(
                 let idx = row.index();
                 let entry = &entries[idx];
                 let track = &entry.track;
+                let is_selected = ui_state.selected_playlist_item_ids.contains(&entry.item_id);
+                row.set_selected(is_selected);
+
                 let is_video = is_supported_video_ext(Path::new(&track.path));
                 let is_current = is_this_automix && automix.current_queue_index == Some(idx);
 
@@ -1913,6 +2584,8 @@ fn draw_playlist_area(
                 let btn_h = scaled(24.0, font_scale);
                 let mut action_btn_clicked = false;
                 let mut label_dbl_clicked = false;
+                let mut label_clicked = false;
+                let mut label_drag_started = false;
 
                 row.col(|ui| {
                     ui.label(
@@ -1926,7 +2599,7 @@ fn draw_playlist_area(
                     let (badge, col, tip) = if track.played_in_session {
                         ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela flutuante ao carregar)")
+                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)")
                     } else {
                         ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
@@ -1950,12 +2623,44 @@ fn draw_playlist_area(
                                     .color(row_col),
                             )
                             .truncate()
-                            .sense(egui::Sense::click()),
+                            .sense(egui::Sense::click_and_drag()),
                         )
-                        .on_hover_text("Duplo clique: carregar no deck livre");
-                    if r.double_clicked() {
+                        .on_hover_text(
+                            "Duplo clique: deck vazio/parado • Arraste para outra Playlist (atalho) ou Deck A / B",
+                        );
+                    if r.drag_started_by(PointerButton::Primary) {
+                        label_drag_started = true;
+                    } else if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
+                    r.context_menu(|ui| {
+                        show_track_context_menu(
+                            ui,
+                            playlists,
+                            Some(playlist_id),
+                            BrowserAction::LoadTrackAuto {
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::A,
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::B,
+                                track: Box::new(track.clone()),
+                            },
+                            || {
+                                build_playlist_drag_items(
+                                    entries,
+                                    &ui_state.selected_playlist_item_ids,
+                                    idx,
+                                )
+                            },
+                            actions,
+                        );
+                    });
                 });
 
                 row.col(|ui| {
@@ -1966,11 +2671,41 @@ fn draw_playlist_area(
                                 .color(TEXT_SECONDARY),
                         )
                         .truncate()
-                        .sense(egui::Sense::click()),
+                        .sense(egui::Sense::click_and_drag()),
                     );
-                    if r.double_clicked() {
+                    if r.drag_started_by(PointerButton::Primary) {
+                        label_drag_started = true;
+                    } else if r.double_clicked() {
                         label_dbl_clicked = true;
+                    } else if r.clicked() {
+                        label_clicked = true;
                     }
+                    r.context_menu(|ui| {
+                        show_track_context_menu(
+                            ui,
+                            playlists,
+                            Some(playlist_id),
+                            BrowserAction::LoadTrackAuto {
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::A,
+                                track: Box::new(track.clone()),
+                            },
+                            BrowserAction::LoadTrack {
+                                deck: DeckId::B,
+                                track: Box::new(track.clone()),
+                            },
+                            || {
+                                build_playlist_drag_items(
+                                    entries,
+                                    &ui_state.selected_playlist_item_ids,
+                                    idx,
+                                )
+                            },
+                            actions,
+                        );
+                    });
                 });
 
                 row.col(|ui| {
@@ -2078,11 +2813,97 @@ fn draw_playlist_area(
                     });
                 });
 
-                if !action_btn_clicked && (label_dbl_clicked || row.response().double_clicked()) {
+                let row_resp = row.response();
+                let drag_started = !action_btn_clicked
+                    && (label_drag_started || row_resp.drag_started_by(PointerButton::Primary));
+                if drag_started {
+                    if !is_selected {
+                        ui_state.selected_playlist_item_ids.clear();
+                        ui_state.selected_playlist_item_ids.insert(entry.item_id);
+                        ui_state.last_selected_playlist_idx = Some(idx);
+                    }
+                    let items = build_playlist_drag_items(
+                        entries,
+                        &ui_state.selected_playlist_item_ids,
+                        idx,
+                    );
+                    DragAndDrop::set_payload(
+                        &row_resp.ctx,
+                        DraggedTracksPayload {
+                            items,
+                            source_playlist_id: Some(playlist_id),
+                        },
+                    );
+                    row_resp.ctx.set_cursor_icon(CursorIcon::Grabbing);
+                } else if !action_btn_clicked && (label_dbl_clicked || row_resp.double_clicked()) {
                     actions.push(BrowserAction::LoadTrackAuto {
                         track: Box::new(track.clone()),
                     });
+                } else if !action_btn_clicked && (label_clicked || row_resp.clicked()) {
+                    let mods = row_resp.ctx.input(|i| i.modifiers);
+                    if mods.shift
+                        && let Some(anchor) = ui_state.last_selected_playlist_idx
+                        && anchor < entries.len()
+                    {
+                        let (lo, hi) = if anchor <= idx {
+                            (anchor, idx)
+                        } else {
+                            (idx, anchor)
+                        };
+                        if !mods.command {
+                            ui_state.selected_playlist_item_ids.clear();
+                        }
+                        for e in &entries[lo..=hi] {
+                            ui_state.selected_playlist_item_ids.insert(e.item_id);
+                        }
+                    } else if mods.command {
+                        if !ui_state.selected_playlist_item_ids.insert(entry.item_id) {
+                            ui_state.selected_playlist_item_ids.remove(&entry.item_id);
+                        }
+                        ui_state.last_selected_playlist_idx = Some(idx);
+                    } else {
+                        ui_state.selected_playlist_item_ids.clear();
+                        ui_state.selected_playlist_item_ids.insert(entry.item_id);
+                        ui_state.last_selected_playlist_idx = Some(idx);
+                    }
+                    if !is_video {
+                        let cached_peaks = if track.waveform_peaks.is_empty() {
+                            None
+                        } else {
+                            Some(track.waveform_peaks.clone())
+                        };
+                        actions.push(BrowserAction::PrefetchTrack {
+                            path: PathBuf::from(&track.path),
+                            cached_peaks,
+                        });
+                    }
                 }
+                row_resp.context_menu(|ui| {
+                    show_track_context_menu(
+                        ui,
+                        playlists,
+                        Some(playlist_id),
+                        BrowserAction::LoadTrackAuto {
+                            track: Box::new(track.clone()),
+                        },
+                        BrowserAction::LoadTrack {
+                            deck: DeckId::A,
+                            track: Box::new(track.clone()),
+                        },
+                        BrowserAction::LoadTrack {
+                            deck: DeckId::B,
+                            track: Box::new(track.clone()),
+                        },
+                        || {
+                            build_playlist_drag_items(
+                                entries,
+                                &ui_state.selected_playlist_item_ids,
+                                idx,
+                            )
+                        },
+                        actions,
+                    );
+                });
             });
         });
 }

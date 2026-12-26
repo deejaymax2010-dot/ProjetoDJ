@@ -3,8 +3,8 @@ use crate::config::{AudioConfig, ChannelRouting};
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, Device, FromSample, HostId, I24, SampleFormat, SizedSample, Stream, StreamConfig,
-    SupportedBufferSize, U24,
+    BufferSize, Device, FromSample, HostId, I24, Sample, SampleFormat, SizedSample, Stream,
+    StreamConfig, SupportedBufferSize, U24,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -978,7 +978,7 @@ where
                 };
                 for (dst, &src) in frame.samples[..copy_ch].iter_mut().zip(chunk[..copy_ch].iter())
                 {
-                    let v = f32::from_sample(src);
+                    let v = <f32 as Sample>::from_sample(src);
                     *dst = if v.is_finite() { v } else { 0.0 };
                 }
                 push_frame(frame);

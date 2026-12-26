@@ -75,7 +75,7 @@ fn draw_eq_curve_graph(ui: &mut Ui, ch: &MiniMixChannelConfig, sr: f64, height: 
     p.rect_stroke(
         rect,
         7.0,
-        Stroke::new(1.0, BORDER_SUBTLE),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
         StrokeKind::Inside,
     );
 
@@ -93,7 +93,7 @@ fn draw_eq_curve_graph(ui: &mut Ui, ch: &MiniMixChannelConfig, sr: f64, height: 
         } else {
             Color32::from_rgb(30, 34, 42)
         };
-        p.line_segment([Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)], Stroke::new(1.0, col));
+        p.line_segment([Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)], Stroke::new(1.0_f32, col));
         p.text(
             Pos2::new(rect.min.x + 4.0, y),
             egui::Align2::LEFT_CENTER,
@@ -120,7 +120,7 @@ fn draw_eq_curve_graph(ui: &mut Ui, ch: &MiniMixChannelConfig, sr: f64, height: 
         let x = freq_to_x(f);
         p.line_segment(
             [Pos2::new(x, inner.min.y), Pos2::new(x, inner.max.y)],
-            Stroke::new(1.0, Color32::from_rgb(28, 31, 38)),
+            Stroke::new(1.0_f32, Color32::from_rgb(28, 31, 38)),
         );
         p.text(
             Pos2::new(x, rect.max.y - 2.0),
@@ -164,7 +164,7 @@ fn draw_eq_curve_graph(ui: &mut Ui, ch: &MiniMixChannelConfig, sr: f64, height: 
             fill_col,
         );
     }
-    p.add(egui::Shape::line(pts, Stroke::new(2.0, curve_col)));
+    p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, curve_col)));
 
     // Marcador de faixa telefônica
     if ch.phone_enabled {
@@ -197,7 +197,7 @@ pub fn draw_minimix_tab(
     // Barra de status superior do Mini Mix
     Frame::new()
         .fill(BG_PANEL)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(9.0)
         .inner_margin(Vec2::new(10.0, 7.0))
         .show(ui, |ui| {
@@ -356,7 +356,7 @@ pub fn draw_minimix_tab(
                 ui.add_space(5.0);
                 Frame::new()
                     .fill(BG_INPUT)
-                    .stroke(Stroke::new(1.0, DECK_A))
+                    .stroke(Stroke::new(1.0_f32, DECK_A))
                     .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -391,7 +391,7 @@ pub fn draw_minimix_tab(
             |ui| {
                 Frame::new()
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .corner_radius(10.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -452,7 +452,7 @@ pub fn draw_minimix_tab(
                                                 BG_ELEVATED
                                             })
                                             .stroke(Stroke::new(
-                                                if is_sel { 1.8 } else { 1.0 },
+                                                if is_sel { 1.8_f32 } else { 1.0_f32 },
                                                 if is_sel { DECK_A } else { BORDER_SUBTLE },
                                             ))
                                             .corner_radius(8.0)
@@ -674,7 +674,7 @@ pub fn draw_minimix_tab(
                                     let mut master_v = audio.mixer.master_vol();
                                     Frame::new()
                                         .fill(Color32::from_rgb(20, 26, 32))
-                                        .stroke(Stroke::new(1.0, DECK_A))
+                                        .stroke(Stroke::new(1.0_f32, DECK_A))
                                         .corner_radius(8.0)
                                         .inner_margin(Vec2::new(5.0, 6.0))
                                         .show(ui, |ui| {
@@ -711,7 +711,7 @@ pub fn draw_minimix_tab(
                                     let mut sp_v = audio.sampler.shared.master_vol();
                                     Frame::new()
                                         .fill(Color32::from_rgb(28, 22, 34))
-                                        .stroke(Stroke::new(1.0, AUTOMIX_PURPLE))
+                                        .stroke(Stroke::new(1.0_f32, AUTOMIX_PURPLE))
                                         .corner_radius(8.0)
                                         .inner_margin(Vec2::new(5.0, 6.0))
                                         .show(ui, |ui| {
@@ -757,7 +757,7 @@ pub fn draw_minimix_tab(
             |ui| {
                 Frame::new()
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .corner_radius(10.0)
                     .inner_margin(10.0)
                     .show(ui, |ui| {
@@ -859,7 +859,7 @@ pub fn draw_minimix_tab(
                                 // Entrada & EQ 4 bandas + HPF
                                 Frame::new()
                                     .fill(BG_INPUT)
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                     .corner_radius(7.0)
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
@@ -910,7 +910,7 @@ pub fn draw_minimix_tab(
                                 // Voz de Telefone / Rádio / Megafone
                                 Frame::new()
                                     .fill(BG_INPUT)
-                                    .stroke(Stroke::new(1.0, if ch.phone_enabled { WARN_AMBER } else { BORDER_SUBTLE }))
+                                    .stroke(Stroke::new(1.0_f32, if ch.phone_enabled { WARN_AMBER } else { BORDER_SUBTLE }))
                                     .corner_radius(7.0)
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
@@ -956,7 +956,7 @@ pub fn draw_minimix_tab(
                                 // Gate & Compressor Vocal
                                 Frame::new()
                                     .fill(BG_INPUT)
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                     .corner_radius(7.0)
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
@@ -982,7 +982,7 @@ pub fn draw_minimix_tab(
                                 // Reverb Estéreo
                                 Frame::new()
                                     .fill(BG_INPUT)
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                     .corner_radius(7.0)
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
@@ -1013,7 +1013,7 @@ pub fn draw_minimix_tab(
                                 // Delay Estéreo + BPM Sync + Echo Hold
                                 Frame::new()
                                     .fill(BG_INPUT)
-                                    .stroke(Stroke::new(1.0, if ch.delay_echo_hold { AUTOMIX_PURPLE } else { BORDER_SUBTLE }))
+                                    .stroke(Stroke::new(1.0_f32, if ch.delay_echo_hold { AUTOMIX_PURPLE } else { BORDER_SUBTLE }))
                                     .corner_radius(7.0)
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
@@ -1068,7 +1068,7 @@ pub fn draw_minimix_tab(
                                 // Auto-Ducking
                                 Frame::new()
                                     .fill(BG_INPUT)
-                                    .stroke(Stroke::new(1.0, if ch.duck_enabled { AUTOMIX_PURPLE } else { BORDER_SUBTLE }))
+                                    .stroke(Stroke::new(1.0_f32, if ch.duck_enabled { AUTOMIX_PURPLE } else { BORDER_SUBTLE }))
                                     .corner_radius(7.0)
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
@@ -1275,7 +1275,7 @@ fn draw_deck_fx_controls(
 
     Frame::new()
         .fill(BG_INPUT)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(7.0)
         .inner_margin(8.0)
         .show(ui, |ui| {

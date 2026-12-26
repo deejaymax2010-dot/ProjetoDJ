@@ -550,6 +550,12 @@ pub struct MiniMixShared {
     pub panic_active: AtomicBool,
 }
 
+impl Default for MiniMixShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MiniMixShared {
     pub fn new() -> Self {
         Self {

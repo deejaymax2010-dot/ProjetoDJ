@@ -1364,7 +1364,7 @@ impl RustDjApp {
 
         let frame_resp = Frame::new()
             .fill(BG_INPUT)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(7.0)
             .inner_margin(5.0)
             .show(ui, |ui| {

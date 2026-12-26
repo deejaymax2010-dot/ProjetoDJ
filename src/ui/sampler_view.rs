@@ -7,9 +7,9 @@ use crate::audio::sampler::{
 use crate::config::{ShortcutAction, ShortcutsConfig};
 use crate::ui::browser_view::{DragHoverTarget, DragTrackRef, DraggedTracksPayload};
 use crate::ui::theme::{
-    AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE,
-    DARK_TEXT_ON_ACCENT, DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARN_AMBER, WARN_RED, scaled, slider_reset_on_double_click,
+    AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT,
+    DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER, WARN_RED,
+    scaled, slider_reset_on_double_click,
 };
 use egui::{
     Align, Button, Color32, DragAndDrop, Frame, Layout, Pos2, Rect, RichText, Sense, Slider,
@@ -178,7 +178,7 @@ pub fn draw_sideview_sampler_panel(
                 } else {
                     BORDER_SUBTLE
                 };
-                let border_w = if active || ((is_dragging_tracks || os_files_hovered) && over_pad) {
+                let border_w: f32 = if active || ((is_dragging_tracks || os_files_hovered) && over_pad) {
                     2.0
                 } else {
                     1.1
@@ -255,14 +255,14 @@ pub fn draw_sideview_sampler_panel(
                     let bw = (rect.width() - 12.0).max(4.0);
                     p.line_segment(
                         [Pos2::new(x0, bar_y), Pos2::new(x0 + bw, bar_y)],
-                        Stroke::new(3.0, Color32::from_black_alpha(120)),
+                        Stroke::new(3.0_f32, Color32::from_black_alpha(120)),
                     );
                     p.line_segment(
                         [
                             Pos2::new(x0, bar_y),
                             Pos2::new(x0 + bw * progress.clamp(0.0, 1.0), bar_y),
                         ],
-                        Stroke::new(3.0, accent),
+                        Stroke::new(3.0_f32, accent),
                     );
                 }
 
@@ -396,7 +396,7 @@ pub fn draw_sideview_sampler_panel(
                 } else {
                     BG_ELEVATED
                 })
-                .stroke(Stroke::new(1.0, AUTOMIX_PURPLE))
+                .stroke(Stroke::new(1.0_f32, AUTOMIX_PURPLE))
                 .min_size(Vec2::new(half_w, scaled(26.0, font_scale))),
             )
             .on_hover_text("Abaixa levemente a música dos Decks enquanto qualquer sample toca")
@@ -467,7 +467,7 @@ pub fn draw_pad_editor_modal(
             // Waveform com marcadores IN / OUT
             Frame::new()
                 .fill(BG_INPUT)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(8.0)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
@@ -478,7 +478,7 @@ pub fn draw_pad_editor_modal(
                     let mid = rect.center().y;
                     p.line_segment(
                         [Pos2::new(rect.min.x, mid), Pos2::new(rect.max.x, mid)],
-                        Stroke::new(1.0, BORDER_STRONG),
+                        Stroke::new(1.0_f32, BORDER_STRONG),
                     );
                     if let Some(audio) = &wf_audio {
                         let peaks = &audio.waveform_peaks;
@@ -509,7 +509,7 @@ pub fn draw_pad_editor_modal(
                             let px = rect.min.x + (pad.trim_start + progress * span) * rect.width();
                             p.line_segment(
                                 [Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)],
-                                Stroke::new(2.0, Color32::WHITE),
+                                Stroke::new(2.0_f32, Color32::WHITE),
                             );
                         }
                     } else {
@@ -526,11 +526,11 @@ pub fn draw_pad_editor_modal(
                     let out_x = rect.min.x + pad.trim_end.clamp(0.02, 1.0) * rect.width();
                     p.line_segment(
                         [Pos2::new(in_x, rect.min.y), Pos2::new(in_x, rect.max.y)],
-                        Stroke::new(2.0, KEY_LOCK_GREEN),
+                        Stroke::new(2.0_f32, KEY_LOCK_GREEN),
                     );
                     p.line_segment(
                         [Pos2::new(out_x, rect.min.y), Pos2::new(out_x, rect.max.y)],
-                        Stroke::new(2.0, WARN_RED),
+                        Stroke::new(2.0_f32, WARN_RED),
                     );
                 });
 
@@ -598,7 +598,7 @@ pub fn draw_pad_editor_modal(
                     let (r, rp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                     ui.painter().circle_filled(r.center(), 8.0, col);
                     if selected {
-                        ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(2.0, Color32::WHITE));
+                        ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(2.0_f32, Color32::WHITE));
                     }
                     if rp.clicked() {
                         pad.color_idx = ci as u8;
@@ -707,9 +707,4 @@ pub fn draw_pad_editor_modal(
         ui_state.editor_pad_idx = None;
     }
     actions
-}
-
-#[allow(dead_code)]
-pub fn _panel_color_hint() -> Color32 {
-    BG_PANEL
 }

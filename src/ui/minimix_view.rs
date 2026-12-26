@@ -915,12 +915,13 @@ pub fn draw_minimix_tab(
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
+                                            let phone_col = if ch.phone_enabled { WARN_AMBER } else { TEXT_PRIMARY };
                                             changed |= ui
                                                 .checkbox(
                                                     &mut ch.phone_enabled,
                                                     RichText::new("📞 VOZ TELEFONE / RÁDIO / MEGAFONE")
                                                         .strong()
-                                                        .color(if ch.phone_enabled { WARN_AMBER } else { TEXT_PRIMARY }),
+                                                        .color(phone_col),
                                                 )
                                                 .changed();
                                         });

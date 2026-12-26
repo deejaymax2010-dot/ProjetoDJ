@@ -68,6 +68,10 @@ pub enum DragHoverTarget {
         deck: DeckId,
         is_playing: bool,
     },
+    SamplePad {
+        pad_idx: usize,
+        label: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,10 +198,14 @@ pub fn draw_browser_panel(
         .corner_radius(10.0)
         .inner_margin(8.0)
         .show(ui, |ui| {
-            let avail_w = ui.available_width().max(600.0);
+            let avail_w = ui.available_width().max(420.0);
             let avail_h = ui.available_height().max(220.0);
-            let sidebar_w = (244.0 * font_scale.max(1.0)).min(295.0);
-            let right_w = (avail_w - sidebar_w - 8.0).max(320.0);
+            let sidebar_w = if avail_w < 920.0 {
+                (205.0 * font_scale.max(1.0)).min(235.0)
+            } else {
+                (238.0 * font_scale.max(1.0)).min(285.0)
+            };
+            let right_w = (avail_w - sidebar_w - 8.0).max(200.0);
 
             ui.horizontal_top(|ui| {
                 // LEFT SIDEBAR: Explicit top-down layout so sections stack cleanly

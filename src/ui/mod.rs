@@ -1,7 +1,9 @@
 pub mod audio_settings;
 pub mod browser_view;
 pub mod deck_view;
+pub mod minimix_view;
 pub mod mixer_view;
+pub mod sampler_view;
 pub mod theme;
 
 use crate::analysis::{AnalysisResult, AnalysisWorker};
@@ -9,24 +11,33 @@ use crate::audio::AudioEngine;
 use crate::audio::deck::DeckId;
 use crate::audio::decode::{TrackAudio, decode_audio_file_cancellable};
 use crate::audio::dsp::{equal_power_crossfade, lufs_gain_multiplier};
+use crate::audio::sampler::{PADS_PER_BANK, SampleAudio, TOTAL_SAMPLER_PADS};
 use crate::automix::{AutomixAction, AutomixController, DeckSnapshot, compute_sync_ratio};
-use crate::config::{AppConfig, ShortcutAction, db_path_for};
+use crate::config::{AppConfig, ChannelRouting, ShortcutAction, db_path_for};
 use crate::library::db::{LibraryDb, PlaylistEntry, PlaylistRecord, SearchFilter, TrackRecord};
 use crate::library::fs_browser::HdBrowserState;
 use crate::library::{
     FolderWatcher, ScanProgress, canonical_path_string, display_path_string, index_single_file,
     is_supported_media_ext, is_supported_video_ext, scan_folders_bg,
 };
-use crate::ui::audio_settings::{AudioSettingsModal, SettingsTab, shortcut_triggered};
+use crate::ui::audio_settings::{
+    AudioSettingsModal, SettingsTab, shortcut_released, shortcut_triggered,
+};
 use crate::ui::browser_view::{
     BrowserAction, BrowserSelection, BrowserUiState, DragHoverTarget, DragTrackRef,
     DraggedTracksPayload, draw_browser_panel,
 };
 use crate::ui::deck_view::{DeckUiAction, DeckUiState, draw_deck_panel};
+use crate::ui::minimix_view::{
+    MiniMixUiAction, MiniMixUiState, draw_minimix_tab, draw_sideview_effects_panel,
+};
 use crate::ui::mixer_view::draw_mixer_panel;
+use crate::ui::sampler_view::{
+    SamplerUiAction, SamplerUiState, draw_pad_editor_modal, draw_sideview_sampler_panel,
+};
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BG_MAIN, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT,
-    DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED,
+    DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER, WARN_RED,
     apply_studio_theme, draw_pill, draw_vu_meter_horizontal, scaled, slider_reset_on_double_click,
 };
 use crate::video::FloatingVideoPlayer;
@@ -36,6 +47,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainTab {
+    DjDecks,
+    MiniMix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideviewTab {
+    Sample,
+    Playlist,
+    Effects,
+}
+
+struct LoadedSampleMsg {
+    pad_idx: usize,
+    path: PathBuf,
+    auto_rename: bool,
+    audio: Result<Arc<SampleAudio>, String>,
+}
 
 struct LoadedTrackMsg {
     deck: DeckId,
@@ -178,6 +209,15 @@ pub struct RustDjApp {
     automix: AutomixController,
     video_player: FloatingVideoPlayer,
 
+    active_main_tab: MainTab,
+    sideview_tab: SideviewTab,
+    sideview_playlist_id: Option<i64>,
+    sideview_playlist_entries: Vec<PlaylistEntry>,
+    sampler_ui: SamplerUiState,
+    minimix_ui: MiniMixUiState,
+    sample_load_tx: Sender<LoadedSampleMsg>,
+    sample_load_rx: Receiver<LoadedSampleMsg>,
+
     deck_a_ui: DeckUiState,
     deck_b_ui: DeckUiState,
     deck_a_is_video: bool,
@@ -233,7 +273,7 @@ impl RustDjApp {
 
         let database_path = db_path_for(&config);
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
-        let audio = AudioEngine::start(&config.audio);
+        let audio = AudioEngine::start(&config.audio, &config.sampler, &config.minimix);
         audio.deck_a.set_tempo(1.0, config.default_key_lock);
         audio.deck_b.set_tempo(1.0, config.default_key_lock);
         let analyzer = AnalysisWorker::start(database_path.clone());
@@ -259,6 +299,7 @@ impl RustDjApp {
 
         let (load_tx, load_rx) = unbounded();
         let (prefetch_tx, prefetch_rx) = unbounded();
+        let (sample_load_tx, sample_load_rx) = unbounded();
         let audio_modal = AudioSettingsModal::new(&config.audio);
         let default_pitch = config.default_pitch_range_pct.clamp(8.0, 50.0);
         let start_fs = config.start_fullscreen;
@@ -279,6 +320,14 @@ impl RustDjApp {
             folder_watcher,
             automix: AutomixController::new(),
             video_player: FloatingVideoPlayer::new(),
+            active_main_tab: MainTab::DjDecks,
+            sideview_tab: SideviewTab::Sample,
+            sideview_playlist_id: None,
+            sideview_playlist_entries: Vec::new(),
+            sampler_ui: SamplerUiState::default(),
+            minimix_ui: MiniMixUiState::default(),
+            sample_load_tx,
+            sample_load_rx,
             deck_a_ui,
             deck_b_ui,
             deck_a_is_video: false,
@@ -326,6 +375,16 @@ impl RustDjApp {
                 format!("Placa externa indisponível — usando placa interna: {dev}"),
                 false,
             );
+        }
+
+        // Pre-carrega samples salvos em RAM em segundo plano sem bloquear abertura
+        for (idx, pad) in app.config.sampler.pads.clone().into_iter().enumerate() {
+            if let Some(fp) = pad.file_path {
+                let p = PathBuf::from(fp);
+                if p.is_file() {
+                    app.spawn_load_sample_pad(idx, p, false);
+                }
+            }
         }
 
         app.refresh_all_views();
@@ -379,6 +438,18 @@ impl RustDjApp {
             }
         } else {
             self.automix_entries_cache.clear();
+        }
+        let valid_side_pid = self
+            .sideview_playlist_id
+            .filter(|id| self.playlists_cache.iter().any(|p| p.id == *id));
+        self.sideview_playlist_id = valid_side_pid
+            .or(self.automix.active_playlist_id)
+            .or_else(|| self.playlists_cache.first().map(|p| p.id));
+        if let Some(spid) = self.sideview_playlist_id {
+            self.sideview_playlist_entries =
+                self.db.get_playlist_tracks(spid).unwrap_or_default();
+        } else {
+            self.sideview_playlist_entries.clear();
         }
     }
 
@@ -1042,7 +1113,458 @@ impl RustDjApp {
         self.spawn_deck_decode(deck, generation, track);
     }
 
+    fn spawn_load_sample_pad(&self, pad_idx: usize, path: PathBuf, auto_rename: bool) {
+        if pad_idx >= TOTAL_SAMPLER_PADS {
+            return;
+        }
+        let tx = self.sample_load_tx.clone();
+        std::thread::spawn(move || {
+            let res = decode_audio_file_cancellable(&path, None, None)
+                .map(|t| Arc::new(SampleAudio::from_stereo_i16(t.pcm_i16, t.sample_rate)))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(LoadedSampleMsg {
+                pad_idx,
+                path,
+                auto_rename,
+                audio: res,
+            });
+        });
+    }
+
+    fn handle_sampler_actions(&mut self, actions: Vec<SamplerUiAction>) {
+        for act in actions {
+            match act {
+                SamplerUiAction::SaveConfig => {
+                    let _ = self.config.save();
+                }
+                SamplerUiAction::LoadPadFileDialog(pad_idx) => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Áudio", &["wav", "mp3", "flac", "ogg", "m4a", "aac", "aiff"])
+                        .pick_file()
+                    {
+                        self.spawn_load_sample_pad(pad_idx, path, true);
+                    }
+                }
+                SamplerUiAction::LoadPadFromPath { pad_idx, path } => {
+                    self.spawn_load_sample_pad(pad_idx, path, true);
+                }
+                SamplerUiAction::ClearPad(pad_idx) => {
+                    if let Some(pad) = self.config.sampler.pads.get_mut(pad_idx) {
+                        pad.file_path = None;
+                        pad.name = format!("PAD {}", (pad_idx % PADS_PER_BANK) + 1);
+                        pad.trim_start = 0.0;
+                        pad.trim_end = 1.0;
+                        self.audio.sampler.sync_pad_config(pad_idx, pad);
+                    }
+                    if pad_idx < self.sampler_ui.pad_waveforms.len() {
+                        self.sampler_ui.pad_waveforms[pad_idx] = None;
+                    }
+                    self.audio.sampler.set_pad_audio(pad_idx, None);
+                    let _ = self.config.save();
+                }
+                SamplerUiAction::OpenPadEditor(pad_idx) => {
+                    self.sampler_ui.editor_pad_idx = Some(pad_idx);
+                }
+                SamplerUiAction::SyncPadParams(pad_idx) => {
+                    if let Some(pad) = self.config.sampler.pads.get(pad_idx) {
+                        self.audio.sampler.sync_pad_config(pad_idx, pad);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_minimix_actions(&mut self, actions: Vec<MiniMixUiAction>) {
+        for act in actions {
+            match act {
+                MiniMixUiAction::SaveConfig => {
+                    let _ = self.config.save();
+                }
+                MiniMixUiAction::ChannelChanged(idx) => {
+                    if let Some(ch) = self.config.minimix.channels.get(idx) {
+                        self.audio.minimix.update_channel(idx, ch);
+                    }
+                }
+                MiniMixUiAction::SyncAll => {
+                    self.audio.minimix.sync_all(&self.config.minimix);
+                }
+                MiniMixUiAction::PanicFx => {
+                    self.audio.panic_fx_all();
+                    self.set_banner("PANIC FX — caudas de reverb/delay cortadas!", false);
+                }
+                MiniMixUiAction::EnableFlow8Auto => {
+                    if !self.audio.asio_scanned {
+                        self.audio.rescan_devices(&self.config.audio);
+                    }
+                    if let Some(flow8) = self
+                        .audio
+                        .cached_devices
+                        .iter()
+                        .find(|d| d.is_flow8_like || (d.is_asio && d.max_input_channels >= 8))
+                        .cloned()
+                    {
+                        self.config.audio.preferred_host = Some(flow8.host_name.clone());
+                        self.config.audio.device_id = Some(flow8.device_id.clone());
+                        self.config.audio.sample_rate = 48_000;
+                        self.config.audio.buffer_size = 128;
+                        self.config.audio.enable_live_input = true;
+                        self.config.audio.routing = if flow8.max_output_channels >= 4 {
+                            ChannelRouting::MultiChannel {
+                                master_pair: (0, 1),
+                                cue_pair: (2, 3),
+                            }
+                        } else {
+                            ChannelRouting::StereoMaster { left: 0, right: 1 }
+                        };
+                        self.audio.reconfigure(&self.config.audio);
+                        let _ = self.config.save();
+                        self.set_banner(
+                            format!("FLOW 8 configurada: {} (48 kHz / 128 smp)", flow8.display_name),
+                            !self.audio.status.active,
+                        );
+                    } else {
+                        self.config.audio.enable_live_input = true;
+                        self.audio.reconfigure(&self.config.audio);
+                        let _ = self.config.save();
+                        self.audio_modal
+                            .open_tab(&self.config.audio, SettingsTab::Audio);
+                        self.set_banner(
+                            "FLOW 8 não detectada — selecione a interface na aba Áudio.",
+                            false,
+                        );
+                    }
+                }
+                MiniMixUiAction::OpenAudioSettings => {
+                    self.audio_modal
+                        .open_tab(&self.config.audio, SettingsTab::Audio);
+                }
+                MiniMixUiAction::SwitchToMiniMixTab => {
+                    self.active_main_tab = MainTab::MiniMix;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sideview_playlist_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        font_scale: f32,
+        allow_drop: bool,
+        drag_hover_target: &mut DragHoverTarget,
+        playlist_drop_rects: &mut Vec<(i64, egui::Rect)>,
+    ) {
+        let mut browser_actions: Vec<BrowserAction> = Vec::new();
+        let mut dropped_items: Option<(i64, Vec<DragTrackRef>)> = None;
+        let mut new_side_pid = self.sideview_playlist_id;
+
+        if self.playlists_cache.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Nenhuma playlist criada ainda.")
+                    .size(scaled(11.5, font_scale))
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            if ui.button("➕ Criar \"Set ao Vivo\"").clicked() {
+                browser_actions.push(BrowserAction::CreatePlaylist("Set ao Vivo".to_string()));
+            }
+            self.handle_browser_actions(browser_actions);
+            return;
+        }
+
+        let active_pid = self
+            .sideview_playlist_id
+            .filter(|id| self.playlists_cache.iter().any(|p| p.id == *id))
+            .unwrap_or(self.playlists_cache[0].id);
+        let active_name = self
+            .playlists_cache
+            .iter()
+            .find(|p| p.id == active_pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Playlist".to_string());
+
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("sideview_playlist_combo")
+                .selected_text(format!("♪ {active_name}"))
+                .width((ui.available_width() - 36.0).max(120.0))
+                .show_ui(ui, |ui| {
+                    for pl in &self.playlists_cache {
+                        let lbl = format!("{} ({})", pl.name, pl.track_count);
+                        if ui
+                            .selectable_value(&mut new_side_pid, Some(pl.id), lbl)
+                            .changed()
+                        {
+                            // Refresh triggered right below
+                        }
+                    }
+                });
+            if ui
+                .add(Button::new("➕").min_size(Vec2::new(26.0, scaled(22.0, font_scale))))
+                .on_hover_text("Nova playlist rápida")
+                .clicked()
+            {
+                let next_n = self.playlists_cache.len() + 1;
+                browser_actions.push(BrowserAction::CreatePlaylist(format!("Set {next_n}")));
+            }
+        });
+
+        ui.add_space(4.0);
+        let is_auto_here =
+            self.automix.is_active() && self.automix.active_playlist_id == Some(active_pid);
+        ui.horizontal(|ui| {
+            let auto_lbl = if is_auto_here {
+                "⏹ PARAR AUTO"
+            } else {
+                "▶ AUTO MIX"
+            };
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(auto_lbl)
+                            .size(scaled(10.5, font_scale))
+                            .strong()
+                            .color(if is_auto_here {
+                                Color32::WHITE
+                            } else {
+                                DARK_TEXT_ON_ACCENT
+                            }),
+                    )
+                    .fill(if is_auto_here {
+                        WARN_RED
+                    } else {
+                        AUTOMIX_PURPLE
+                    })
+                    .min_size(Vec2::new(112.0, scaled(24.0, font_scale))),
+                )
+                .clicked()
+            {
+                browser_actions.push(BrowserAction::ToggleAutomix(active_pid));
+            }
+            if is_auto_here
+                && ui
+                    .add(
+                        Button::new(
+                            RichText::new("⏭ Mix").size(scaled(10.5, font_scale)).strong(),
+                        )
+                        .min_size(Vec2::new(62.0, scaled(24.0, font_scale))),
+                    )
+                    .clicked()
+            {
+                browser_actions.push(BrowserAction::AutomixMixNow);
+            }
+        });
+
+        ui.add_space(4.0);
+        let drop_h = ui.available_height().max(120.0);
+        let is_dragging = allow_drop
+            && egui::DragAndDrop::has_payload_of_type::<DraggedTracksPayload>(ui.ctx());
+        let os_hover = allow_drop && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let ptr = ui.ctx().input(|i| i.pointer.latest_pos());
+
+        let frame_resp = Frame::new()
+            .fill(BG_INPUT)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(7.0)
+            .inner_margin(5.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height((drop_h - 10.0).max(80.0));
+                if self.sideview_playlist_entries.is_empty() {
+                    ui.label(
+                        RichText::new("Arraste músicas para cá\nou adicione da Biblioteca")
+                            .size(scaled(11.0, font_scale))
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    let count = self.sideview_playlist_entries.len();
+                    egui::ScrollArea::vertical()
+                        .id_salt("sideview_playlist_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (idx, entry) in self.sideview_playlist_entries.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let title = if entry.track.title.trim().is_empty() {
+                                        entry.track.path.as_str()
+                                    } else {
+                                        entry.track.title.as_str()
+                                    };
+                                    let title_w = (ui.available_width() - 96.0).max(50.0);
+                                    ui.allocate_ui(Vec2::new(title_w, scaled(20.0, font_scale)), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{}. {title}", idx + 1))
+                                                    .size(scaled(10.5, font_scale))
+                                                    .color(if entry.track.played_in_session {
+                                                        KEY_LOCK_GREEN
+                                                    } else {
+                                                        TEXT_PRIMARY
+                                                    }),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(title);
+                                    });
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("A")
+                                                    .size(scaled(9.5, font_scale))
+                                                    .strong()
+                                                    .color(DECK_A),
+                                            )
+                                            .min_size(Vec2::new(18.0, 18.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        browser_actions.push(BrowserAction::LoadTrack {
+                                            deck: DeckId::A,
+                                            track: Box::new(entry.track.clone()),
+                                        });
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("B")
+                                                    .size(scaled(9.5, font_scale))
+                                                    .strong()
+                                                    .color(DECK_B),
+                                            )
+                                            .min_size(Vec2::new(18.0, 18.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        browser_actions.push(BrowserAction::LoadTrack {
+                                            deck: DeckId::B,
+                                            track: Box::new(entry.track.clone()),
+                                        });
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            idx > 0,
+                                            Button::new(RichText::new("↑").size(scaled(9.5, font_scale)))
+                                                .min_size(Vec2::new(16.0, 18.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        browser_actions.push(BrowserAction::MovePlaylistItem {
+                                            playlist_id: active_pid,
+                                            from_idx: idx,
+                                            to_idx: idx - 1,
+                                        });
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            idx + 1 < count,
+                                            Button::new(RichText::new("↓").size(scaled(9.5, font_scale)))
+                                                .min_size(Vec2::new(16.0, 18.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        browser_actions.push(BrowserAction::MovePlaylistItem {
+                                            playlist_id: active_pid,
+                                            from_idx: idx,
+                                            to_idx: idx + 1,
+                                        });
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("✕")
+                                                    .size(scaled(9.0, font_scale))
+                                                    .color(WARN_RED),
+                                            )
+                                            .min_size(Vec2::new(16.0, 18.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        browser_actions
+                                            .push(BrowserAction::RemovePlaylistItem(entry.item_id));
+                                    }
+                                });
+                            }
+                        });
+                }
+            })
+            .response;
+
+        playlist_drop_rects.push((active_pid, frame_resp.rect));
+        if (is_dragging || os_hover) && ptr.is_some_and(|p| frame_resp.rect.contains(p)) {
+            let already_source = egui::DragAndDrop::payload::<DraggedTracksPayload>(ui.ctx())
+                .is_some_and(|pl| pl.source_playlist_id == Some(active_pid));
+            *drag_hover_target = DragHoverTarget::Playlist {
+                name: active_name,
+                already_source,
+            };
+            if is_dragging
+                && !already_source
+                && ui.ctx().input(|i| i.pointer.primary_released())
+                && let Some(payload) =
+                    egui::DragAndDrop::take_payload::<DraggedTracksPayload>(ui.ctx())
+            {
+                dropped_items = Some((active_pid, payload.items.clone()));
+            }
+        }
+
+        if new_side_pid != self.sideview_playlist_id {
+            self.sideview_playlist_id = new_side_pid;
+            self.refresh_playlists();
+        }
+        if let Some((pid, items)) = dropped_items {
+            self.add_shortcuts_to_playlist(pid, items);
+        }
+        if !browser_actions.is_empty() {
+            self.handle_browser_actions(browser_actions);
+        }
+    }
+
     fn poll_background_events(&mut self) {
+        // Sample pad background decode completions
+        while let Ok(msg) = self.sample_load_rx.try_recv() {
+            if msg.pad_idx >= TOTAL_SAMPLER_PADS {
+                continue;
+            }
+            match msg.audio {
+                Ok(audio) => {
+                    if msg.pad_idx < self.sampler_ui.pad_waveforms.len() {
+                        self.sampler_ui.pad_waveforms[msg.pad_idx] = Some(Arc::clone(&audio));
+                    }
+                    self.audio.sampler.set_pad_audio(msg.pad_idx, Some(audio));
+                    if msg.auto_rename
+                        && let Some(pad) = self.config.sampler.pads.get_mut(msg.pad_idx)
+                    {
+                        pad.file_path = Some(display_path_string(&msg.path));
+                        let stem = msg
+                            .path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("SAMPLE")
+                            .trim();
+                        let short: String = stem.chars().take(18).collect();
+                        if !short.is_empty() {
+                            pad.name = short;
+                        }
+                        self.audio.sampler.sync_pad_config(msg.pad_idx, pad);
+                        let pad_name = pad.name.clone();
+                        let _ = self.config.save();
+                        self.set_banner(
+                            format!(
+                                "Sample \"{pad_name}\" carregado no Pad {}",
+                                (msg.pad_idx % PADS_PER_BANK) + 1
+                            ),
+                            false,
+                        );
+                    }
+                }
+                Err(err) => {
+                    if msg.auto_rename {
+                        self.set_banner(format!("Erro ao carregar sample: {err}"), true);
+                    }
+                }
+            }
+        }
+
         // Predictive prefetch completions
         while let Ok(msg) = self.prefetch_rx.try_recv() {
             if let Some(audio) = &msg.audio {
@@ -1957,6 +2479,14 @@ impl RustDjApp {
 
         let sc = self.config.shortcuts.clone();
 
+        // Always process key releases for HOLD sampler pads so they never stick
+        let bank_base = self.config.sampler.active_bank.min(3) * PADS_PER_BANK;
+        for (i, &action) in ShortcutAction::SAMPLE_PADS.iter().enumerate() {
+            if shortcut_released(ctx, action.get(&sc)) {
+                self.audio.sampler.release_pad(bank_base + i);
+            }
+        }
+
         // Global shortcuts (work even when search input is focused)
         for action in [
             ShortcutAction::ToggleFullscreen,
@@ -1972,6 +2502,7 @@ impl RustDjApp {
         if ctx.wants_keyboard_input()
             || self.audio_modal.open
             || self.pending_deck_confirm.is_some()
+            || self.sampler_ui.editor_pad_idx.is_some()
         {
             return;
         }
@@ -2126,6 +2657,69 @@ impl RustDjApp {
                 } else {
                     self.audio_modal.open_with(&self.config.audio);
                 }
+            }
+            ShortcutAction::SamplePad1 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK),
+            ShortcutAction::SamplePad2 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK + 1),
+            ShortcutAction::SamplePad3 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK + 2),
+            ShortcutAction::SamplePad4 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK + 3),
+            ShortcutAction::SamplePad5 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK + 4),
+            ShortcutAction::SamplePad6 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK + 5),
+            ShortcutAction::SamplePad7 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK + 6),
+            ShortcutAction::SamplePad8 => self
+                .audio
+                .sampler
+                .press_pad(self.config.sampler.active_bank.min(3) * PADS_PER_BANK + 7),
+            ShortcutAction::SampleStopAll => {
+                self.audio.sampler.stop_all();
+            }
+            ShortcutAction::ToggleMicTel => {
+                let idx = self
+                    .config
+                    .minimix
+                    .primary_mic_channel
+                    .min(self.config.minimix.channels.len().saturating_sub(1));
+                if let Some(ch) = self.config.minimix.channels.get_mut(idx) {
+                    ch.phone_enabled = !ch.phone_enabled;
+                    self.audio.minimix.update_channel(idx, ch);
+                    let _ = self.config.save();
+                }
+            }
+            ShortcutAction::ToggleMicDuck => {
+                let idx = self
+                    .config
+                    .minimix
+                    .primary_mic_channel
+                    .min(self.config.minimix.channels.len().saturating_sub(1));
+                if let Some(ch) = self.config.minimix.channels.get_mut(idx) {
+                    ch.duck_enabled = !ch.duck_enabled;
+                    self.audio.minimix.update_channel(idx, ch);
+                    let _ = self.config.save();
+                }
+            }
+            ShortcutAction::PanicFx => {
+                self.audio.panic_fx_all();
+                self.set_banner("PANIC FX ativado!", false);
             }
         }
     }
@@ -2426,6 +3020,10 @@ impl eframe::App for RustDjApp {
             apply_studio_theme(ctx, font_scale);
         }
 
+        if let Some(bpm) = self.reference_bpm_for_filter() {
+            self.audio.set_live_bpm(bpm as f32);
+        }
+
         // Top bar
         egui::TopBottomPanel::top("top_header")
             .frame(
@@ -2451,15 +3049,43 @@ impl eframe::App for RustDjApp {
                     );
                     ui.label(
                         RichText::new("RustDJ")
-                            .size(scaled(17.5, font_scale))
+                            .size(scaled(17.0, font_scale))
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
                         RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                            .size(scaled(11.5, font_scale))
+                            .size(scaled(11.0, font_scale))
                             .color(TEXT_MUTED),
                     );
+
+                    // Top bar: EXATAMENTE 2 abas principais (MUDANÇAS.png)
+                    ui.add_space(2.0);
+                    for (tab, label, accent) in [
+                        (MainTab::DjDecks, "DJ DECKS", DECK_A),
+                        (MainTab::MiniMix, "MINI MIX FLOW 8", KEY_LOCK_GREEN),
+                    ] {
+                        let active = self.active_main_tab == tab;
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(label)
+                                        .size(scaled(11.0, font_scale))
+                                        .strong()
+                                        .color(if active {
+                                            DARK_TEXT_ON_ACCENT
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                )
+                                .fill(if active { accent } else { BG_ELEVATED })
+                                .min_size(Vec2::new(0.0, top_btn_h)),
+                            )
+                            .clicked()
+                        {
+                            self.active_main_tab = tab;
+                        }
+                    }
 
                     // Master & Headphone Cue controls moved to top bar
                     Frame::new()
@@ -2616,6 +3242,127 @@ impl eframe::App for RustDjApp {
                         );
                     }
 
+                    // Compact live mic quick strip (MIC 1, TEL, DUCK, PANIC FX)
+                    let pm_idx = self
+                        .config
+                        .minimix
+                        .primary_mic_channel
+                        .min(self.config.minimix.channels.len().saturating_sub(1));
+                    let (tel_on, duck_on) = self
+                        .config
+                        .minimix
+                        .channels
+                        .get(pm_idx)
+                        .map(|c| (c.phone_enabled, c.duck_enabled))
+                        .unwrap_or((false, false));
+                    let mic_live = self.audio.status.input_active;
+                    Frame::new()
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(7.0)
+                        .inner_margin(Vec2::new(4.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.label(
+                                    RichText::new(if mic_live {
+                                        format!("● MIC {}", pm_idx + 1)
+                                    } else {
+                                        format!("○ MIC {}", pm_idx + 1)
+                                    })
+                                    .size(scaled(10.0, font_scale))
+                                    .strong()
+                                    .color(if mic_live {
+                                        KEY_LOCK_GREEN
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                                )
+                                .on_hover_text("Canal principal do Mini Mix FLOW 8");
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("TEL")
+                                                .size(scaled(10.0, font_scale))
+                                                .strong()
+                                                .color(if tel_on {
+                                                    DARK_TEXT_ON_ACCENT
+                                                } else {
+                                                    WARN_AMBER
+                                                }),
+                                        )
+                                        .fill(if tel_on { WARN_AMBER } else { BG_ELEVATED })
+                                        .min_size(Vec2::new(0.0, top_btn_h - 4.0)),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Voz de Telefone no MIC {} (atalho: {})",
+                                        pm_idx + 1,
+                                        self.config.shortcuts.toggle_mic_tel.display_label()
+                                    ))
+                                    .clicked()
+                                    && let Some(ch) = self.config.minimix.channels.get_mut(pm_idx)
+                                {
+                                    ch.phone_enabled = !ch.phone_enabled;
+                                    self.audio.minimix.update_channel(pm_idx, ch);
+                                    let _ = self.config.save();
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("DUCK")
+                                                .size(scaled(10.0, font_scale))
+                                                .strong()
+                                                .color(if duck_on {
+                                                    Color32::WHITE
+                                                } else {
+                                                    AUTOMIX_PURPLE
+                                                }),
+                                        )
+                                        .fill(if duck_on {
+                                            AUTOMIX_PURPLE
+                                        } else {
+                                            BG_ELEVATED
+                                        })
+                                        .min_size(Vec2::new(0.0, top_btn_h - 4.0)),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Auto-Ducking no MIC {} (atalho: {})",
+                                        pm_idx + 1,
+                                        self.config.shortcuts.toggle_mic_duck.display_label()
+                                    ))
+                                    .clicked()
+                                    && let Some(ch) = self.config.minimix.channels.get_mut(pm_idx)
+                                {
+                                    ch.duck_enabled = !ch.duck_enabled;
+                                    self.audio.minimix.update_channel(pm_idx, ch);
+                                    let _ = self.config.save();
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("PANIC FX")
+                                                .size(scaled(9.8, font_scale))
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(WARN_RED)
+                                        .min_size(Vec2::new(0.0, top_btn_h - 4.0)),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Corta reverb/delay instantaneamente (atalho: {})",
+                                        self.config.shortcuts.panic_fx.display_label()
+                                    ))
+                                    .clicked()
+                                {
+                                    self.audio.panic_fx_all();
+                                    self.set_banner(
+                                        "PANIC FX — caudas de reverb/delay cortadas!",
+                                        false,
+                                    );
+                                }
+                            });
+                        });
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let fs_label = if self.is_fullscreen {
                             "Sair Tela Cheia"
@@ -2679,13 +3426,25 @@ impl eframe::App for RustDjApp {
                             } else {
                                 format!("{:.1}k", st.sample_rate as f32 / 1000.0)
                             };
+                            let in_suffix = if st.input_active {
+                                format!(" • {}IN", st.input_channels)
+                            } else {
+                                String::new()
+                            };
                             let col = if st.is_asio { KEY_LOCK_GREEN } else { DECK_A };
                             (
                                 col,
-                                format!("{host} {sr_txt}"),
+                                format!("{host} {sr_txt}{in_suffix}"),
                                 format!(
-                                    "{host}: {} ({} Hz • {:.1} ms)\nClique para abrir aba Áudio",
-                                    st.device_name, st.sample_rate, st.latency_ms
+                                    "{host}: {} ({} Hz • {:.1} ms{} )\nClique para abrir aba Áudio",
+                                    st.device_name,
+                                    st.sample_rate,
+                                    st.latency_ms,
+                                    if st.input_active {
+                                        format!(" • {} IN", st.input_channels)
+                                    } else {
+                                        String::new()
+                                    }
                                 ),
                             )
                         } else {
@@ -2790,10 +3549,13 @@ impl eframe::App for RustDjApp {
                 });
             });
 
-        let modal_open = self.audio_modal.open || self.pending_deck_confirm.is_some();
+        let modal_open = self.audio_modal.open
+            || self.pending_deck_confirm.is_some()
+            || self.sampler_ui.editor_pad_idx.is_some();
         let allow_drop = !modal_open;
         let mut drag_hover_target = DragHoverTarget::None;
         let mut playlist_drop_rects: Vec<(i64, egui::Rect)> = Vec::new();
+        let mut pad_drop_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut deck_a_rect = egui::Rect::NOTHING;
         let mut deck_b_rect = egui::Rect::NOTHING;
 
@@ -2801,6 +3563,19 @@ impl eframe::App for RustDjApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_MAIN).inner_margin(8.0))
             .show(ctx, |ui| {
+                if self.active_main_tab == MainTab::MiniMix {
+                    let mm_actions = draw_minimix_tab(
+                        ui,
+                        &self.audio,
+                        &self.config.audio,
+                        &mut self.config.minimix,
+                        &mut self.minimix_ui,
+                        font_scale,
+                    );
+                    self.handle_minimix_actions(mm_actions);
+                    return;
+                }
+
                 // Upper DJ Console: Deck A | Mixer | Deck B
                 let a_live = self
                     .deck_a_ui
@@ -2894,32 +3669,199 @@ impl eframe::App for RustDjApp {
 
                 ui.add_space(6.0);
 
-                // Lower Browser: Library Search, HD Explorer & Playlists + Automix
+                // Lower 3-column workspace (MUDANÇAS.png): Biblioteca | Faixas | Sideview (SAMPLE | PLAYLIST | EFEITOS)
+                let lower_h = ui.available_height().max(220.0);
+                let side_w = if self.config.sideview_open {
+                    scaled(312.0, font_scale.max(1.0)).min((total_w * 0.30).max(268.0))
+                } else {
+                    26.0
+                };
+                let gap = 6.0;
+                let browser_w = (total_w - side_w - gap).max(420.0);
                 let ref_bpm = self.reference_bpm_for_filter();
                 let pending_bpm = self.analyzer.pending_count();
-                let browser_actions = draw_browser_panel(
-                    ui,
-                    &mut self.browser_ui,
-                    &mut self.hd_browser,
-                    &mut self.search_filter,
-                    &self.tracks_cache,
-                    self.total_counts,
-                    &self.playlists_cache,
-                    &self.playlist_entries_cache,
-                    &self.config.music_folders,
-                    &self.automix,
-                    &mut self.config.automix,
-                    ref_bpm,
-                    pending_bpm,
-                    font_scale,
-                    allow_drop,
-                    &mut drag_hover_target,
-                    &mut playlist_drop_rects,
-                );
-                self.handle_browser_actions(browser_actions);
+                let mut browser_actions = Vec::new();
+                let mut sampler_actions = Vec::new();
+                let mut minimix_actions = Vec::new();
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(browser_w, lower_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            browser_actions = draw_browser_panel(
+                                ui,
+                                &mut self.browser_ui,
+                                &mut self.hd_browser,
+                                &mut self.search_filter,
+                                &self.tracks_cache,
+                                self.total_counts,
+                                &self.playlists_cache,
+                                &self.playlist_entries_cache,
+                                &self.config.music_folders,
+                                &self.automix,
+                                &mut self.config.automix,
+                                ref_bpm,
+                                pending_bpm,
+                                font_scale,
+                                allow_drop,
+                                &mut drag_hover_target,
+                                &mut playlist_drop_rects,
+                            );
+                        },
+                    );
+
+                    ui.add_space(gap);
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(side_w, lower_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if !self.config.sideview_open {
+                                Frame::new()
+                                    .fill(BG_PANEL)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .corner_radius(10.0)
+                                    .inner_margin(2.0)
+                                    .show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new("◀")
+                                                        .size(scaled(12.0, font_scale))
+                                                        .strong()
+                                                        .color(DECK_A),
+                                                )
+                                                .fill(BG_ELEVATED)
+                                                .min_size(Vec2::new(20.0, lower_h - 6.0)),
+                                            )
+                                            .on_hover_text(
+                                                "Abrir painel lateral (Sample / Playlist / Efeitos)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.config.sideview_open = true;
+                                            let _ = self.config.save();
+                                        }
+                                    });
+                            } else {
+                                Frame::new()
+                                    .fill(BG_PANEL)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .corner_radius(10.0)
+                                    .inner_margin(7.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_min_height((lower_h - 14.0).max(180.0));
+
+                                        // Cabeçalho do Sideview: SAMPLE | PLAYLIST | EFEITOS | ▶
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            let tab_w = ((ui.available_width() - 32.0) / 3.0)
+                                                .max(58.0);
+                                            for (tab, lbl, accent) in [
+                                                (SideviewTab::Sample, "SAMPLE", WARN_AMBER),
+                                                (SideviewTab::Playlist, "PLAYLIST", AUTOMIX_PURPLE),
+                                                (SideviewTab::Effects, "EFEITOS", KEY_LOCK_GREEN),
+                                            ] {
+                                                let act = self.sideview_tab == tab;
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(lbl)
+                                                                .size(scaled(10.0, font_scale))
+                                                                .strong()
+                                                                .color(if act {
+                                                                    DARK_TEXT_ON_ACCENT
+                                                                } else {
+                                                                    accent
+                                                                }),
+                                                        )
+                                                        .fill(if act { accent } else { BG_ELEVATED })
+                                                        .min_size(Vec2::new(
+                                                            tab_w,
+                                                            scaled(24.0, font_scale),
+                                                        )),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.sideview_tab = tab;
+                                                }
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("▶")
+                                                            .size(scaled(10.5, font_scale)),
+                                                    )
+                                                    .min_size(Vec2::new(
+                                                        22.0,
+                                                        scaled(24.0, font_scale),
+                                                    )),
+                                                )
+                                                .on_hover_text("Recolher painel lateral")
+                                                .clicked()
+                                            {
+                                                self.config.sideview_open = false;
+                                                let _ = self.config.save();
+                                            }
+                                        });
+
+                                        ui.add_space(5.0);
+                                        let body_h = ui.available_height().max(140.0);
+                                        match self.sideview_tab {
+                                            SideviewTab::Sample => {
+                                                sampler_actions = draw_sideview_sampler_panel(
+                                                    ui,
+                                                    &mut self.config.sampler,
+                                                    &self.audio.sampler,
+                                                    &self.config.shortcuts,
+                                                    &mut self.sampler_ui,
+                                                    font_scale,
+                                                    allow_drop,
+                                                    &mut drag_hover_target,
+                                                    &mut pad_drop_rects,
+                                                    body_h,
+                                                );
+                                            }
+                                            SideviewTab::Playlist => {
+                                                self.draw_sideview_playlist_panel(
+                                                    ui,
+                                                    font_scale,
+                                                    allow_drop,
+                                                    &mut drag_hover_target,
+                                                    &mut playlist_drop_rects,
+                                                );
+                                            }
+                                            SideviewTab::Effects => {
+                                                minimix_actions = draw_sideview_effects_panel(
+                                                    ui,
+                                                    &self.audio,
+                                                    &mut self.config.minimix,
+                                                    &mut self.minimix_ui,
+                                                    font_scale,
+                                                );
+                                            }
+                                        }
+                                    });
+                            }
+                        },
+                    );
+                });
+
+                if !browser_actions.is_empty() {
+                    self.handle_browser_actions(browser_actions);
+                }
+                if !sampler_actions.is_empty() {
+                    self.handle_sampler_actions(sampler_actions);
+                }
+                if !minimix_actions.is_empty() {
+                    self.handle_minimix_actions(minimix_actions);
+                }
             });
 
-        // Handle OS-level file drops onto Decks A/B, sidebar playlists, open playlist, or auto-deck
+        // Handle OS-level file drops onto Decks A/B, Sampler Pads, playlists, or auto-deck
         if allow_drop {
             let os_dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
@@ -2953,6 +3895,11 @@ impl eframe::App for RustDjApp {
                     if let Some(track) = self.resolve_drag_track_ref(to_drag_ref(&os_dropped[0])) {
                         self.request_load_track_to_deck(DeckId::B, track);
                     }
+                } else if let Some(pos) = pointer_pos
+                    && let Some((pad_idx, _)) =
+                        pad_drop_rects.iter().find(|(_, rect)| rect.contains(pos))
+                {
+                    self.spawn_load_sample_pad(*pad_idx, os_dropped[0].clone(), true);
                 } else if let Some(pos) = pointer_pos
                     && let Some((pid, _)) =
                         playlist_drop_rects.iter().find(|(_, rect)| rect.contains(pos))
@@ -3021,8 +3968,13 @@ impl eframe::App for RustDjApp {
                     WARN_RED,
                     WARN_RED,
                 ),
+                DragHoverTarget::SamplePad { label, .. } => (
+                    format!("🥁 Carregar sample em {label}"),
+                    WARN_AMBER,
+                    WARN_AMBER,
+                ),
                 DragHoverTarget::None => (
-                    "Arraste até uma Playlist (atalho) ou Deck A / B".to_string(),
+                    "Arraste até uma Playlist, Deck A / B ou Pad do Sampler".to_string(),
                     TEXT_MUTED,
                     BORDER_SUBTLE,
                 ),
@@ -3164,6 +4116,18 @@ impl eframe::App for RustDjApp {
             }
         }
 
+        // Compact Sampler Pad Editor modal (waveform, Trim IN/OUT, auto-trim silence)
+        if self.sampler_ui.editor_pad_idx.is_some() {
+            let ed_actions = draw_pad_editor_modal(
+                ctx,
+                &mut self.config.sampler,
+                &self.audio.sampler,
+                &mut self.sampler_ui,
+                font_scale,
+            );
+            self.handle_sampler_actions(ed_actions);
+        }
+
         // Tabbed Settings Modal (Audio, Shortcuts, General, Library)
         let pending_analysis = self.analyzer.pending_count();
         let settings_out = self.audio_modal.show(
@@ -3238,6 +4202,9 @@ impl eframe::App for RustDjApp {
                 || self.audio.deck_b.shared.playing.load(Ordering::Relaxed)
                 || self.deck_a_ui.video_playing
                 || self.deck_b_ui.video_playing
+                || self.audio.sampler.shared.any_active()
+                || self.active_main_tab == MainTab::MiniMix
+                || self.audio.status.input_active
                 || self.load_cancel_a.is_some()
                 || self.load_cancel_b.is_some()
                 || awaiting_video_dur

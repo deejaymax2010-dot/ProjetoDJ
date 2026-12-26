@@ -215,6 +215,24 @@ pub fn shortcut_triggered(ctx: &egui::Context, binding: &ShortcutBinding) -> boo
     })
 }
 
+pub fn shortcut_released(ctx: &egui::Context, binding: &ShortcutBinding) -> bool {
+    let Some(target_key) = key_from_code(&binding.key) else {
+        return false;
+    };
+    ctx.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } if *key == target_key
+            )
+        })
+    })
+}
+
 fn capture_key_event(ctx: &egui::Context) -> Option<Option<ShortcutBinding>> {
     ctx.input(|i| {
         for ev in &i.events {
@@ -567,17 +585,37 @@ impl AudioSettingsModal {
         ui.horizontal(|ui| {
             ui.label("Dispositivo:  ");
             let dev_label = current_dev
-                .map(|d| format!("{} ({} ch)", d.display_name, d.max_output_channels))
+                .map(|d| {
+                    if d.max_input_channels > 0 {
+                        format!(
+                            "{} ({} IN / {} OUT)",
+                            d.display_name, d.max_input_channels, d.max_output_channels
+                        )
+                    } else {
+                        format!("{} ({} ch)", d.display_name, d.max_output_channels)
+                    }
+                })
                 .unwrap_or_else(|| "Nenhum dispositivo encontrado".to_string());
             egui::ComboBox::from_id_salt("audio_device_combo")
                 .selected_text(dev_label)
-                .width(300.0)
+                .width(340.0)
                 .show_ui(ui, |ui| {
                     for d in &host_devices {
-                        let label = format!(
-                            "{} ({} ch • {} Hz)",
-                            d.display_name, d.max_output_channels, d.default_sample_rate
-                        );
+                        let tag = if d.is_flow8_like { " ★ FLOW 8" } else { "" };
+                        let label = if d.max_input_channels > 0 {
+                            format!(
+                                "{}{tag} ({} IN / {} OUT • {} Hz)",
+                                d.display_name,
+                                d.max_input_channels,
+                                d.max_output_channels,
+                                d.default_sample_rate
+                            )
+                        } else {
+                            format!(
+                                "{}{tag} ({} OUT • {} Hz)",
+                                d.display_name, d.max_output_channels, d.default_sample_rate
+                            )
+                        };
                         if ui
                             .selectable_label(
                                 self.draft.device_id.as_deref() == Some(d.device_id.as_str()),
@@ -593,6 +631,44 @@ impl AudioSettingsModal {
                     }
                 });
         });
+
+        // 1-click preset button when a FLOW 8 / multi-input ASIO device is detected
+        if let Some(flow8) = audio
+            .cached_devices
+            .iter()
+            .find(|d| d.is_flow8_like || (d.is_asio && d.max_input_channels >= 8))
+            .cloned()
+        {
+            ui.add_space(4.0);
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!(
+                            "⚡ Configurar FLOW 8 Automático ({} • 48 kHz • 128 smp • PA 1/2 + Fone 3/4)",
+                            flow8.display_name
+                        ))
+                        .strong()
+                        .color(DARK_TEXT_ON_ACCENT),
+                    )
+                    .fill(KEY_LOCK_GREEN),
+                )
+                .clicked()
+            {
+                self.draft.preferred_host = Some(flow8.host_name);
+                self.draft.device_id = Some(flow8.device_id);
+                self.draft.sample_rate = 48_000;
+                self.draft.buffer_size = 128;
+                self.draft.enable_live_input = true;
+                self.draft.routing = if flow8.max_output_channels >= 4 {
+                    ChannelRouting::MultiChannel {
+                        master_pair: (0, 1),
+                        cue_pair: (2, 3),
+                    }
+                } else {
+                    ChannelRouting::StereoMaster { left: 0, right: 1 }
+                };
+            }
+        }
 
         // Sample rate & Buffer size
         let supported_rates = current_dev
@@ -613,7 +689,7 @@ impl AudioSettingsModal {
             ui.label("Buffer:");
             egui::ComboBox::from_id_salt("audio_buf_combo")
                 .selected_text(format!("{} smp", self.draft.buffer_size))
-                .width(115.0)
+                .width(125.0)
                 .show_ui(ui, |ui| {
                     for &sz in &[64u32, 128, 256, 512, 1024] {
                         let ms = sz as f32 / self.draft.sample_rate.max(1) as f32 * 1000.0;
@@ -632,7 +708,7 @@ impl AudioSettingsModal {
             ui.label("Roteamento:  ");
             egui::ComboBox::from_id_salt("audio_routing_combo")
                 .selected_text(self.draft.routing.label_pt())
-                .width(300.0)
+                .width(340.0)
                 .show_ui(ui, |ui| {
                     let stereo = ChannelRouting::StereoMaster { left: 0, right: 1 };
                     ui.selectable_value(&mut self.draft.routing, stereo.clone(), stereo.label_pt());
@@ -653,12 +729,77 @@ impl AudioSettingsModal {
                 });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.draft.enable_live_input,
+            "Ativar Entrada Ao Vivo (Mini Mix / FLOW 8 Full-Duplex no mesmo driver ASIO)",
+        );
+
+        if self.draft.enable_live_input && !selected_host.eq_ignore_ascii_case("ASIO") {
+            let in_devs: Vec<_> = audio
+                .cached_input_devices
+                .iter()
+                .filter(|d| d.host_name == selected_host)
+                .collect();
+            if !in_devs.is_empty() {
+                let cur_in_lbl = self
+                    .draft
+                    .input_device_id
+                    .as_deref()
+                    .and_then(|id| in_devs.iter().find(|d| d.device_id == id))
+                    .map(|d| format!("{} ({} IN)", d.display_name, d.max_input_channels))
+                    .unwrap_or_else(|| "Entrada padrão do sistema".to_string());
+                ui.horizontal(|ui| {
+                    ui.label("Entrada:      ");
+                    egui::ComboBox::from_id_salt("audio_input_combo")
+                        .selected_text(cur_in_lbl)
+                        .width(340.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.draft.input_device_id,
+                                None,
+                                "Entrada padrão do sistema",
+                            );
+                            for d in in_devs {
+                                let lbl = format!(
+                                    "{} ({} IN • {} Hz)",
+                                    d.display_name, d.max_input_channels, d.default_sample_rate
+                                );
+                                ui.selectable_value(
+                                    &mut self.draft.input_device_id,
+                                    Some(d.device_id.clone()),
+                                    lbl,
+                                );
+                            }
+                        });
+                });
+            }
+        }
+
+        if audio.status.input_active {
+            ui.label(
+                RichText::new(format!(
+                    "● Entrada ativa: {} ({} IN){}",
+                    audio.status.input_device_name.as_deref().unwrap_or("—"),
+                    audio.status.input_channels,
+                    if audio.status.duplex_shared_asio {
+                        " • ASIO Full-Duplex Compartilhado"
+                    } else {
+                        ""
+                    }
+                ))
+                .color(KEY_LOCK_GREEN),
+            );
+        } else if let Some(err) = &audio.status.input_error {
+            ui.label(RichText::new(format!("Aviso entrada: {err}")).color(WARN_RED));
+        }
+
+        ui.add_space(6.0);
         ui.label(
             RichText::new(
-                "Dica: no Windows, use o driver ASIO nativo da sua interface ou ASIO4ALL \
-                 para menor latência. Com interfaces de 4+ saídas, selecione Multicanal ASIO \
-                 para ter Master (1/2) e Fone (3/4) separados.",
+                "Dica FLOW 8: coloque a mesa em MENU → USB-MODE → RECORDING (10 IN / 4 OUT @ 48 kHz). \
+                 Use buffer 128 smp em Core i3. No modo INSERT, deixe o fader físico do canal zerado (-∞) \
+                 para sair só o áudio com FX (ex.: Voz de Telefone 100%).",
             )
             .color(TEXT_MUTED),
         );
@@ -735,11 +876,13 @@ impl AudioSettingsModal {
                     ShortcutGroup::DeckA,
                     ShortcutGroup::DeckB,
                     ShortcutGroup::MixerAndGeneral,
+                    ShortcutGroup::SamplerAndMix,
                 ] {
                     let group_col = match group {
                         ShortcutGroup::DeckA => DECK_A,
                         ShortcutGroup::DeckB => DECK_B,
                         ShortcutGroup::MixerAndGeneral => KEY_LOCK_GREEN,
+                        ShortcutGroup::SamplerAndMix => crate::ui::theme::WARN_AMBER,
                     };
                     ui.add_space(4.0);
                     ui.label(RichText::new(group.title()).strong().color(group_col));

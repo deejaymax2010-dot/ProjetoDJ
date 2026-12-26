@@ -56,6 +56,10 @@ pub struct AudioConfig {
     pub sample_rate: u32,
     pub buffer_size: u32,
     pub routing: ChannelRouting,
+    #[serde(default)]
+    pub enable_live_input: bool,
+    #[serde(default)]
+    pub input_device_id: Option<String>,
 }
 
 impl Default for AudioConfig {
@@ -70,6 +74,8 @@ impl Default for AudioConfig {
             sample_rate: 48_000,
             buffer_size: 256,
             routing: ChannelRouting::default(),
+            enable_live_input: false,
+            input_device_id: None,
         }
     }
 }
@@ -262,6 +268,55 @@ fn def_toggle_fullscreen() -> ShortcutBinding {
 fn def_open_settings() -> ShortcutBinding {
     ShortcutBinding::key("F10")
 }
+fn def_pad(n: u8) -> ShortcutBinding {
+    ShortcutBinding::key(&format!("F{n}"))
+}
+fn def_pad1() -> ShortcutBinding {
+    def_pad(1)
+}
+fn def_pad2() -> ShortcutBinding {
+    def_pad(2)
+}
+fn def_pad3() -> ShortcutBinding {
+    def_pad(3)
+}
+fn def_pad4() -> ShortcutBinding {
+    def_pad(4)
+}
+fn def_pad5() -> ShortcutBinding {
+    def_pad(5)
+}
+fn def_pad6() -> ShortcutBinding {
+    def_pad(6)
+}
+fn def_pad7() -> ShortcutBinding {
+    def_pad(7)
+}
+fn def_pad8() -> ShortcutBinding {
+    def_pad(8)
+}
+fn def_sample_stop_all() -> ShortcutBinding {
+    ShortcutBinding::key("F9")
+}
+fn def_toggle_mic_tel() -> ShortcutBinding {
+    ShortcutBinding {
+        key: "T".to_string(),
+        ctrl: false,
+        shift: true,
+        alt: false,
+    }
+}
+fn def_toggle_mic_duck() -> ShortcutBinding {
+    ShortcutBinding {
+        key: "D".to_string(),
+        ctrl: false,
+        shift: true,
+        alt: false,
+    }
+}
+fn def_panic_fx() -> ShortcutBinding {
+    ShortcutBinding::key("F12")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutsConfig {
@@ -319,6 +374,31 @@ pub struct ShortcutsConfig {
     pub toggle_fullscreen: ShortcutBinding,
     #[serde(default = "def_open_settings")]
     pub open_settings: ShortcutBinding,
+
+    #[serde(default = "def_pad1")]
+    pub sample_pad_1: ShortcutBinding,
+    #[serde(default = "def_pad2")]
+    pub sample_pad_2: ShortcutBinding,
+    #[serde(default = "def_pad3")]
+    pub sample_pad_3: ShortcutBinding,
+    #[serde(default = "def_pad4")]
+    pub sample_pad_4: ShortcutBinding,
+    #[serde(default = "def_pad5")]
+    pub sample_pad_5: ShortcutBinding,
+    #[serde(default = "def_pad6")]
+    pub sample_pad_6: ShortcutBinding,
+    #[serde(default = "def_pad7")]
+    pub sample_pad_7: ShortcutBinding,
+    #[serde(default = "def_pad8")]
+    pub sample_pad_8: ShortcutBinding,
+    #[serde(default = "def_sample_stop_all")]
+    pub sample_stop_all: ShortcutBinding,
+    #[serde(default = "def_toggle_mic_tel")]
+    pub toggle_mic_tel: ShortcutBinding,
+    #[serde(default = "def_toggle_mic_duck")]
+    pub toggle_mic_duck: ShortcutBinding,
+    #[serde(default = "def_panic_fx")]
+    pub panic_fx: ShortcutBinding,
 }
 
 impl Default for ShortcutsConfig {
@@ -350,6 +430,18 @@ impl Default for ShortcutsConfig {
             focus_search: def_focus_search(),
             toggle_fullscreen: def_toggle_fullscreen(),
             open_settings: def_open_settings(),
+            sample_pad_1: def_pad1(),
+            sample_pad_2: def_pad2(),
+            sample_pad_3: def_pad3(),
+            sample_pad_4: def_pad4(),
+            sample_pad_5: def_pad5(),
+            sample_pad_6: def_pad6(),
+            sample_pad_7: def_pad7(),
+            sample_pad_8: def_pad8(),
+            sample_stop_all: def_sample_stop_all(),
+            toggle_mic_tel: def_toggle_mic_tel(),
+            toggle_mic_duck: def_toggle_mic_duck(),
+            panic_fx: def_panic_fx(),
         }
     }
 }
@@ -359,6 +451,7 @@ pub enum ShortcutGroup {
     DeckA,
     DeckB,
     MixerAndGeneral,
+    SamplerAndMix,
 }
 
 impl ShortcutGroup {
@@ -367,6 +460,7 @@ impl ShortcutGroup {
             Self::DeckA => "DECK A",
             Self::DeckB => "DECK B",
             Self::MixerAndGeneral => "MIXER & GERAL",
+            Self::SamplerAndMix => "SAMPLER & MINI MIX",
         }
     }
 }
@@ -399,6 +493,18 @@ pub enum ShortcutAction {
     FocusSearch,
     ToggleFullscreen,
     OpenSettings,
+    SamplePad1,
+    SamplePad2,
+    SamplePad3,
+    SamplePad4,
+    SamplePad5,
+    SamplePad6,
+    SamplePad7,
+    SamplePad8,
+    SampleStopAll,
+    ToggleMicTel,
+    ToggleMicDuck,
+    PanicFx,
 }
 
 impl ShortcutAction {
@@ -429,6 +535,29 @@ impl ShortcutAction {
         Self::FocusSearch,
         Self::ToggleFullscreen,
         Self::OpenSettings,
+        Self::SamplePad1,
+        Self::SamplePad2,
+        Self::SamplePad3,
+        Self::SamplePad4,
+        Self::SamplePad5,
+        Self::SamplePad6,
+        Self::SamplePad7,
+        Self::SamplePad8,
+        Self::SampleStopAll,
+        Self::ToggleMicTel,
+        Self::ToggleMicDuck,
+        Self::PanicFx,
+    ];
+
+    pub const SAMPLE_PADS: [Self; 8] = [
+        Self::SamplePad1,
+        Self::SamplePad2,
+        Self::SamplePad3,
+        Self::SamplePad4,
+        Self::SamplePad5,
+        Self::SamplePad6,
+        Self::SamplePad7,
+        Self::SamplePad8,
     ];
 
     pub fn group(self) -> ShortcutGroup {
@@ -459,6 +588,18 @@ impl ShortcutAction {
             | Self::FocusSearch
             | Self::ToggleFullscreen
             | Self::OpenSettings => ShortcutGroup::MixerAndGeneral,
+            Self::SamplePad1
+            | Self::SamplePad2
+            | Self::SamplePad3
+            | Self::SamplePad4
+            | Self::SamplePad5
+            | Self::SamplePad6
+            | Self::SamplePad7
+            | Self::SamplePad8
+            | Self::SampleStopAll
+            | Self::ToggleMicTel
+            | Self::ToggleMicDuck
+            | Self::PanicFx => ShortcutGroup::SamplerAndMix,
         }
     }
 
@@ -480,6 +621,18 @@ impl ShortcutAction {
             Self::FocusSearch => "Focar campo de Busca",
             Self::ToggleFullscreen => "Alternar Tela Cheia",
             Self::OpenSettings => "Abrir Configurações",
+            Self::SamplePad1 => "Sample Pad 1",
+            Self::SamplePad2 => "Sample Pad 2",
+            Self::SamplePad3 => "Sample Pad 3",
+            Self::SamplePad4 => "Sample Pad 4",
+            Self::SamplePad5 => "Sample Pad 5",
+            Self::SamplePad6 => "Sample Pad 6",
+            Self::SamplePad7 => "Sample Pad 7",
+            Self::SamplePad8 => "Sample Pad 8",
+            Self::SampleStopAll => "Sampler: Parar Todos (Stop All)",
+            Self::ToggleMicTel => "Mic Principal: Ligar/Desligar Voz Telefone",
+            Self::ToggleMicDuck => "Mic Principal: Ligar/Desligar Auto-Ducking",
+            Self::PanicFx => "PANIC FX (cortar caudas de Reverb/Delay)",
         }
     }
 
@@ -511,6 +664,18 @@ impl ShortcutAction {
             Self::FocusSearch => &cfg.focus_search,
             Self::ToggleFullscreen => &cfg.toggle_fullscreen,
             Self::OpenSettings => &cfg.open_settings,
+            Self::SamplePad1 => &cfg.sample_pad_1,
+            Self::SamplePad2 => &cfg.sample_pad_2,
+            Self::SamplePad3 => &cfg.sample_pad_3,
+            Self::SamplePad4 => &cfg.sample_pad_4,
+            Self::SamplePad5 => &cfg.sample_pad_5,
+            Self::SamplePad6 => &cfg.sample_pad_6,
+            Self::SamplePad7 => &cfg.sample_pad_7,
+            Self::SamplePad8 => &cfg.sample_pad_8,
+            Self::SampleStopAll => &cfg.sample_stop_all,
+            Self::ToggleMicTel => &cfg.toggle_mic_tel,
+            Self::ToggleMicDuck => &cfg.toggle_mic_duck,
+            Self::PanicFx => &cfg.panic_fx,
         }
     }
 
@@ -542,6 +707,18 @@ impl ShortcutAction {
             Self::FocusSearch => cfg.focus_search = binding,
             Self::ToggleFullscreen => cfg.toggle_fullscreen = binding,
             Self::OpenSettings => cfg.open_settings = binding,
+            Self::SamplePad1 => cfg.sample_pad_1 = binding,
+            Self::SamplePad2 => cfg.sample_pad_2 = binding,
+            Self::SamplePad3 => cfg.sample_pad_3 = binding,
+            Self::SamplePad4 => cfg.sample_pad_4 = binding,
+            Self::SamplePad5 => cfg.sample_pad_5 = binding,
+            Self::SamplePad6 => cfg.sample_pad_6 = binding,
+            Self::SamplePad7 => cfg.sample_pad_7 = binding,
+            Self::SamplePad8 => cfg.sample_pad_8 = binding,
+            Self::SampleStopAll => cfg.sample_stop_all = binding,
+            Self::ToggleMicTel => cfg.toggle_mic_tel = binding,
+            Self::ToggleMicDuck => cfg.toggle_mic_duck = binding,
+            Self::PanicFx => cfg.panic_fx = binding,
         }
     }
 
@@ -578,6 +755,12 @@ pub struct AppConfig {
     pub auto_lufs_normalize: bool,
     #[serde(default = "default_lufs_target")]
     pub lufs_target: f32,
+    #[serde(default = "default_true")]
+    pub sideview_open: bool,
+    #[serde(default)]
+    pub sampler: crate::audio::sampler::SamplerConfig,
+    #[serde(default)]
+    pub minimix: crate::audio::minimix::MiniMixConfig,
     #[serde(default)]
     pub shortcuts: ShortcutsConfig,
 }
@@ -598,6 +781,9 @@ impl Default for AppConfig {
             auto_analyze_bpm: true,
             auto_lufs_normalize: false,
             lufs_target: default_lufs_target(),
+            sideview_open: true,
+            sampler: crate::audio::sampler::SamplerConfig::default(),
+            minimix: crate::audio::minimix::MiniMixConfig::default(),
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -650,13 +836,16 @@ pub fn db_path() -> PathBuf {
 impl AppConfig {
     pub fn load() -> Self {
         let path = config_path();
-        match fs::read_to_string(&path) {
+        let mut cfg = match fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
                 log::warn!("Configuração inválida em {:?}, usando padrão: {err}", path);
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        cfg.sampler.ensure_valid();
+        cfg.minimix.ensure_valid();
+        cfg
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -695,7 +884,9 @@ mod tests {
             "music_folders": ["C:\\Musicas"]
         }"#;
 
-        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy json");
+        let mut cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy json");
+        cfg.sampler.ensure_valid();
+        cfg.minimix.ensure_valid();
         assert!((cfg.ui_font_scale - 1.0).abs() < f32::EPSILON);
         assert!(cfg.last_hd_folder.is_none());
         assert_eq!(cfg.music_folders, vec!["C:\\Musicas"]);
@@ -705,9 +896,15 @@ mod tests {
         assert!(cfg.auto_analyze_bpm);
         assert!(!cfg.auto_lufs_normalize);
         assert!((cfg.lufs_target - (-14.0)).abs() < f32::EPSILON);
+        assert!(!cfg.audio.enable_live_input);
+        assert!(cfg.sideview_open);
+        assert_eq!(cfg.sampler.pads.len(), crate::audio::sampler::TOTAL_SAMPLER_PADS);
+        assert_eq!(cfg.minimix.channels.len(), crate::audio::minimix::MINIMIX_STRIPS);
         assert_eq!(cfg.shortcuts.deck_a_play, ShortcutBinding::key("Q"));
         assert_eq!(cfg.shortcuts.focus_search, ShortcutBinding::ctrl("F"));
         assert_eq!(cfg.shortcuts.toggle_fullscreen, ShortcutBinding::key("F11"));
+        assert_eq!(cfg.shortcuts.sample_pad_1, ShortcutBinding::key("F1"));
+        assert_eq!(cfg.shortcuts.panic_fx, ShortcutBinding::key("F12"));
     }
 
     #[test]

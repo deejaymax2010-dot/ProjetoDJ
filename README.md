@@ -29,6 +29,16 @@ Software de DJ **nativo e ultraleve em Rust**, projetado para rodar com folga em
   - **PFL pré-fader real**: pré-escuta no fone mesmo com o fader de volume do canal em `0%`, além de EQ de 3 bandas e ramp suave anti-clique ao pausar.
   - **WASAPI** como padrão seguro na primeira abertura no Windows; suporte nativo a drivers **ASIO** sob demanda (basta clicar em *Atualizar Drivers* ou selecionar ASIO em **⚙ Configurações → Áudio**), evitando inicializar DLLs ASIO de terceiros automaticamente.
   - Roteamento **Estéreo Master**, **Split Mono (Master + Fone)** ou **Multicanal ASIO (Master 1/2 + Fone 3/4)**.
+- **Mini Mix Digital (Behringer FLOW 8 & Interfaces ASIO Full-Duplex)**:
+  - **1 único driver ASIO compartilhado** (entrada e saída sincronizadas no mesmo *clock*): Decks, Sampler e canais ao vivo da mesa somam-se no mesmo **Master Bus** (`USB OUT 1/2` PA e `USB OUT 3/4` Fone PFL).
+  - Na FLOW 8, ative `MENU → USB-MODE → RECORDING` (10 IN × 4 OUT @ 24-bit/48 kHz) e use o botão **Configurar FLOW 8 Automático** em **⚙ Configurações → Áudio**.
+  - **Rack FX individual por canal** (DSP puro em Rust sem alocação em tempo real): **HPF**, **Noise Gate**, **EQ paramétrico de 4 bandas** com gráfico da curva ao vivo, **Voz de Telefone / Rádio AM / Megafone**, **Compressor Vocal** (com medidor GR), **Reverb Estéreo** (`Room`/`Hall`/`Plate`/`Arena`), **Delay Estéreo / Ping-Pong** sincronizado ao BPM com **ECHO HOLD**, **Auto-Ducking (Talkover)** e presets de 1 clique.
+  - Modos **`INSERT`** (fader físico em `-∞`, voz sai 100% processada sem dobrar) e **`WET ONLY`** (envia apenas a cauda de Reverb/Delay), **Cenas do Show**, proteção anti-loopback bloqueando `USB IN 9/10` e botão **`PANIC FX`**.
+- **Sideview (Painel Lateral em 3 Colunas) & Sampler de Carimbos**:
+  - Layout com apenas 2 abas principais no topo (**`DJ DECKS`** e **`MINI MIX FLOW 8`**) e painel lateral direito recolhível com 3 abas:
+    - **`SAMPLE`**: 4 bancos (`A`/`B`/`C`/`D`) × 8 pads (`2×4` = 32 pads residentes em RAM), modos **`ONE-SHOT` / `HOLD` / `TOGGLE` / `LOOP`**, *Mute Groups*, Auto-Ducking, PFL, *Drag & Drop* (da biblioteca ou do Windows Explorer) e **Editor do Pad** modal com waveform, **Trim IN/OUT** e corte automático de silêncio.
+    - **`PLAYLIST`**: gerenciamento rápido de setlist e Automix lado a lado com a biblioteca.
+    - **`EFEITOS`**: controles rápidos de FX para **Deck A**, **Deck B** e **Mic FLOW 8** (`LPF ↔ HPF`, Echo/Delay BPM Sync, Reverb, Flanger e Voz de Telefone).
 
 ---
 
@@ -52,6 +62,11 @@ Software de DJ **nativo e ultraleve em Rust**, projetado para rodar com folga em
 | `T` / `Y` | Sync no Deck A / Deck B |
 | `A` / `L` | Fone (PFL) no Deck A / Deck B |
 | `S` / `K` | Key Lock no Deck A / Deck B |
+| `F1`–`F8` | Disparar Pads 1–8 do banco ativo do Sampler (suporta soltar a tecla em modo `HOLD`) |
+| `F9` | Parar todos os samples com fade suave (`STOP ALL`) |
+| `Shift + T` | Alternar Voz de Telefone no microfone principal da FLOW 8 |
+| `Shift + D` | Alternar Auto-Ducking no microfone principal da FLOW 8 |
+| `F12` | `PANIC FX` (corta instantaneamente caudas de reverb/delay) |
 | `Ctrl + F` | Focar na pesquisa de músicas |
 | `F10` / `F11` | Configurações / Tela Cheia |
 | *Duplo clique* em Pitch / EQ / Crossfader | Resetar para o padrão (`0%` / `0 dB` / `50%`) |

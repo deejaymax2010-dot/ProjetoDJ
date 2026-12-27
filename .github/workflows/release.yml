@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (ex.: v0.4.2)'
+        description: 'Release tag (ex.: v0.5.1)'
         required: true
-        default: 'v0.4.2'
+        default: 'v0.5.1'
         type: string
       title:
         description: 'Release title'
         required: true
-        default: 'RustDJ v0.4.2 (Windows x64 + ASIO)'
+        default: 'RustDJ v0.5.1 (Windows x64 + ASIO)'
         type: string
       run_id:
         description: 'ID da execucao bem-sucedida do workflow Build Windows'
@@ -71,12 +71,11 @@ jobs:
           3. *(Opcional)* Se preferir a versão portátil sem instalar, baixe **\`rustdj.exe\`** ou **\`rustdj-windows-x64-asio.zip\`**.
 
           ### Novidades e correções desta versão
-          - **Áudio & DSP corrigidos**: PFL verdadeiro (pré-fader do volume do canal), ramp suave anti-clique ao pausar, dreno completo de epochs no Seek, menor latência de resposta para Pitch/Key Lock/Tom/Formant (~42 ms), re-prefill ao ajustar controles pausado e proteção contra loop de CPU em falhas DSP
-          - **Formant Shift suave**: crossfade dry/wet sem corte de silêncio ao ativar/desativar e desativação automática do modo \`AUTO\` ao ajustar manualmente
-          - **ASIO seguro e sob demanda**: padrão inicial em WASAPI (Windows), evitando carregar DLLs COM ASIO de terceiros até o usuário clicar em *Atualizar Drivers* ou selecionar ASIO
-          - **Vídeo em tela limpa (\`mpv\`)**: janela sem borda/cabeçalho/OSD, telemetria e seek em tempo real, troca rápida via IPC e fallback \`mpv --ao=pcm\`
-          - **Busca FTS5 sem acentos & HD assíncrono**: pesquisa instantânea ignorando acentos, navegador Explorer assíncrono com monitoramento \`notify\`, limpeza de cache/faixas ausentes e normalização de caminhos Windows (sem prefixo \`\\\\?\\\`) em SQLite e \`.m3u8\`
-          - **Análise BPM/LUFS & Estabilidade**: decimação 4×, fila livre de travamento por vídeos/arquivos com falha, suporte nativo a AIFF e limite seguro de memória RAM (~30 min por deck)
+          - **Anti-Microfonia (EQ Corretivo Notch)**: modo **Buscar** sob demanda na passagem de som (até 6 filtros Notch `Q=24` separados do EQ principal), visualização das curvas/marcadores no gráfico de EQ, FFT otimizada com tabelas pré-calculadas e canais defasados, sincronização livre de corridas e preservação dos cortes da sala ao trocar **Cenas do Show**
+          - **Mini Mix FLOW 8 & Sideview `EFEITOS`**: medidor de redução do Auto-Ducking ao vivo, aviso quando `FX BYPASS` pausa o EQ Corretivo, VU pré-efeito em modo `WET ONLY`, seletor de canais `CH 1..4 / 5/6 / 7/8` e controles de **BPM Sync (`Livre`, `1/8`, `1/4`, `3/8·`, `1/2`)** nos Decks A/B e Mic FLOW 8
+          - **Visual, Contraste & Biblioteca**: cor de seleção corrigida (sem ciano neon ilegível), contraste WCAG AA em todos os botões/badges, janela padrão `1240×680`, barra superior responsiva + barra de status inferior dedicada, colunas redimensionáveis e centralizadas sem a coluna `Carregar (A/B)`
+          - **Estabilidade do Sampler & Configurações**: disparo instantâneo (`Sense::click`), liberação segura de pads `HOLD` ao trocar banco, botão `Parar` individual (`stop_pad`), exibição da duração no editor do pad, proteção contra sobrescrever a FLOW 8 desconectada na aba Áudio e tratamento de erro no spawn de threads de decodificação
+          - **LUFS exclusivo das músicas**: tanto a normalização quanto o medidor LUFS ao vivo atuam apenas nos Decks A/B, sem incluir voz ou instrumentos da mesa
           EOF
 
           ASSETS=(dist/rustdj.exe dist/rustdj-windows-x64-asio.zip)

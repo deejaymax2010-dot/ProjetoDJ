@@ -2,8 +2,10 @@
 //! e do painel lateral direito `EFEITOS` (Deck A | Deck B | Mic FLOW 8).
 
 use crate::audio::AudioEngine;
+use crate::audio::deck::DeckId;
 use crate::audio::fx::{
-    DelaySyncDiv, MAX_AFB_NOTCHES, ReverbType, TelephoneMode, compute_eq_curve_db,
+    DelaySyncDiv, MAX_AFB_NOTCHES, ReverbType, TelephoneMode, compute_afb_notch_db,
+    compute_eq_curve_db,
 };
 use crate::audio::minimix::{
     ChannelPreset, ChannelRouteMode, DeckFxShared, MINIMIX_STRIPS, MiniMixChannelConfig,
@@ -12,8 +14,9 @@ use crate::audio::minimix::{
 use crate::config::AudioConfig;
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE,
-    DARK_TEXT_ON_ACCENT, DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARN_AMBER, WARN_RED, draw_pill, draw_vu_meter, scaled, slider_reset_on_double_click,
+    DARK_TEXT_ON_ACCENT, DECK_A, DECK_B_TEXT, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, WARN_AMBER, WARN_RED, WARN_RED_BTN, draw_pill, draw_vu_meter, scaled,
+    slider_reset_on_double_click,
 };
 use egui::{
     Align, Button, Color32, Frame, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Slider, Stroke,
@@ -35,6 +38,7 @@ pub struct MiniMixUiState {
     pub side_target: SideEffectsTarget,
     pub side_mic_channel: usize,
     pub last_afb_rev: u64,
+    pub afb_pending_cmd_until: [Option<std::time::Instant>; MINIMIX_STRIPS],
 }
 
 impl Default for MiniMixUiState {
@@ -46,6 +50,7 @@ impl Default for MiniMixUiState {
             side_target: SideEffectsTarget::DeckA,
             side_mic_channel: 0,
             last_afb_rev: 0,
+            afb_pending_cmd_until: [None; MINIMIX_STRIPS],
         }
     }
 }
@@ -53,6 +58,8 @@ impl Default for MiniMixUiState {
 pub enum MiniMixUiAction {
     SaveConfig,
     ChannelChanged(usize),
+    SetAfbNotches(usize),
+    ClearAfbNotches(usize),
     SyncAll,
     PanicFx,
     EnableFlow8Auto,
@@ -133,14 +140,32 @@ fn draw_eq_curve_graph(ui: &mut Ui, ch: &MiniMixChannelConfig, sr: f64, height: 
         );
     }
 
-    // Curva combinada HPF + EQ 4 bandas + Voz de Telefone
-    let steps = 72usize;
+    // Curva combinada HPF + EQ 4 bandas + Voz de Telefone (+ sobreposição dos cortes Anti-Microfonia)
+    let log_span = log_max - log_min;
+    let base_steps = 160usize;
+    let mut freqs = Vec::with_capacity(base_steps + ch.afb_notches.len() * 5);
+    for i in 0..base_steps {
+        let t = i as f64 / (base_steps - 1) as f64;
+        freqs.push((log_min + t * log_span).exp());
+    }
+    if ch.afb_eq_enabled {
+        for n in &ch.afb_notches {
+            let f = n.freq_hz.clamp(25.0, 19_000.0) as f64;
+            freqs.push((f * 0.97).max(20.0));
+            freqs.push((f * 0.99).max(20.0));
+            freqs.push(f);
+            freqs.push((f * 1.01).min(20_000.0));
+            freqs.push((f * 1.03).min(20_000.0));
+        }
+        freqs.sort_by(|a, b| a.total_cmp(b));
+    }
+
     let curve_col = if ch.phone_enabled { WARN_AMBER } else { DECK_A };
-    let mut pts = Vec::with_capacity(steps);
-    for i in 0..steps {
-        let t = i as f64 / (steps - 1) as f64;
-        let freq = (log_min + t * (log_max - log_min)).exp();
-        let db = compute_eq_curve_db(
+    let mut pts = Vec::with_capacity(freqs.len());
+    let mut pts_afb = Vec::with_capacity(freqs.len());
+    let show_afb = ch.afb_eq_enabled && !ch.afb_notches.is_empty();
+    for &freq in &freqs {
+        let base_db = compute_eq_curve_db(
             freq,
             sr,
             ch.hpf_enabled,
@@ -152,10 +177,15 @@ fn draw_eq_curve_graph(ui: &mut Ui, ch: &MiniMixChannelConfig, sr: f64, height: 
             ch.phone_enabled,
             ch.phone_mode(),
         );
-        pts.push(Pos2::new(freq_to_x(freq), db_to_y(db)));
+        let x = freq_to_x(freq);
+        pts.push(Pos2::new(x, db_to_y(base_db)));
+        if show_afb {
+            let afb_db = compute_afb_notch_db(freq, sr, &ch.afb_notches);
+            pts_afb.push(Pos2::new(x, db_to_y((base_db + afb_db).clamp(-24.0, 24.0))));
+        }
     }
     let zero_y = db_to_y(0.0);
-    let fill_col = Color32::from_rgba_unmultiplied(curve_col.r(), curve_col.g(), curve_col.b(), 36);
+    let fill_col = Color32::from_rgba_unmultiplied(curve_col.r(), curve_col.g(), curve_col.b(), 34);
     for w in pts.windows(2) {
         p.rect_filled(
             Rect::from_min_max(
@@ -165,6 +195,24 @@ fn draw_eq_curve_graph(ui: &mut Ui, ch: &MiniMixChannelConfig, sr: f64, height: 
             0.0,
             fill_col,
         );
+    }
+    if show_afb {
+        p.add(egui::Shape::line(pts_afb, Stroke::new(1.8_f32, KEY_LOCK_GREEN)));
+        for n in &ch.afb_notches {
+            let nx = freq_to_x(n.freq_hz as f64);
+            p.line_segment(
+                [Pos2::new(nx, inner.min.y), Pos2::new(nx, inner.max.y)],
+                Stroke::new(
+                    0.8_f32,
+                    Color32::from_rgba_unmultiplied(
+                        KEY_LOCK_GREEN.r(),
+                        KEY_LOCK_GREEN.g(),
+                        KEY_LOCK_GREEN.b(),
+                        80,
+                    ),
+                ),
+            );
+        }
     }
     p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, curve_col)));
 
@@ -278,6 +326,13 @@ pub fn draw_minimix_tab(
                     .clicked()
                 {
                     cfg.flow8_grouped_layout = !cfg.flow8_grouped_layout;
+                    if cfg.flow8_grouped_layout {
+                        if ui_state.selected_channel == 5 {
+                            ui_state.selected_channel = 4;
+                        } else if ui_state.selected_channel == 7 {
+                            ui_state.selected_channel = 6;
+                        }
+                    }
                     audio
                         .minimix
                         .grouped_layout
@@ -294,8 +349,22 @@ pub fn draw_minimix_tab(
                         for si in 0..scene_count {
                             let sname = cfg.scenes[si].name.clone();
                             if ui.button(&sname).clicked() {
+                                // Preserva o EQ corretivo Anti-Microfonia da sala ao trocar de cena
+                                let saved_afb: Vec<_> = cfg
+                                    .channels
+                                    .iter()
+                                    .map(|c| (c.afb_eq_enabled, c.afb_notches.clone(), c.afb_sensitivity))
+                                    .collect();
                                 cfg.channels = cfg.scenes[si].channels.clone();
                                 cfg.ensure_valid();
+                                for (ci, (en, notches, sens)) in saved_afb.into_iter().enumerate() {
+                                    if let Some(ch) = cfg.channels.get_mut(ci) {
+                                        ch.afb_eq_enabled = en;
+                                        ch.afb_notches = notches;
+                                        ch.afb_sensitivity = sens;
+                                        ch.afb_learn_enabled = false;
+                                    }
+                                }
                                 actions.push(MiniMixUiAction::SyncAll);
                                 actions.push(MiniMixUiAction::SaveConfig);
                             }
@@ -328,7 +397,7 @@ pub fn draw_minimix_tab(
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(WARN_RED)
+                            .fill(WARN_RED_BTN)
                             .min_size(Vec2::new(82.0, scaled(25.0, font_scale))),
                         )
                         .on_hover_text("Corta instantaneamente reverb/delay travados (atalho: F12)")
@@ -550,7 +619,7 @@ pub fn draw_minimix_tab(
                                                                         .strong()
                                                                         .color(if ch.mute { Color32::WHITE } else { TEXT_SECONDARY }),
                                                                 )
-                                                                .fill(if ch.mute { WARN_RED } else { BG_INPUT })
+                                                                .fill(if ch.mute { WARN_RED_BTN } else { BG_INPUT })
                                                                 .min_size(Vec2::new(btn_w, 20.0)),
                                                             )
                                                             .on_hover_text("Mute")
@@ -623,7 +692,7 @@ pub fn draw_minimix_tab(
                                                                 RichText::new("DUCK")
                                                                     .size(scaled(9.2, font_scale))
                                                                     .strong()
-                                                                    .color(if ch.duck_enabled { Color32::WHITE } else { AUTOMIX_PURPLE }),
+                                                                    .color(if ch.duck_enabled { DARK_TEXT_ON_ACCENT } else { AUTOMIX_PURPLE }),
                                                             )
                                                             .fill(if ch.duck_enabled { AUTOMIX_PURPLE } else { BG_INPUT })
                                                             .min_size(Vec2::new(strip_w - 18.0, 20.0)),
@@ -772,8 +841,15 @@ pub fn draw_minimix_tab(
                         let mut changed = false;
 
                         ui.horizontal(|ui| {
+                            let rack_ch_lbl = if grouped && sel == 4 {
+                                "RACK FX — CH 5/6".to_string()
+                            } else if grouped && sel == 6 {
+                                "RACK FX — CH 7/8".to_string()
+                            } else {
+                                format!("RACK FX — CH {}", sel + 1)
+                            };
                             ui.label(
-                                RichText::new(format!("RACK FX — CH {}", sel + 1))
+                                RichText::new(rack_ch_lbl)
                                     .size(scaled(12.5, font_scale))
                                     .strong()
                                     .color(DECK_A),
@@ -793,7 +869,7 @@ pub fn draw_minimix_tab(
                                                 .strong()
                                                 .color(if ch.fx_bypass { Color32::WHITE } else { DARK_TEXT_ON_ACCENT }),
                                         )
-                                        .fill(if ch.fx_bypass { WARN_RED } else { KEY_LOCK_GREEN }),
+                                        .fill(if ch.fx_bypass { WARN_RED_BTN } else { KEY_LOCK_GREEN }),
                                     )
                                     .clicked()
                                 {
@@ -945,7 +1021,7 @@ pub fn draw_minimix_tab(
                                                             }),
                                                     )
                                                     .fill(if ch.afb_learn_enabled {
-                                                        WARN_RED
+                                                        WARN_RED_BTN
                                                     } else {
                                                         BG_ELEVATED
                                                     }),
@@ -967,18 +1043,21 @@ pub fn draw_minimix_tab(
                                             } else {
                                                 TEXT_MUTED
                                             };
-                                            changed |= ui
-                                                .checkbox(
-                                                    &mut ch.afb_eq_enabled,
-                                                    RichText::new("🛡 EQ Corretivo")
-                                                        .size(scaled(11.0, font_scale))
-                                                        .strong()
-                                                        .color(eq_col),
-                                                )
-                                                .on_hover_text(
-                                                    "Ativa ou desativa os cortes anti-microfonia sem alterar o EQ principal",
-                                                )
-                                                .changed();
+                                            let eq_locked_on = ch.afb_learn_enabled;
+                                            ui.add_enabled_ui(!eq_locked_on, |ui| {
+                                                changed |= ui
+                                                    .checkbox(
+                                                        &mut ch.afb_eq_enabled,
+                                                        RichText::new("🛡 EQ Corretivo")
+                                                            .size(scaled(11.0, font_scale))
+                                                            .strong()
+                                                            .color(eq_col),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Ativa ou desativa os cortes anti-microfonia sem alterar o EQ principal (travado ligado enquanto BUSCAR está ativo)",
+                                                    )
+                                                    .changed();
+                                            });
 
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
@@ -994,11 +1073,20 @@ pub fn draw_minimix_tab(
                                                         .clicked()
                                                     {
                                                         ch.afb_notches.clear();
-                                                        changed = true;
+                                                        actions.push(MiniMixUiAction::ClearAfbNotches(sel));
+                                                        actions.push(MiniMixUiAction::SaveConfig);
                                                     }
                                                 },
                                             );
                                         });
+
+                                        if ch.fx_bypass {
+                                            ui.label(
+                                                RichText::new("⚠ FX BYPASS ativo — EQ Corretivo pausado neste canal")
+                                                    .size(scaled(10.0, font_scale))
+                                                    .color(WARN_AMBER),
+                                            );
+                                        }
 
                                         ui.horizontal(|ui| {
                                             ui.label(
@@ -1095,7 +1183,8 @@ pub fn draw_minimix_tab(
                                             });
                                             if let Some(ri) = remove_idx {
                                                 ch.afb_notches.remove(ri);
-                                                changed = true;
+                                                actions.push(MiniMixUiAction::SetAfbNotches(sel));
+                                                actions.push(MiniMixUiAction::SaveConfig);
                                             }
                                         }
                                     });
@@ -1186,8 +1275,17 @@ pub fn draw_minimix_tab(
                                                 let act = ch.reverb_type() == rt;
                                                 if ui
                                                     .add(
-                                                        Button::new(RichText::new(rt.label_pt()).size(scaled(10.0, font_scale)))
-                                                            .fill(if act { DECK_A } else { BG_ELEVATED }),
+                                                        Button::new(
+                                                            RichText::new(rt.label_pt())
+                                                                .size(scaled(10.0, font_scale))
+                                                                .strong()
+                                                                .color(if act {
+                                                                    DARK_TEXT_ON_ACCENT
+                                                                } else {
+                                                                    TEXT_PRIMARY
+                                                                }),
+                                                        )
+                                                        .fill(if act { DECK_A } else { BG_ELEVATED }),
                                                     )
                                                     .clicked()
                                                 {
@@ -1219,7 +1317,11 @@ pub fn draw_minimix_tab(
                                                     RichText::new("ECHO HOLD")
                                                         .size(scaled(10.0, font_scale))
                                                         .strong()
-                                                        .color(Color32::WHITE),
+                                                        .color(if ch.delay_echo_hold {
+                                                            DARK_TEXT_ON_ACCENT
+                                                        } else {
+                                                            TEXT_PRIMARY
+                                                        }),
                                                 )
                                                 .fill(if ch.delay_echo_hold { AUTOMIX_PURPLE } else { BG_ELEVATED }),
                                             );
@@ -1241,8 +1343,17 @@ pub fn draw_minimix_tab(
                                                 let act = ch.delay_sync() == div;
                                                 if ui
                                                     .add(
-                                                        Button::new(RichText::new(div.label_pt()).size(scaled(9.8, font_scale)))
-                                                            .fill(if act { DECK_A } else { BG_ELEVATED }),
+                                                        Button::new(
+                                                            RichText::new(div.label_pt())
+                                                                .size(scaled(9.8, font_scale))
+                                                                .strong()
+                                                                .color(if act {
+                                                                    DARK_TEXT_ON_ACCENT
+                                                                } else {
+                                                                    TEXT_PRIMARY
+                                                                }),
+                                                        )
+                                                        .fill(if act { DECK_A } else { BG_ELEVATED }),
                                                     )
                                                     .clicked()
                                                 {
@@ -1266,7 +1377,22 @@ pub fn draw_minimix_tab(
                                     .corner_radius(7.0)
                                     .inner_margin(7.0)
                                     .show(ui, |ui| {
-                                        changed |= ui.checkbox(&mut ch.duck_enabled, RichText::new("AUTO-DUCKING (Talkover)").strong().color(AUTOMIX_PURPLE)).changed();
+                                        ui.horizontal(|ui| {
+                                            changed |= ui.checkbox(&mut ch.duck_enabled, RichText::new("AUTO-DUCKING (Talkover)").strong().color(AUTOMIX_PURPLE)).changed();
+                                            let dg = audio.minimix.shared.duck_gain();
+                                            let duck_db = if dg >= 0.995 { 0.0 } else { 20.0 * dg.log10() };
+                                            if duck_db < -0.2 {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("{duck_db:.1} dB"))
+                                                            .monospace()
+                                                            .size(scaled(10.5, font_scale))
+                                                            .strong()
+                                                            .color(WARN_AMBER),
+                                                    );
+                                                });
+                                            }
+                                        });
                                         ui.spacing_mut().slider_width = 100.0;
                                         changed |= ui.add(Slider::new(&mut ch.duck_atten_db, 3.0..=18.0).text("Atenuação").suffix(" dB")).changed();
                                         changed |= ui.add(Slider::new(&mut ch.duck_thresh_db, -45.0..=-5.0).text("Sensib.").suffix(" dB")).changed();
@@ -1298,18 +1424,28 @@ pub fn draw_sideview_effects_panel(
     let mut actions = Vec::new();
 
     // Seletor de alvo: Deck A | Deck B | Mic FLOW 8
+    let deck_a_fx_on = audio.deck_fx(DeckId::A).any_active();
+    let deck_b_fx_on = audio.deck_fx(DeckId::B).any_active();
+    let live_bpm = f32::from_bits(audio.live_bpm_bits.load(Ordering::Relaxed)).clamp(40.0, 240.0);
     ui.horizontal(|ui| {
-        let bw = ((ui.available_width() - 8.0) / 3.0).max(70.0);
-        for (target, label, accent) in [
-            (SideEffectsTarget::DeckA, "DECK A", DECK_A),
-            (SideEffectsTarget::DeckB, "DECK B", DECK_B),
-            (SideEffectsTarget::MicFlow8, "MIC FLOW 8", KEY_LOCK_GREEN),
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding = Vec2::new(4.0, 3.0);
+        let bw = ((ui.available_width() - 8.0) / 3.0).max(60.0);
+        for (target, label, accent, fx_on) in [
+            (SideEffectsTarget::DeckA, "DECK A", DECK_A, deck_a_fx_on),
+            (SideEffectsTarget::DeckB, "DECK B", DECK_B_TEXT, deck_b_fx_on),
+            (SideEffectsTarget::MicFlow8, "MIC FLOW 8", KEY_LOCK_GREEN, false),
         ] {
             let active = ui_state.side_target == target;
+            let text = if fx_on {
+                format!("● {label}")
+            } else {
+                label.to_string()
+            };
             if ui
                 .add(
                     Button::new(
-                        RichText::new(label)
+                        RichText::new(text)
                             .size(scaled(10.5, font_scale))
                             .strong()
                             .color(if active { DARK_TEXT_ON_ACCENT } else { accent }),
@@ -1331,21 +1467,44 @@ pub fn draw_sideview_effects_panel(
         .auto_shrink([false, false])
         .show(ui, |ui| match ui_state.side_target {
             SideEffectsTarget::DeckA => {
-                draw_deck_fx_controls(ui, &audio.deck_a_fx, "DECK A", DECK_A, font_scale);
+                draw_deck_fx_controls(ui, audio.deck_fx(DeckId::A), "DECK A", DECK_A, live_bpm, font_scale);
             }
             SideEffectsTarget::DeckB => {
-                draw_deck_fx_controls(ui, &audio.deck_b_fx, "DECK B", DECK_B, font_scale);
+                draw_deck_fx_controls(ui, audio.deck_fx(DeckId::B), "DECK B", DECK_B_TEXT, live_bpm, font_scale);
             }
             SideEffectsTarget::MicFlow8 => {
-                let ci = ui_state.side_mic_channel.min(3);
-                ui_state.side_mic_channel = ci;
-                ui.horizontal(|ui| {
-                    for i in 0..4 {
+                let grouped = mm_cfg.flow8_grouped_layout;
+                let max_ch = MINIMIX_STRIPS - 1;
+                if ui_state.side_mic_channel > max_ch {
+                    ui_state.side_mic_channel = 0;
+                }
+                if grouped && (ui_state.side_mic_channel == 5 || ui_state.side_mic_channel == 7) {
+                    ui_state.side_mic_channel -= 1;
+                }
+                let ci = ui_state.side_mic_channel;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
+                    let choices: &[(usize, &str)] = if grouped {
+                        &[(0, "1"), (1, "2"), (2, "3"), (3, "4"), (4, "5/6"), (6, "7/8")]
+                    } else {
+                        &[(0, "1"), (1, "2"), (2, "3"), (3, "4"), (4, "5"), (5, "6"), (6, "7"), (7, "8")]
+                    };
+                    for &(i, lbl) in choices {
                         let act = ci == i;
                         if ui
                             .add(
-                                Button::new(RichText::new(format!("CH {}", i + 1)).size(scaled(10.0, font_scale)))
-                                    .fill(if act { KEY_LOCK_GREEN } else { BG_ELEVATED }),
+                                Button::new(
+                                    RichText::new(format!("CH {lbl}"))
+                                        .size(scaled(9.8, font_scale))
+                                        .strong()
+                                        .color(if act {
+                                            DARK_TEXT_ON_ACCENT
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                )
+                                .fill(if act { KEY_LOCK_GREEN } else { BG_ELEVATED }),
                             )
                             .clicked()
                         {
@@ -1396,7 +1555,7 @@ pub fn draw_sideview_effects_panel(
                             Button::new(
                                 RichText::new("DUCK")
                                     .strong()
-                                    .color(if ch.duck_enabled { Color32::WHITE } else { AUTOMIX_PURPLE }),
+                                    .color(if ch.duck_enabled { DARK_TEXT_ON_ACCENT } else { AUTOMIX_PURPLE }),
                             )
                             .fill(if ch.duck_enabled { AUTOMIX_PURPLE } else { BG_ELEVATED }),
                         )
@@ -1410,9 +1569,9 @@ pub fn draw_sideview_effects_panel(
                             Button::new(
                                 RichText::new("MUTE")
                                     .strong()
-                                    .color(if ch.mute { Color32::WHITE } else { WARN_RED }),
+                                    .color(if ch.mute { Color32::WHITE } else { DECK_B_TEXT }),
                             )
-                            .fill(if ch.mute { WARN_RED } else { BG_ELEVATED }),
+                            .fill(if ch.mute { WARN_RED_BTN } else { BG_ELEVATED }),
                         )
                         .clicked()
                     {
@@ -1423,12 +1582,55 @@ pub fn draw_sideview_effects_panel(
                 ui.spacing_mut().slider_width = 110.0;
                 changed |= ui.checkbox(&mut ch.reverb_enabled, "Reverb").changed();
                 changed |= ui.add(Slider::new(&mut ch.reverb_mix, 0.0..=1.0).text("Rev Mix")).changed();
-                changed |= ui.checkbox(&mut ch.delay_enabled, "Delay (BPM Sync)").changed();
+                changed |= ui.checkbox(&mut ch.delay_enabled, format!("Delay ({live_bpm:.0} BPM)")).changed();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
+                    for div in [
+                        DelaySyncDiv::Off,
+                        DelaySyncDiv::Eighth,
+                        DelaySyncDiv::Quarter,
+                        DelaySyncDiv::DottedEighth,
+                        DelaySyncDiv::Half,
+                    ] {
+                        let act = ch.delay_sync() == div;
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(div.label_pt())
+                                        .size(scaled(9.6, font_scale))
+                                        .strong()
+                                        .color(if act {
+                                            DARK_TEXT_ON_ACCENT
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                )
+                                .fill(if act { DECK_A } else { BG_ELEVATED }),
+                            )
+                            .clicked()
+                        {
+                            ch.delay_sync_idx = div.as_u8();
+                            changed = true;
+                        }
+                    }
+                });
+                if ch.delay_sync() == DelaySyncDiv::Off {
+                    changed |= ui.add(Slider::new(&mut ch.delay_time_ms, 20.0..=1200.0).text("Tempo").suffix(" ms")).changed();
+                }
                 changed |= ui.add(Slider::new(&mut ch.delay_mix, 0.0..=1.0).text("Dly Mix")).changed();
                 let hold_resp = ui.add(
-                    Button::new(RichText::new("ECHO HOLD (Segurar)").strong().color(Color32::WHITE))
-                        .fill(if ch.delay_echo_hold { AUTOMIX_PURPLE } else { BG_ELEVATED })
-                        .min_size(Vec2::new(ui.available_width().max(160.0), 26.0)),
+                    Button::new(
+                        RichText::new("ECHO HOLD (Segurar)")
+                            .strong()
+                            .color(if ch.delay_echo_hold {
+                                DARK_TEXT_ON_ACCENT
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                    )
+                    .fill(if ch.delay_echo_hold { AUTOMIX_PURPLE } else { BG_ELEVATED })
+                    .min_size(Vec2::new(ui.available_width().max(160.0), 26.0)),
                 );
                 let hold_down = hold_resp.is_pointer_button_down_on();
                 if hold_down != ch.delay_echo_hold {
@@ -1454,6 +1656,7 @@ fn draw_deck_fx_controls(
     fx: &DeckFxShared,
     label: &str,
     accent: Color32,
+    live_bpm: f32,
     font_scale: f32,
 ) {
     let mut filter = f32::from_bits(fx.filter_pos_bits.load(Ordering::Relaxed));
@@ -1462,6 +1665,8 @@ fn draw_deck_fx_controls(
     let mut flanger_en = fx.flanger_enabled.load(Ordering::Relaxed);
     let mut flanger_mix = f32::from_bits(fx.flanger_mix_bits.load(Ordering::Relaxed));
     let mut delay_en = fx.delay_enabled.load(Ordering::Relaxed);
+    let mut delay_sync = DelaySyncDiv::from_u8(fx.delay_sync_idx.load(Ordering::Relaxed));
+    let mut delay_ms = f32::from_bits(fx.delay_time_ms_bits.load(Ordering::Relaxed));
     let mut delay_fb = f32::from_bits(fx.delay_feedback_bits.load(Ordering::Relaxed));
     let mut delay_mix = f32::from_bits(fx.delay_mix_bits.load(Ordering::Relaxed));
     let mut rev_en = fx.reverb_enabled.load(Ordering::Relaxed);
@@ -1497,8 +1702,45 @@ fn draw_deck_fx_controls(
                 fx.filter_pos_bits.store(filter.to_bits(), Ordering::Relaxed);
             }
 
-            if ui.checkbox(&mut delay_en, "Echo / Delay (BPM Sync)").changed() {
+            if ui.checkbox(&mut delay_en, format!("Echo / Delay ({live_bpm:.0} BPM)")).changed() {
                 fx.delay_enabled.store(delay_en, Ordering::Relaxed);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
+                for div in [
+                    DelaySyncDiv::Off,
+                    DelaySyncDiv::Eighth,
+                    DelaySyncDiv::Quarter,
+                    DelaySyncDiv::DottedEighth,
+                    DelaySyncDiv::Half,
+                ] {
+                    let act = delay_sync == div;
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(div.label_pt())
+                                    .size(scaled(9.6, font_scale))
+                                    .strong()
+                                    .color(if act {
+                                        DARK_TEXT_ON_ACCENT
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }),
+                            )
+                            .fill(if act { DECK_A } else { BG_ELEVATED }),
+                        )
+                        .clicked()
+                    {
+                        delay_sync = div;
+                        fx.delay_sync_idx.store(div.as_u8(), Ordering::Relaxed);
+                    }
+                }
+            });
+            if delay_sync == DelaySyncDiv::Off {
+                if ui.add(Slider::new(&mut delay_ms, 20.0..=1200.0).text("Tempo").suffix(" ms")).changed() {
+                    fx.delay_time_ms_bits.store(delay_ms.to_bits(), Ordering::Relaxed);
+                }
             }
             if ui.add(Slider::new(&mut delay_fb, 0.0..=0.85).text("Feedback")).changed() {
                 fx.delay_feedback_bits.store(delay_fb.to_bits(), Ordering::Relaxed);
@@ -1506,14 +1748,23 @@ fn draw_deck_fx_controls(
             if ui.add(Slider::new(&mut delay_mix, 0.0..=1.0).text("Echo Mix")).changed() {
                 fx.delay_mix_bits.store(delay_mix.to_bits(), Ordering::Relaxed);
             }
+            let deck_hold = fx.delay_echo_hold.load(Ordering::Relaxed);
             let hold_resp = ui.add(
-                Button::new(RichText::new("ECHO HOLD (Segurar)").strong().color(Color32::WHITE))
-                    .fill(if fx.delay_echo_hold.load(Ordering::Relaxed) {
-                        AUTOMIX_PURPLE
-                    } else {
-                        BG_ELEVATED
-                    })
-                    .min_size(Vec2::new(ui.available_width().max(150.0), 25.0)),
+                Button::new(
+                    RichText::new("ECHO HOLD (Segurar)")
+                        .strong()
+                        .color(if deck_hold {
+                            DARK_TEXT_ON_ACCENT
+                        } else {
+                            TEXT_PRIMARY
+                        }),
+                )
+                .fill(if deck_hold {
+                    AUTOMIX_PURPLE
+                } else {
+                    BG_ELEVATED
+                })
+                .min_size(Vec2::new(ui.available_width().max(150.0), 25.0)),
             );
             fx.delay_echo_hold
                 .store(hold_resp.is_pointer_button_down_on(), Ordering::Relaxed);

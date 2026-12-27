@@ -286,6 +286,8 @@ pub fn draw_mixer_panel(
                 .inner_margin(Vec2::new(8.0, 5.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
                         let btn_h = scaled(22.0, font_scale);
                         if ui
                             .add(
@@ -303,7 +305,7 @@ pub fn draw_mixer_panel(
                             crossfader = -1.0;
                         }
 
-                        let avail = (ui.available_width() - 92.0).max(80.0);
+                        let avail = (ui.available_width() - 82.0).max(60.0);
                         ui.spacing_mut().slider_width = avail;
                         let resp = ui
                             .add(

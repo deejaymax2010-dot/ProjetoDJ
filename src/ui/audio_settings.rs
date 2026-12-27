@@ -5,7 +5,7 @@ use crate::config::{
     ShortcutsConfig, db_path_for,
 };
 use crate::ui::theme::{
-    BG_ELEVATED, BG_INPUT, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B, KEY_LOCK_GREEN,
+    BG_ELEVATED, BG_INPUT, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A, DECK_B_TEXT, KEY_LOCK_GREEN,
     TEXT_MUTED, TEXT_PRIMARY, WARN_RED, slider_reset_on_double_click,
 };
 use egui::{Align, Button, Color32, Frame, Key, Layout, RichText, ScrollArea, Slider, Stroke, Vec2};
@@ -516,6 +516,11 @@ impl AudioSettingsModal {
             ordered
         };
 
+        let saved_host_missing = self
+            .draft
+            .preferred_host
+            .as_ref()
+            .is_some_and(|h| !hosts.contains(h));
         let selected_host = self
             .draft
             .preferred_host
@@ -523,20 +528,22 @@ impl AudioSettingsModal {
             .filter(|h| hosts.contains(h))
             .or_else(|| hosts.first().cloned())
             .unwrap_or_else(|| "Padrão".to_string());
-        if self.draft.preferred_host.as_deref() != Some(selected_host.as_str()) && !hosts.is_empty()
-        {
-            self.draft.preferred_host = Some(selected_host.clone());
-        }
 
         // Host selector
         ui.horizontal(|ui| {
             ui.label("Driver / API:");
+            let host_display = if saved_host_missing {
+                format!(
+                    "{} (desconectado)",
+                    self.draft.preferred_host.as_deref().unwrap_or("—")
+                )
+            } else if selected_host.eq_ignore_ascii_case("ASIO") {
+                "ASIO (Baixa Latência)".to_string()
+            } else {
+                selected_host.clone()
+            };
             egui::ComboBox::from_id_salt("audio_host_combo")
-                .selected_text(if selected_host.eq_ignore_ascii_case("ASIO") {
-                    "ASIO (Baixa Latência)".to_string()
-                } else {
-                    selected_host.clone()
-                })
+                .selected_text(host_display)
                 .width(300.0)
                 .show_ui(ui, |ui| {
                     for h in &hosts {
@@ -553,11 +560,41 @@ impl AudioSettingsModal {
                             .clicked()
                         {
                             self.draft.preferred_host = Some(h.clone());
-                            self.draft.device_id = audio
-                                .cached_devices
-                                .iter()
-                                .find(|d| d.host_name == *h)
-                                .map(|d| d.device_id.clone());
+                            if let Some(first_dev) =
+                                audio.cached_devices.iter().find(|d| d.host_name == *h)
+                            {
+                                self.draft.device_id = Some(first_dev.device_id.clone());
+                                if !first_dev.supported_sample_rates.is_empty()
+                                    && !first_dev
+                                        .supported_sample_rates
+                                        .contains(&self.draft.sample_rate)
+                                {
+                                    self.draft.sample_rate = if first_dev
+                                        .supported_sample_rates
+                                        .contains(&48_000)
+                                    {
+                                        48_000
+                                    } else if first_dev
+                                        .supported_sample_rates
+                                        .contains(&44_100)
+                                    {
+                                        44_100
+                                    } else {
+                                        first_dev.supported_sample_rates[0]
+                                    };
+                                }
+                                if first_dev.max_output_channels < 4
+                                    && matches!(
+                                        self.draft.routing,
+                                        ChannelRouting::MultiChannel { .. }
+                                    )
+                                {
+                                    self.draft.routing =
+                                        ChannelRouting::StereoMaster { left: 0, right: 1 };
+                                }
+                            } else {
+                                self.draft.device_id = None;
+                            }
                         }
                     }
                 });
@@ -575,12 +612,6 @@ impl AudioSettingsModal {
             .find(|d| Some(&d.device_id) == self.draft.device_id.as_ref())
             .or_else(|| host_devices.first())
             .copied();
-
-        if let Some(dev) = current_dev
-            && self.draft.device_id.as_deref() != Some(dev.device_id.as_str())
-        {
-            self.draft.device_id = Some(dev.device_id.clone());
-        }
 
         ui.horizontal(|ui| {
             ui.label("Dispositivo:  ");
@@ -880,7 +911,7 @@ impl AudioSettingsModal {
                 ] {
                     let group_col = match group {
                         ShortcutGroup::DeckA => DECK_A,
-                        ShortcutGroup::DeckB => DECK_B,
+                        ShortcutGroup::DeckB => DECK_B_TEXT,
                         ShortcutGroup::MixerAndGeneral => KEY_LOCK_GREEN,
                         ShortcutGroup::SamplerAndMix => crate::ui::theme::WARN_AMBER,
                     };

@@ -418,6 +418,25 @@ impl ChannelEq4Band {
     }
 }
 
+/// Calcula a resposta em dB apenas dos cortes corretivos Anti-Microfonia (Notch).
+pub fn compute_afb_notch_db(freq_hz: f64, sample_rate: f64, notches: &[FeedbackNotch]) -> f32 {
+    if notches.is_empty() || sample_rate <= 0.0 {
+        return 0.0;
+    }
+    let mut b = BiquadEx::identity();
+    let mut total = 0.0f32;
+    for n in notches {
+        b.update_peaking(
+            sample_rate,
+            n.freq_hz.clamp(80.0, 16_000.0) as f64,
+            n.q.clamp(8.0, 40.0) as f64,
+            n.depth_db.clamp(-24.0, -1.0) as f64,
+        );
+        total += b.magnitude_db(freq_hz, sample_rate);
+    }
+    total.clamp(-24.0, 24.0)
+}
+
 /// Calcula a resposta combinada do EQ de 4 bandas + HPF + Telefone em dB (para renderizar gráfico).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_eq_curve_db(
@@ -1138,7 +1157,7 @@ impl StereoDelay {
         mix: f32,
     ) -> (f32, f32) {
         let active = enabled || echo_hold;
-        if !active && mix <= 0.001 {
+        if !active {
             return (0.0, 0.0);
         }
         let len = self.buf_l.len();
@@ -1597,10 +1616,38 @@ mod tests {
             "notch count must stay frozen when learn_enabled is false"
         );
     }
+
+    #[test]
+    fn test_feedback_suppressor_detects_low_frequency_140hz() {
+        let sr = 48_000u32;
+        let mut afb = FeedbackSuppressor::new(sr);
+        let freq = 140.0_f32;
+        let amp = 0.30_f32;
+        let mut phase = 0.0_f32;
+        let dphase = 2.0 * std::f32::consts::PI * freq / sr as f32;
+
+        // 4 blocks of 4096 samples = 16,384; feed 24,000 (~0.5s)
+        for _ in 0..24_000 {
+            let s = amp * phase.sin();
+            phase = (phase + dphase) % (2.0 * std::f32::consts::PI);
+            let _ = afb.process_frame(s, s, true, true, 1);
+        }
+
+        let snap = afb.notches_snapshot();
+        let detected = snap
+            .iter()
+            .flatten()
+            .find(|n| (n.freq_hz - freq).abs() < 15.0);
+        assert!(
+            detected.is_some(),
+            "expected low-frequency feedback notch near {freq} Hz, got {:?}",
+            snap
+        );
+    }
 }
 
 pub const MAX_AFB_NOTCHES: usize = 6;
-const AFB_FFT_N: usize = 2048;
+const AFB_FFT_N: usize = 4096;
 
 /// Corte paramétrico individual do EQ Corretivo Anti-Microfonia.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1627,6 +1674,9 @@ pub struct FeedbackSuppressor {
     fft_re: Vec<f32>,
     fft_im: Vec<f32>,
     window: Vec<f32>,
+    bitrev: Vec<usize>,
+    tw_re: Vec<f32>,
+    tw_im: Vec<f32>,
     candidate_bin: usize,
     candidate_streak: u8,
     cooldown_blocks: u8,
@@ -1635,10 +1685,27 @@ pub struct FeedbackSuppressor {
 
 impl FeedbackSuppressor {
     pub fn new(sample_rate: u32) -> Self {
+        Self::new_with_offset(sample_rate, 0)
+    }
+
+    pub fn new_with_offset(sample_rate: u32, buf_offset: usize) -> Self {
         let mut window = vec![0.0f32; AFB_FFT_N];
         let denom = (AFB_FFT_N - 1) as f64;
         for (i, w) in window.iter_mut().enumerate() {
             *w = (0.5 * (1.0 - (TAU * i as f64 / denom).cos())) as f32;
+        }
+        let mut bitrev = vec![0usize; AFB_FFT_N];
+        let bits = AFB_FFT_N.trailing_zeros();
+        for (i, slot) in bitrev.iter_mut().enumerate() {
+            *slot = i.reverse_bits() >> (usize::BITS - bits);
+        }
+        let half = AFB_FFT_N / 2;
+        let mut tw_re = vec![0.0f32; half];
+        let mut tw_im = vec![0.0f32; half];
+        for k in 0..half {
+            let ang = -TAU * (k as f64) / (AFB_FFT_N as f64);
+            tw_re[k] = ang.cos() as f32;
+            tw_im[k] = ang.sin() as f32;
         }
         Self {
             notches: [None; MAX_AFB_NOTCHES],
@@ -1647,10 +1714,13 @@ impl FeedbackSuppressor {
             sample_rate: sample_rate.max(8_000),
             dirty: false,
             buf: vec![0.0; AFB_FFT_N],
-            buf_pos: 0,
+            buf_pos: buf_offset % AFB_FFT_N,
             fft_re: vec![0.0; AFB_FFT_N],
             fft_im: vec![0.0; AFB_FFT_N],
             window,
+            bitrev,
+            tw_re,
+            tw_im,
             candidate_bin: 0,
             candidate_streak: 0,
             cooldown_blocks: 0,
@@ -1682,6 +1752,8 @@ impl FeedbackSuppressor {
         self.candidate_bin = 0;
         self.candidate_streak = 0;
         self.cooldown_blocks = 0;
+        self.dirty = false;
+        self.was_learning = false;
     }
 
     pub fn sync_notches(&mut self, list: &[FeedbackNotch]) {
@@ -1716,10 +1788,20 @@ impl FeedbackSuppressor {
     }
 
     #[inline]
-    pub fn take_dirty(&mut self) -> bool {
-        let d = self.dirty;
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[inline]
+    pub fn clear_dirty(&mut self) {
         self.dirty = false;
-        d
+    }
+
+    #[inline]
+    pub fn all_notches_saturated(&self) -> bool {
+        self.notches
+            .iter()
+            .all(|slot| slot.is_some_and(|n| n.depth_db <= -17.9))
     }
 
     #[inline]
@@ -1765,6 +1847,10 @@ impl FeedbackSuppressor {
     }
 
     fn analyze_block(&mut self, sensitivity: u8) {
+        if self.all_notches_saturated() {
+            self.candidate_streak = 0;
+            return;
+        }
         if self.cooldown_blocks > 0 {
             self.cooldown_blocks -= 1;
             return;
@@ -1790,11 +1876,11 @@ impl FeedbackSuppressor {
             self.fft_re[i] = self.buf[i] * self.window[i];
             self.fft_im[i] = 0.0;
         }
-        fft_radix2_in_place(&mut self.fft_re, &mut self.fft_im);
+        fft_radix2_cached(&mut self.fft_re, &mut self.fft_im, &self.bitrev, &self.tw_re, &self.tw_im);
 
         let sr = self.sample_rate as f32;
-        let bin_min = ((200.0 * AFB_FFT_N as f32 / sr).round() as usize).clamp(14, AFB_FFT_N / 2 - 20);
-        let bin_max = ((10_000.0 * AFB_FFT_N as f32 / sr).round() as usize).clamp(bin_min + 1, AFB_FFT_N / 2 - 14);
+        let bin_min = ((80.0 * AFB_FFT_N as f32 / sr).round() as usize).clamp(6, AFB_FFT_N / 2 - 20);
+        let bin_max = ((12_000.0 * AFB_FFT_N as f32 / sr).round() as usize).clamp(bin_min + 1, AFB_FFT_N / 2 - 14);
 
         let mut peak_bin = bin_min;
         let mut peak_power = 0.0f32;
@@ -1812,13 +1898,17 @@ impl FeedbackSuppressor {
             return;
         }
 
+        let bg_lo = peak_bin.saturating_sub(12).max(2);
+        let bg_l_end = peak_bin.saturating_sub(3);
+        let bg_r_start = (peak_bin + 4).min(AFB_FFT_N / 2 - 1);
+        let bg_r_end = (peak_bin + 12).min(AFB_FFT_N / 2 - 1);
         let mut bg_sum = 0.0f32;
         let mut bg_cnt = 0usize;
-        for k in (peak_bin - 12)..(peak_bin - 3) {
+        for k in bg_lo..bg_l_end {
             bg_sum += self.fft_re[k] * self.fft_re[k] + self.fft_im[k] * self.fft_im[k];
             bg_cnt += 1;
         }
-        for k in (peak_bin + 4)..=(peak_bin + 12) {
+        for k in bg_r_start..=bg_r_end {
             bg_sum += self.fft_re[k] * self.fft_re[k] + self.fft_im[k] * self.fft_im[k];
             bg_cnt += 1;
         }
@@ -1910,16 +2000,15 @@ impl FeedbackSuppressor {
     }
 }
 
-fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
+fn fft_radix2_cached(
+    re: &mut [f32],
+    im: &mut [f32],
+    bitrev: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+) {
     let n = AFB_FFT_N;
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
+    for (i, &j) in bitrev.iter().enumerate() {
         if i < j {
             re.swap(i, j);
             im.swap(i, j);
@@ -1929,14 +2018,13 @@ fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
-        let ang = -std::f32::consts::TAU / len as f32;
-        let wlen_re = ang.cos();
-        let wlen_im = ang.sin();
+        let step = n / len;
         let mut i = 0usize;
         while i < n {
-            let mut w_re = 1.0f32;
-            let mut w_im = 0.0f32;
+            let mut tw_idx = 0usize;
             for k in 0..half {
+                let w_re = tw_re[tw_idx];
+                let w_im = tw_im[tw_idx];
                 let u_re = re[i + k];
                 let u_im = im[i + k];
                 let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
@@ -1945,9 +2033,7 @@ fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
                 im[i + k] = u_im + v_im;
                 re[i + k + half] = u_re - v_re;
                 im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
+                tw_idx += step;
             }
             i += len;
         }

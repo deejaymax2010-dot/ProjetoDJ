@@ -178,6 +178,7 @@ pub fn draw_deck_panel(
 
             // Time + Compact 2-row BPM card
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.vertical(|ui| {
                     let rem_color = if is_playing && rem_secs > 0.0 && rem_secs < 15.0 {
                         WARN_RED
@@ -185,53 +186,60 @@ pub fn draw_deck_panel(
                         TEXT_PRIMARY
                     };
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         ui.label(
                             RichText::new(format_time_tenths(pos_secs))
                                 .monospace()
-                                .size(scaled(17.0, font_scale))
+                                .size(scaled(15.5, font_scale))
                                 .strong()
                                 .color(accent),
                         );
                         ui.label(
                             RichText::new("/")
-                                .size(scaled(14.5, font_scale))
+                                .size(scaled(13.5, font_scale))
                                 .color(TEXT_MUTED),
                         );
                         ui.label(
                             RichText::new(format!("-{}", format_time_tenths(rem_secs)))
                                 .monospace()
-                                .size(scaled(17.0, font_scale))
+                                .size(scaled(15.5, font_scale))
                                 .strong()
                                 .color(rem_color),
                         );
                     });
                     let total_txt = if dur_secs > 0.0 {
-                        format!("Total: {}", format_time_tenths(dur_secs))
+                        format!("Tot {}", format_time_tenths(dur_secs))
                     } else {
-                        "Total: --:--.-".to_string()
+                        "Tot --:--.-".to_string()
                     };
                     let track_lufs = state.track.as_ref().and_then(|t| t.lufs_integrated);
                     let lufs_gain = shared.lufs_gain();
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         ui.label(
                             RichText::new(total_txt)
-                                .size(scaled(11.5, font_scale))
+                                .size(scaled(10.5, font_scale))
                                 .color(TEXT_MUTED),
                         );
                         if let Some(lufs) = track_lufs {
+                            let lufs_tip = if (lufs_gain - 1.0).abs() > 0.02 {
+                                format!("LUFS integrado: {lufs:.1} (ajuste {:+.1} dB)", 20.0 * lufs_gain.log10())
+                            } else {
+                                format!("LUFS integrado: {lufs:.1}")
+                            };
                             ui.label(
-                                RichText::new(format!("• {lufs:.1} LUFS"))
-                                    .size(scaled(11.0, font_scale))
+                                RichText::new(format!("• {lufs:.1}"))
+                                    .size(scaled(10.5, font_scale))
                                     .monospace()
                                     .color(TEXT_MUTED),
-                            );
+                            )
+                            .on_hover_text(lufs_tip);
                             if (lufs_gain - 1.0).abs() > 0.02 {
                                 let db = 20.0 * lufs_gain.log10();
                                 let db_col = if db > 0.0 { WARN_AMBER } else { KEY_LOCK_GREEN };
                                 ui.label(
-                                    RichText::new(format!("({db:+.1} dB)"))
-                                        .size(scaled(11.0, font_scale))
+                                    RichText::new(format!("{db:+.1}dB"))
+                                        .size(scaled(10.0, font_scale))
                                         .monospace()
                                         .color(db_col),
                                 );
@@ -248,8 +256,10 @@ pub fn draw_deck_panel(
                         .fill(BG_INPUT)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(8.0)
-                        .inner_margin(Vec2::new(7.0, 3.0))
+                        .inner_margin(Vec2::new(6.0, 3.0))
                         .show(ui, |ui| {
+                            ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     let bpm_str = live_bpm
@@ -258,18 +268,19 @@ pub fn draw_deck_panel(
                                     ui.label(
                                         RichText::new(bpm_str)
                                             .monospace()
-                                            .size(scaled(16.5, font_scale))
+                                            .size(scaled(14.5, font_scale))
                                             .strong()
                                             .color(TEXT_PRIMARY),
                                     );
                                     let orig_str = base_bpm
-                                        .map(|b| format!("Orig: {b:.1}"))
-                                        .unwrap_or_else(|| "Sem BPM".to_string());
+                                        .map(|b| format!("({b:.1})"))
+                                        .unwrap_or_else(|| "—".to_string());
                                     ui.label(
                                         RichText::new(orig_str)
-                                            .size(scaled(11.5, font_scale))
+                                            .size(scaled(10.5, font_scale))
                                             .color(TEXT_MUTED),
-                                    );
+                                    )
+                                    .on_hover_text("BPM original da faixa");
                                 });
 
                                 ui.horizontal(|ui| {
@@ -280,7 +291,7 @@ pub fn draw_deck_panel(
                                             can_sync,
                                             Button::new(
                                                 RichText::new("SYNC")
-                                                    .size(scaled(11.5, font_scale))
+                                                    .size(scaled(11.0, font_scale))
                                                     .strong()
                                                     .color(if can_sync {
                                                         Color32::WHITE
@@ -293,7 +304,7 @@ pub fn draw_deck_panel(
                                             } else {
                                                 BG_ELEVATED
                                             })
-                                            .min_size(Vec2::new(46.0, btn_h)),
+                                            .min_size(Vec2::new(scaled(40.0, font_scale), btn_h)),
                                         )
                                         .on_hover_text(
                                             "Igualar BPM ao outro deck mantendo o timbre (Key Lock)",
@@ -308,12 +319,12 @@ pub fn draw_deck_panel(
                                             state.track.is_some(),
                                             Button::new(
                                                 RichText::new("TAP")
-                                                    .size(scaled(11.5, font_scale)),
+                                                    .size(scaled(11.0, font_scale)),
                                             )
-                                            .min_size(Vec2::new(38.0, btn_h)),
+                                            .min_size(Vec2::new(scaled(34.0, font_scale), btn_h)),
                                         )
                                         .on_hover_text(
-                                            "Clique no ritmo da batida (4+ toques) para definir o BPM",
+                                            "Clique no ritmo da batida (3+ toques) para definir o BPM",
                                         )
                                         .clicked()
                                     {
@@ -440,22 +451,26 @@ pub fn draw_deck_panel(
                 accent,
                 scaled(46.0, font_scale),
             ) {
-                if state.is_video_only && dur_secs > 0.0 {
-                    let target_secs = (seek_frac as f64 * dur_secs).clamp(0.0, dur_secs);
-                    state.video_pos_secs = target_secs;
-                    action = Some(DeckUiAction::Seeked(target_secs));
-                } else if has_track && total_frames > 0 {
-                    let target = (seek_frac as f64 * total_frames as f64).round() as u64;
-                    deck.seek(target);
-                    action = Some(DeckUiAction::Seeked(seek_frac as f64 * dur_secs));
+                if !state.loading {
+                    if state.is_video_only && dur_secs > 0.0 {
+                        let target_secs = (seek_frac as f64 * dur_secs).clamp(0.0, dur_secs);
+                        state.video_pos_secs = target_secs;
+                        action = Some(DeckUiAction::Seeked(target_secs));
+                    } else if has_track && total_frames > 0 {
+                        let target = (seek_frac as f64 * total_frames as f64).round() as u64;
+                        deck.seek(target);
+                        action = Some(DeckUiAction::Seeked(seek_frac as f64 * dur_secs));
+                    }
                 }
             }
 
             ui.add_space(4.0);
 
             // Transport row
-            let btn_h = scaled(29.0, font_scale);
+            let btn_h = scaled(28.0, font_scale);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
                 let play_label = if is_playing { "⏸ PAUSA" } else { "▶ PLAY" };
                 let play_fill = if is_playing { accent } else { BG_ELEVATED };
                 let play_text_col = if is_playing {
@@ -469,12 +484,12 @@ pub fn draw_deck_panel(
                         can_transport,
                         Button::new(
                             RichText::new(play_label)
-                                .size(scaled(13.5, font_scale))
+                                .size(scaled(12.5, font_scale))
                                 .strong()
                                 .color(play_text_col),
                         )
                         .fill(play_fill)
-                        .min_size(Vec2::new(scaled(84.0, font_scale), btn_h)),
+                        .min_size(Vec2::new(scaled(74.0, font_scale), btn_h)),
                     )
                     .clicked()
                 {
@@ -491,10 +506,10 @@ pub fn draw_deck_panel(
                         can_transport,
                         Button::new(
                             RichText::new("⏹ STOP")
-                                .size(scaled(13.0, font_scale))
+                                .size(scaled(12.0, font_scale))
                                 .strong(),
                         )
-                        .min_size(Vec2::new(scaled(68.0, font_scale), btn_h)),
+                        .min_size(Vec2::new(scaled(60.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Para a reprodução e volta para o início (00:00)")
                     .clicked()
@@ -512,8 +527,8 @@ pub fn draw_deck_panel(
                 if ui
                     .add_enabled(
                         can_transport,
-                        Button::new(RichText::new("CUE").size(scaled(13.0, font_scale)).strong())
-                            .min_size(Vec2::new(scaled(48.0, font_scale), btn_h)),
+                        Button::new(RichText::new("CUE").size(scaled(12.0, font_scale)).strong())
+                            .min_size(Vec2::new(scaled(44.0, font_scale), btn_h)),
                     )
                     .on_hover_text("Volta para o ponto CUE e pausa")
                     .clicked()
@@ -536,10 +551,10 @@ pub fn draw_deck_panel(
                 if ui
                     .add_enabled(
                         has_track,
-                        Button::new(RichText::new("SET CUE").size(scaled(12.0, font_scale)))
-                            .min_size(Vec2::new(scaled(62.0, font_scale), btn_h)),
+                        Button::new(RichText::new("SET").size(scaled(11.5, font_scale)))
+                            .min_size(Vec2::new(scaled(42.0, font_scale), btn_h)),
                     )
-                    .on_hover_text("Marca o ponto CUE na posição atual")
+                    .on_hover_text("Marca o ponto CUE na posição atual (SET CUE)")
                     .clicked()
                 {
                     deck.set_cue_here();
@@ -557,12 +572,12 @@ pub fn draw_deck_panel(
                         .add(
                             Button::new(
                                 RichText::new(pfl_label)
-                                    .size(scaled(12.5, font_scale))
+                                    .size(scaled(11.5, font_scale))
                                     .strong()
                                     .color(pfl_text),
                             )
                             .fill(pfl_fill)
-                            .min_size(Vec2::new(scaled(76.0, font_scale), btn_h)),
+                            .min_size(Vec2::new(scaled(66.0, font_scale), btn_h)),
                         )
                         .on_hover_text("Pré-escuta no fone de ouvido (PFL)")
                         .clicked()
@@ -621,8 +636,9 @@ pub fn draw_deck_panel(
                         let max_r = (1.0 + max_delta).min(2.0);
                         let mut slider_ratio = tempo_ratio.clamp(min_r, max_r);
                         let slider_w =
-                            (ui.available_width() - scaled(152.0, font_scale)).max(70.0);
+                            (ui.available_width() - scaled(138.0, font_scale)).max(56.0);
                         ui.spacing_mut().slider_width = slider_w;
+                        ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
                         let resp = ui
                             .add(
                                 egui::Slider::new(&mut slider_ratio, min_r..=max_r)
@@ -635,10 +651,12 @@ pub fn draw_deck_panel(
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
                             if ui
                                 .add(
-                                    Button::new(RichText::new("0%").size(scaled(12.0, font_scale)))
-                                        .min_size(Vec2::new(34.0, scaled(22.0, font_scale))),
+                                    Button::new(RichText::new("0%").size(scaled(11.0, font_scale)))
+                                        .min_size(Vec2::new(scaled(28.0, font_scale), scaled(22.0, font_scale))),
                                 )
                                 .on_hover_text("Resetar pitch para velocidade original")
                                 .clicked()
@@ -652,7 +670,7 @@ pub fn draw_deck_panel(
                                     egui::Label::new(
                                         RichText::new(format!("{pct:+.1}%"))
                                             .monospace()
-                                            .size(scaled(13.0, font_scale))
+                                            .size(scaled(11.5, font_scale))
                                             .strong()
                                             .color(if pct.abs() < 0.05 { TEXT_MUTED } else { accent }),
                                     )
@@ -668,9 +686,9 @@ pub fn draw_deck_panel(
                             if ui
                                 .add(
                                     Button::new(
-                                        RichText::new(range_btn).size(scaled(12.0, font_scale)),
+                                        RichText::new(range_btn).size(scaled(11.0, font_scale)),
                                     )
-                                    .min_size(Vec2::new(46.0, scaled(22.0, font_scale))),
+                                    .min_size(Vec2::new(scaled(38.0, font_scale), scaled(22.0, font_scale))),
                                 )
                                 .on_hover_text("Alternar alcance do Pitch (±8%, ±16%, ±50%)")
                                 .clicked()
@@ -686,24 +704,26 @@ pub fn draw_deck_panel(
 
                     ui.add_space(3.0);
 
-                    // Second row: TOM (Pitch Shift in semitones) + FORMANT SHIFT (ReaPitch style)
+                    // Second row: TOM (Pitch Shift in semitones) + FMT (Formant Shift, ReaPitch style)
                     let mut pitch_st = shared.pitch_semitones();
                     let mut formant_st = shared.formant_semitones();
                     let mut formant_auto = shared.formant_auto.load(Ordering::Acquire);
                     let row_btn_h = scaled(20.0, font_scale);
 
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
                         ui.label(
                             RichText::new("TOM")
-                                .size(scaled(11.5, font_scale))
+                                .size(scaled(10.5, font_scale))
                                 .strong()
                                 .color(TEXT_MUTED),
                         );
 
                         if ui
                             .add(
-                                Button::new(RichText::new("-").size(scaled(12.5, font_scale)).strong())
-                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                                Button::new(RichText::new("-").size(scaled(11.5, font_scale)).strong())
+                                    .min_size(Vec2::new(scaled(20.0, font_scale), row_btn_h)),
                             )
                             .on_hover_text("Descer 1 semitom")
                             .clicked()
@@ -720,7 +740,7 @@ pub fn draw_deck_panel(
                                 egui::Label::new(
                                     RichText::new(format!("{pitch_st:+.1}st"))
                                         .monospace()
-                                        .size(scaled(12.0, font_scale))
+                                        .size(scaled(11.0, font_scale))
                                         .strong()
                                         .color(if pitch_st.abs() < 0.05 {
                                             TEXT_MUTED
@@ -742,8 +762,8 @@ pub fn draw_deck_panel(
 
                         if ui
                             .add(
-                                Button::new(RichText::new("+").size(scaled(12.5, font_scale)).strong())
-                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                                Button::new(RichText::new("+").size(scaled(11.5, font_scale)).strong())
+                                    .min_size(Vec2::new(scaled(20.0, font_scale), row_btn_h)),
                             )
                             .on_hover_text("Subir 1 semitom")
                             .clicked()
@@ -758,16 +778,17 @@ pub fn draw_deck_panel(
                         ui.separator();
 
                         ui.label(
-                            RichText::new("FORMANT")
-                                .size(scaled(11.5, font_scale))
+                            RichText::new("FMT")
+                                .size(scaled(10.5, font_scale))
                                 .strong()
                                 .color(TEXT_MUTED),
-                        );
+                        )
+                        .on_hover_text("Formant Shift (preserva o timbre da voz)");
 
                         if ui
                             .add(
-                                Button::new(RichText::new("-").size(scaled(12.5, font_scale)).strong())
-                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                                Button::new(RichText::new("-").size(scaled(11.5, font_scale)).strong())
+                                    .min_size(Vec2::new(scaled(20.0, font_scale), row_btn_h)),
                             )
                             .on_hover_text("Baixar Formant Shift (-0.5 semitom)")
                             .clicked()
@@ -783,7 +804,7 @@ pub fn draw_deck_panel(
                                 egui::Label::new(
                                     RichText::new(format!("{formant_st:+.1}st"))
                                         .monospace()
-                                        .size(scaled(12.0, font_scale))
+                                        .size(scaled(11.0, font_scale))
                                         .strong()
                                         .color(if formant_st.abs() < 0.05 {
                                             TEXT_MUTED
@@ -803,8 +824,8 @@ pub fn draw_deck_panel(
 
                         if ui
                             .add(
-                                Button::new(RichText::new("+").size(scaled(12.5, font_scale)).strong())
-                                    .min_size(Vec2::new(22.0, row_btn_h)),
+                                Button::new(RichText::new("+").size(scaled(11.5, font_scale)).strong())
+                                    .min_size(Vec2::new(scaled(20.0, font_scale), row_btn_h)),
                             )
                             .on_hover_text("Subir Formant Shift (+0.5 semitom)")
                             .clicked()
@@ -816,10 +837,12 @@ pub fn draw_deck_panel(
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
                             if ui
                                 .add(
-                                    Button::new(RichText::new("0").size(scaled(11.5, font_scale)))
-                                        .min_size(Vec2::new(24.0, row_btn_h)),
+                                    Button::new(RichText::new("0").size(scaled(10.5, font_scale)))
+                                        .min_size(Vec2::new(scaled(20.0, font_scale), row_btn_h)),
                                 )
                                 .on_hover_text("Resetar Tom e Formant Shift para 0.0")
                                 .clicked()
@@ -841,12 +864,12 @@ pub fn draw_deck_panel(
                                 .add(
                                     Button::new(
                                         RichText::new("AUTO")
-                                            .size(scaled(11.0, font_scale))
+                                            .size(scaled(10.0, font_scale))
                                             .strong()
                                             .color(auto_fg),
                                     )
                                     .fill(auto_fill)
-                                    .min_size(Vec2::new(44.0, row_btn_h)),
+                                    .min_size(Vec2::new(scaled(38.0, font_scale), row_btn_h)),
                                 )
                                 .on_hover_text(
                                     "Preservar Formantes automaticamente: ao subir +2st no Tom, compensa -2st no Formant",

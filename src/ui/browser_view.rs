@@ -160,6 +160,15 @@ pub enum BrowserAction {
     PrefetchTrack { path: PathBuf, cached_peaks: Option<Vec<u8>> },
 }
 
+fn center_cell(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.with_layout(
+        Layout::centered_and_justified(egui::Direction::LeftToRight)
+            .with_main_justify(false)
+            .with_cross_justify(false),
+        add_contents,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_browser_panel(
     ui: &mut Ui,
@@ -833,11 +842,13 @@ pub fn draw_browser_panel(
                                                     playlists.iter().find(|p| p.id == pid)
                                             {
                                                 ui.add_space(4.0);
-                                                ui.horizontal(|ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
                                                     if ui
                                                         .button(
                                                             RichText::new("Renomear")
-                                                                .size(scaled(12.0, font_scale)),
+                                                                .size(scaled(11.5, font_scale)),
                                                         )
                                                         .clicked()
                                                     {
@@ -847,7 +858,7 @@ pub fn draw_browser_panel(
                                                     if ui
                                                         .button(
                                                             RichText::new("Exportar")
-                                                                .size(scaled(12.0, font_scale)),
+                                                                .size(scaled(11.5, font_scale)),
                                                         )
                                                         .clicked()
                                                     {
@@ -857,8 +868,8 @@ pub fn draw_browser_panel(
                                                     if ui
                                                         .button(
                                                             RichText::new("Excluir")
-                                                                .size(scaled(12.0, font_scale))
-                                                                .color(WARN_RED),
+                                                                .size(scaled(11.5, font_scale))
+                                                                .color(crate::ui::theme::DECK_B_TEXT),
                                                         )
                                                         .clicked()
                                                     {
@@ -1302,25 +1313,6 @@ fn draw_hd_area(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !playlists.is_empty() {
-                        let target_name = playlists
-                            .iter()
-                            .find(|p| Some(p.id) == ui_state.target_playlist_id)
-                            .map(|p| p.name.as_str())
-                            .unwrap_or("Playlist");
-                        egui::ComboBox::from_id_salt("hd_target_pl_combo")
-                            .selected_text(format!("+PL: {target_name}"))
-                            .width(126.0)
-                            .show_ui(ui, |ui| {
-                                for pl in playlists {
-                                    ui.selectable_value(
-                                        &mut ui_state.target_playlist_id,
-                                        Some(pl.id),
-                                        &pl.name,
-                                    );
-                                }
-                            });
-                    }
                     let status_text = if hd.loading_dir {
                         "Carregando pasta...".to_string()
                     } else {
@@ -1394,57 +1386,55 @@ fn draw_hd_area(
     let header_h = scaled(28.0, font_scale);
     let row_h = scaled(30.0, font_scale);
 
-    egui::ScrollArea::horizontal()
-        .id_salt("hd_browser_hscroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            TableBuilder::new(ui)
-                .id_salt("hd_browser_table_v2")
-                .auto_shrink([false, false])
-                .striped(true)
-                .resizable(true)
-                .drag_to_scroll(false)
-                .sense(egui::Sense::click_and_drag())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(
-                    Column::initial(scaled(38.0, font_scale))
-                        .at_least(28.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Tipo / ✔
-                .column(
-                    Column::remainder()
-                        .at_least(140.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Nome / Título
-                .column(
-                    Column::initial(scaled(220.0, font_scale))
-                        .at_least(80.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Artista / Formato
-                .column(
-                    Column::initial(scaled(74.0, font_scale))
-                        .at_least(52.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // BPM
-                .column(
-                    Column::initial(scaled(92.0, font_scale))
-                        .at_least(60.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Tempo / Tam.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        TableBuilder::new(ui)
+            .id_salt("hd_browser_table_v3")
+            .auto_shrink([false, false])
+            .striped(true)
+            .resizable(true)
+            .drag_to_scroll(false)
+            .sense(egui::Sense::click_and_drag())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(
+                Column::initial(scaled(34.0, font_scale))
+                    .at_least(28.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Tipo / ✔
+            .column(
+                Column::remainder()
+                    .at_least(150.0)
+                    .clip(true)
+                    .resizable(false),
+            ) // Nome / Título
+            .column(
+                Column::initial(scaled(145.0, font_scale))
+                    .at_least(75.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Artista / Formato
+            .column(
+                Column::initial(scaled(62.0, font_scale))
+                    .at_least(48.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // BPM
+            .column(
+                Column::initial(scaled(80.0, font_scale))
+                    .at_least(56.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Tempo / Tam.
                 .header(header_h, |mut header| {
                     let hdr_sz = scaled(13.0, font_scale);
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("✔").size(hdr_sz).strong().color(TEXT_MUTED));
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new("Nome / Título")
                                     .size(hdr_sz)
@@ -1454,7 +1444,7 @@ fn draw_hd_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new("Artista / Formato")
                                     .size(hdr_sz)
@@ -1464,12 +1454,12 @@ fn draw_hd_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("BPM").size(hdr_sz).strong().color(TEXT_MUTED));
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new("Tempo / Tam.")
                                     .size(hdr_sz)
@@ -1490,7 +1480,7 @@ fn draw_hd_area(
                 if idx < filtered_dirs.len() {
                     let folder = filtered_dirs[idx];
                     row.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("📁").size(item_sz).color(DECK_A));
                         });
                     });
@@ -1529,12 +1519,12 @@ fn draw_hd_area(
                         ui.label(RichText::new("Pasta").size(meta_sz).color(TEXT_MUTED));
                     });
                     row.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("—").size(meta_sz).color(TEXT_MUTED));
                         });
                     });
                     row.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("—").size(meta_sz).color(TEXT_MUTED));
                         });
                     });
@@ -1572,7 +1562,7 @@ fn draw_hd_area(
                         .unwrap_or(&file.stem);
 
                     row.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             if played {
                                 ui.label(
                                     RichText::new("✔")
@@ -1706,7 +1696,7 @@ fn draw_hd_area(
                             .and_then(|t| t.bpm)
                             .map(|b| format!("{b:.1}"))
                             .unwrap_or_else(|| "—".to_string());
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new(bpm_txt)
                                     .monospace()
@@ -1723,7 +1713,7 @@ fn draw_hd_area(
                             .filter(|t| t.duration_secs > 0.0)
                             .map(|t| format_time(t.duration_secs))
                             .unwrap_or_else(|| format_file_size(file.size_bytes));
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new(dur_or_sz)
                                     .monospace()
@@ -1915,25 +1905,6 @@ fn draw_library_area(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !playlists.is_empty() {
-                let target_name = playlists
-                    .iter()
-                    .find(|p| Some(p.id) == ui_state.target_playlist_id)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("Playlist");
-                egui::ComboBox::from_id_salt("target_pl_combo")
-                    .selected_text(format!("+PL: {target_name}"))
-                    .width(126.0)
-                    .show_ui(ui, |ui| {
-                        for pl in playlists {
-                            ui.selectable_value(
-                                &mut ui_state.target_playlist_id,
-                                Some(pl.id),
-                                &pl.name,
-                            );
-                        }
-                    });
-            }
             ui.label(
                 RichText::new(format!("{} faixas", tracks.len()))
                     .size(scaled(13.0, font_scale))
@@ -1947,63 +1918,61 @@ fn draw_library_area(
     let header_h = scaled(28.0, font_scale);
     let row_h = scaled(30.0, font_scale);
 
-    egui::ScrollArea::horizontal()
-        .id_salt("library_tracks_hscroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            TableBuilder::new(ui)
-                .id_salt("library_tracks_table_v2")
-                .auto_shrink([false, false])
-                .striped(true)
-                .resizable(true)
-                .drag_to_scroll(false)
-                .sense(egui::Sense::click_and_drag())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(
-                    Column::initial(scaled(38.0, font_scale))
-                        .at_least(28.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Played ✔
-                .column(
-                    Column::remainder()
-                        .at_least(140.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Title
-                .column(
-                    Column::initial(scaled(220.0, font_scale))
-                        .at_least(80.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Artist
-                .column(
-                    Column::initial(scaled(74.0, font_scale))
-                        .at_least(52.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // BPM
-                .column(
-                    Column::initial(scaled(78.0, font_scale))
-                        .at_least(56.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Duration
-                .column(
-                    Column::initial(scaled(54.0, font_scale))
-                        .at_least(40.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Play count
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        TableBuilder::new(ui)
+            .id_salt("library_tracks_table_v3")
+            .auto_shrink([false, false])
+            .striped(true)
+            .resizable(true)
+            .drag_to_scroll(false)
+            .sense(egui::Sense::click_and_drag())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(
+                Column::initial(scaled(34.0, font_scale))
+                    .at_least(28.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Played ✔
+            .column(
+                Column::remainder()
+                    .at_least(150.0)
+                    .clip(true)
+                    .resizable(false),
+            ) // Title
+            .column(
+                Column::initial(scaled(145.0, font_scale))
+                    .at_least(75.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Artist
+            .column(
+                Column::initial(scaled(62.0, font_scale))
+                    .at_least(48.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // BPM
+            .column(
+                Column::initial(scaled(68.0, font_scale))
+                    .at_least(52.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Duration
+            .column(
+                Column::initial(scaled(46.0, font_scale))
+                    .at_least(38.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Play count
                 .header(header_h, |mut header| {
                     let hdr_sz = scaled(13.0, font_scale);
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("✔").size(hdr_sz).strong().color(TEXT_MUTED));
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             if sort_header_btn(ui, "Título", SortColumn::Title, filter, font_scale)
                             {
                                 actions.push(BrowserAction::SearchChanged);
@@ -2011,7 +1980,7 @@ fn draw_library_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             if sort_header_btn(
                                 ui,
                                 "Artista",
@@ -2024,14 +1993,14 @@ fn draw_library_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             if sort_header_btn(ui, "BPM", SortColumn::Bpm, filter, font_scale) {
                                 actions.push(BrowserAction::SearchChanged);
                             }
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             if sort_header_btn(
                                 ui,
                                 "Duração",
@@ -2044,7 +2013,7 @@ fn draw_library_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             if sort_header_btn(
                                 ui,
                                 "Toc.",
@@ -2084,7 +2053,7 @@ fn draw_library_area(
                     } else {
                         ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(RichText::new(badge).size(item_sz).strong().color(col))
                             .on_hover_text(tip);
                     });
@@ -2193,7 +2162,7 @@ fn draw_library_area(
                         .bpm
                         .map(|b| format!("{b:.1}"))
                         .unwrap_or_else(|| "...".to_string());
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(
                             RichText::new(bpm_txt)
                                 .monospace()
@@ -2204,7 +2173,7 @@ fn draw_library_area(
                 });
 
                 row.col(|ui| {
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(
                             RichText::new(format_time(track.duration_secs))
                                 .monospace()
@@ -2215,7 +2184,7 @@ fn draw_library_area(
                 });
 
                 row.col(|ui| {
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(
                             RichText::new(format!("{}", track.play_count))
                                 .monospace()
@@ -2403,6 +2372,13 @@ fn draw_playlist_area(
                 } else {
                     Color32::from_rgb(76, 46, 98)
                 };
+                let auto_fg = if entries.is_empty() {
+                    TEXT_MUTED
+                } else if is_this_automix {
+                    DARK_TEXT_ON_ACCENT
+                } else {
+                    Color32::WHITE
+                };
                 if ui
                     .add_enabled(
                         !entries.is_empty(),
@@ -2410,7 +2386,7 @@ fn draw_playlist_area(
                             RichText::new(auto_label)
                                 .size(scaled(13.0, font_scale))
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(auto_fg),
                         )
                         .fill(auto_fill),
                     )
@@ -2493,74 +2469,72 @@ fn draw_playlist_area(
     let header_h = scaled(28.0, font_scale);
     let row_h = scaled(30.0, font_scale);
 
-    egui::ScrollArea::horizontal()
-        .id_salt("playlist_items_hscroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            TableBuilder::new(ui)
-                .id_salt("playlist_items_table_v2")
-                .auto_shrink([false, false])
-                .striped(true)
-                .resizable(true)
-                .drag_to_scroll(false)
-                .sense(egui::Sense::click_and_drag())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(
-                    Column::initial(scaled(36.0, font_scale))
-                        .at_least(28.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // #
-                .column(
-                    Column::initial(scaled(38.0, font_scale))
-                        .at_least(28.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // ✔
-                .column(
-                    Column::remainder()
-                        .at_least(140.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Title
-                .column(
-                    Column::initial(scaled(210.0, font_scale))
-                        .at_least(80.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Artist
-                .column(
-                    Column::initial(scaled(72.0, font_scale))
-                        .at_least(52.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // BPM
-                .column(
-                    Column::initial(scaled(76.0, font_scale))
-                        .at_least(56.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Duration
-                .column(
-                    Column::initial(scaled(104.0, font_scale))
-                        .at_least(84.0)
-                        .clip(true)
-                        .resizable(true),
-                ) // Ordem
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        TableBuilder::new(ui)
+            .id_salt("playlist_items_table_v3")
+            .auto_shrink([false, false])
+            .striped(true)
+            .resizable(true)
+            .drag_to_scroll(false)
+            .sense(egui::Sense::click_and_drag())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(
+                Column::initial(scaled(32.0, font_scale))
+                    .at_least(26.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // #
+            .column(
+                Column::initial(scaled(34.0, font_scale))
+                    .at_least(28.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // ✔
+            .column(
+                Column::remainder()
+                    .at_least(140.0)
+                    .clip(true)
+                    .resizable(false),
+            ) // Title
+            .column(
+                Column::initial(scaled(130.0, font_scale))
+                    .at_least(70.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Artist
+            .column(
+                Column::initial(scaled(62.0, font_scale))
+                    .at_least(48.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // BPM
+            .column(
+                Column::initial(scaled(66.0, font_scale))
+                    .at_least(52.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Duration
+            .column(
+                Column::initial(scaled(112.0, font_scale))
+                    .at_least(96.0)
+                    .clip(true)
+                    .resizable(true),
+            ) // Ordem
                 .header(header_h, |mut header| {
                     let hdr_sz = scaled(13.0, font_scale);
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("#").size(hdr_sz).strong().color(TEXT_MUTED));
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("✔").size(hdr_sz).strong().color(TEXT_MUTED));
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new("Título")
                                     .size(hdr_sz)
@@ -2570,7 +2544,7 @@ fn draw_playlist_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new("Artista")
                                     .size(hdr_sz)
@@ -2580,12 +2554,12 @@ fn draw_playlist_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(RichText::new("BPM").size(hdr_sz).strong().color(TEXT_MUTED));
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new("Duração")
                                     .size(hdr_sz)
@@ -2595,7 +2569,7 @@ fn draw_playlist_area(
                         });
                     });
                     header.col(|ui| {
-                        ui.centered_and_justified(|ui| {
+                        center_cell(ui, |ui| {
                             ui.label(
                                 RichText::new("Ordem")
                                     .size(hdr_sz)
@@ -2632,7 +2606,7 @@ fn draw_playlist_area(
                 let mut label_drag_started = false;
 
                 row.col(|ui| {
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(
                             RichText::new(format!("{}", idx + 1))
                                 .size(meta_sz)
@@ -2649,7 +2623,7 @@ fn draw_playlist_area(
                     } else {
                         ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
                     };
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(RichText::new(badge).size(item_sz).strong().color(col))
                             .on_hover_text(tip);
                     });
@@ -2761,7 +2735,7 @@ fn draw_playlist_area(
                         .bpm
                         .map(|b| format!("{b:.1}"))
                         .unwrap_or_else(|| "...".to_string());
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(
                             RichText::new(bpm_txt)
                                 .monospace()
@@ -2772,7 +2746,7 @@ fn draw_playlist_area(
                 });
 
                 row.col(|ui| {
-                    ui.centered_and_justified(|ui| {
+                    center_cell(ui, |ui| {
                         ui.label(
                             RichText::new(format_time(track.duration_secs))
                                 .monospace()
@@ -2783,13 +2757,26 @@ fn draw_playlist_area(
                 });
 
                 row.col(|ui| {
+                    let cell_rect = ui.max_rect();
+                    if ui.input(|i| {
+                        (i.pointer.primary_clicked()
+                            || i.pointer.button_double_clicked(PointerButton::Primary))
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| cell_rect.contains(p))
+                    }) {
+                        action_btn_clicked = true;
+                    }
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
                         if ui
                             .add_enabled(
                                 idx > 0,
                                 Button::new(RichText::new("⬆").size(meta_sz))
-                                    .min_size(Vec2::new(24.0, btn_h)),
+                                    .min_size(Vec2::new(scaled(24.0, font_scale), btn_h)),
                             )
+                            .on_hover_text("Subir na playlist")
                             .clicked()
                         {
                             action_btn_clicked = true;
@@ -2803,8 +2790,9 @@ fn draw_playlist_area(
                             .add_enabled(
                                 idx + 1 < len,
                                 Button::new(RichText::new("⬇").size(meta_sz))
-                                    .min_size(Vec2::new(24.0, btn_h)),
+                                    .min_size(Vec2::new(scaled(24.0, font_scale), btn_h)),
                             )
+                            .on_hover_text("Descer na playlist")
                             .clicked()
                         {
                             action_btn_clicked = true;
@@ -2817,10 +2805,13 @@ fn draw_playlist_area(
                         if ui
                             .add(
                                 Button::new(
-                                    RichText::new("✖").size(meta_sz).color(WARN_RED),
+                                    RichText::new("✖")
+                                        .size(meta_sz)
+                                        .color(crate::ui::theme::DECK_B_TEXT),
                                 )
-                                .min_size(Vec2::new(24.0, btn_h)),
+                                .min_size(Vec2::new(scaled(24.0, font_scale), btn_h)),
                             )
+                            .on_hover_text("Remover da playlist")
                             .clicked()
                         {
                             action_btn_clicked = true;

@@ -726,7 +726,9 @@ impl RustDjApp {
         self.prefetch_in_flight = Some((prefetch_gen, path_str.clone(), Arc::clone(&cancel)));
         let tx = self.prefetch_tx.clone();
         let path_buf = path.to_path_buf();
-        std::thread::Builder::new()
+        let tx_err = self.prefetch_tx.clone();
+        let path_err = path_str.clone();
+        if std::thread::Builder::new()
             .name("rustdj-prefetch".to_string())
             .spawn(move || {
                 let audio = decode_audio_file_cancellable(
@@ -742,7 +744,14 @@ impl RustDjApp {
                     audio,
                 });
             })
-            .ok();
+            .is_err()
+        {
+            let _ = tx_err.send(PrefetchedAudioMsg {
+                prefetch_gen,
+                path: path_err,
+                audio: None,
+            });
+        }
     }
 
     fn spawn_deck_decode(&mut self, deck: DeckId, generation: u64, track: TrackRecord) {
@@ -761,7 +770,9 @@ impl RustDjApp {
             Some(track.waveform_peaks.clone())
         };
         let tx = self.load_tx.clone();
-        std::thread::Builder::new()
+        let tx_err = self.load_tx.clone();
+        let track_err = track.clone();
+        if let Err(e) = std::thread::Builder::new()
             .name(format!("rustdj-load-{}", deck.label()))
             .spawn(move || {
                 let res = decode_audio_file_cancellable(
@@ -778,7 +789,14 @@ impl RustDjApp {
                     audio: res,
                 });
             })
-            .ok();
+        {
+            let _ = tx_err.send(LoadedTrackMsg {
+                deck,
+                generation,
+                track: track_err,
+                audio: Err(format!("Falha ao iniciar decodificação: {e}")),
+            });
+        }
     }
 
     fn apply_lufs_gain_to_decks(&self) {
@@ -1183,6 +1201,20 @@ impl RustDjApp {
                 MiniMixUiAction::ChannelChanged(idx) => {
                     if let Some(ch) = self.config.minimix.channels.get(idx) {
                         self.audio.minimix.update_channel(idx, ch);
+                    }
+                }
+                MiniMixUiAction::SetAfbNotches(idx) => {
+                    if let Some(ch) = self.config.minimix.channels.get(idx) {
+                        self.audio.minimix.set_afb_notches(idx, &ch.afb_notches);
+                        self.minimix_ui.afb_pending_cmd_until[idx] =
+                            Some(Instant::now() + Duration::from_millis(250));
+                    }
+                }
+                MiniMixUiAction::ClearAfbNotches(idx) => {
+                    self.audio.minimix.clear_afb_notches(idx);
+                    if idx < self.minimix_ui.afb_pending_cmd_until.len() {
+                        self.minimix_ui.afb_pending_cmd_until[idx] =
+                            Some(Instant::now() + Duration::from_millis(250));
                     }
                 }
                 MiniMixUiAction::SyncAll => {
@@ -3028,14 +3060,23 @@ impl eframe::App for RustDjApp {
         if afb_rev != self.minimix_ui.last_afb_rev {
             self.minimix_ui.last_afb_rev = afb_rev;
             let snaps = self.audio.minimix.shared.read_afb_notches();
+            let now = Instant::now();
             let mut any_saved = false;
             for (i, ch) in self.config.minimix.channels.iter_mut().enumerate() {
-                if ch.afb_learn_enabled && i < snaps.len() {
-                    let next: Vec<_> = snaps[i].iter().flatten().copied().collect();
-                    if ch.afb_notches != next {
-                        ch.afb_notches = next;
-                        any_saved = true;
+                if i >= snaps.len() {
+                    continue;
+                }
+                let next: Vec<_> = snaps[i].iter().flatten().copied().collect();
+                if let Some(until) = self.minimix_ui.afb_pending_cmd_until[i] {
+                    if next == ch.afb_notches || now >= until {
+                        self.minimix_ui.afb_pending_cmd_until[i] = None;
+                    } else {
+                        continue;
                     }
+                }
+                if ch.afb_notches != next {
+                    ch.afb_notches = next;
+                    any_saved = true;
                 }
             }
             if any_saved {
@@ -3043,16 +3084,23 @@ impl eframe::App for RustDjApp {
             }
         }
 
-        // Top bar
+        // Top bar (responsive for 1280x720 / 1366x768)
         egui::TopBottomPanel::top("top_header")
             .frame(
                 Frame::new()
                     .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Vec2::new(10.0, 6.0)),
+                    .inner_margin(Vec2::new(8.0, 5.0)),
             )
             .show(ctx, |ui| {
-                let top_btn_h = scaled(26.0, font_scale);
+                let compact_bar = ui.available_width() < 1380.0;
+                ui.spacing_mut().item_spacing.x = if compact_bar { 4.0 } else { 6.0 };
+                ui.spacing_mut().button_padding = if compact_bar {
+                    Vec2::new(6.0, 3.0)
+                } else {
+                    Vec2::new(8.0, 4.0)
+                };
+                let top_btn_h = scaled(24.0, font_scale);
                 let mut master_vol = self.audio.mixer.master_vol();
                 let mut cue_vol = self.audio.mixer.cue_vol();
                 let (m_peak_l, m_peak_r) = eff_master_peaks;
@@ -3064,25 +3112,26 @@ impl eframe::App for RustDjApp {
                         DARK_TEXT_ON_ACCENT,
                         DECK_A,
                         None,
-                        scaled(12.5, font_scale),
+                        scaled(11.5, font_scale),
                     );
-                    ui.label(
-                        RichText::new("RustDJ")
-                            .size(scaled(17.0, font_scale))
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                            .size(scaled(11.0, font_scale))
-                            .color(TEXT_MUTED),
-                    );
+                    if !compact_bar {
+                        ui.label(
+                            RichText::new("RustDJ")
+                                .size(scaled(16.0, font_scale))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .size(scaled(10.5, font_scale))
+                                .color(TEXT_MUTED),
+                        );
+                    }
 
-                    // Top bar: EXATAMENTE 2 abas principais (MUDANÇAS.png)
-                    ui.add_space(2.0);
+                    // Top bar: EXATAMENTE 2 abas principais
                     for (tab, label, accent) in [
-                        (MainTab::DjDecks, "DJ DECKS", DECK_A),
-                        (MainTab::MiniMix, "MINI MIX FLOW 8", KEY_LOCK_GREEN),
+                        (MainTab::DjDecks, if compact_bar { "DECKS" } else { "DJ DECKS" }, DECK_A),
+                        (MainTab::MiniMix, if compact_bar { "FLOW 8" } else { "MINI MIX FLOW 8" }, KEY_LOCK_GREEN),
                     ] {
                         let active = self.active_main_tab == tab;
                         if ui
@@ -3106,19 +3155,20 @@ impl eframe::App for RustDjApp {
                         }
                     }
 
-                    // Master & Headphone Cue controls moved to top bar
+                    // Master & Headphone Cue controls
                     Frame::new()
                         .fill(BG_INPUT)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(7.0)
-                        .inner_margin(Vec2::new(6.0, 3.0))
+                        .inner_margin(Vec2::new(5.0, 2.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
                                 if ui
                                     .add(
                                         egui::Label::new(
-                                            RichText::new("MASTER")
-                                                .size(scaled(11.5, font_scale))
+                                            RichText::new(if compact_bar { "MST" } else { "MASTER" })
+                                                .size(scaled(11.0, font_scale))
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         )
@@ -3130,7 +3180,7 @@ impl eframe::App for RustDjApp {
                                     master_vol = 1.0;
                                     self.audio.mixer.set_master_vol(1.0);
                                 }
-                                ui.spacing_mut().slider_width = 64.0;
+                                ui.spacing_mut().slider_width = if compact_bar { 52.0 } else { 64.0 };
                                 let m_resp = ui
                                     .add(
                                         Slider::new(&mut master_vol, 0.0..=1.25)
@@ -3148,7 +3198,7 @@ impl eframe::App for RustDjApp {
                                                 "{:>3}%",
                                                 (master_vol * 100.0).round() as i32
                                             ))
-                                            .size(scaled(11.5, font_scale))
+                                            .size(scaled(11.0, font_scale))
                                             .monospace()
                                             .color(TEXT_MUTED),
                                         )
@@ -3164,8 +3214,8 @@ impl eframe::App for RustDjApp {
                                     ui,
                                     m_peak_l,
                                     m_peak_r,
-                                    40.0,
-                                    scaled(15.0, font_scale),
+                                    if compact_bar { 32.0 } else { 40.0 },
+                                    scaled(14.0, font_scale),
                                 );
 
                                 ui.separator();
@@ -3173,8 +3223,8 @@ impl eframe::App for RustDjApp {
                                 if ui
                                     .add(
                                         egui::Label::new(
-                                            RichText::new("🎧 FONE")
-                                                .size(scaled(11.5, font_scale))
+                                            RichText::new(if compact_bar { "🎧" } else { "🎧 FONE" })
+                                                .size(scaled(11.0, font_scale))
                                                 .strong()
                                                 .color(TEXT_MUTED),
                                         )
@@ -3186,7 +3236,7 @@ impl eframe::App for RustDjApp {
                                     cue_vol = 1.0;
                                     self.audio.mixer.set_cue_vol(1.0);
                                 }
-                                ui.spacing_mut().slider_width = 54.0;
+                                ui.spacing_mut().slider_width = if compact_bar { 46.0 } else { 54.0 };
                                 let c_resp = ui
                                     .add(
                                         Slider::new(&mut cue_vol, 0.0..=1.25)
@@ -3204,7 +3254,7 @@ impl eframe::App for RustDjApp {
                                                 "{:>3}%",
                                                 (cue_vol * 100.0).round() as i32
                                             ))
-                                            .size(scaled(11.5, font_scale))
+                                            .size(scaled(11.0, font_scale))
                                             .monospace()
                                             .color(TEXT_MUTED),
                                         )
@@ -3221,11 +3271,16 @@ impl eframe::App for RustDjApp {
 
                     // Auto-LUFS Normalize quick toggle (-14 LUFS default)
                     let auto_lufs = self.config.auto_lufs_normalize;
+                    let lufs_lbl = if compact_bar {
+                        format!("{:.0} LUFS", self.config.lufs_target)
+                    } else {
+                        format!("Auto {:.0} LUFS", self.config.lufs_target)
+                    };
                     if ui
                         .add(
                             Button::new(
-                                RichText::new(format!("Auto {:.0} LUFS", self.config.lufs_target))
-                                    .size(scaled(11.0, font_scale))
+                                RichText::new(lufs_lbl)
+                                    .size(scaled(10.5, font_scale))
                                     .strong()
                                     .color(if auto_lufs {
                                         DARK_TEXT_ON_ACCENT
@@ -3257,7 +3312,7 @@ impl eframe::App for RustDjApp {
                             AUTOMIX_PURPLE,
                             Color32::from_rgba_unmultiplied(185, 104, 255, 38),
                             Some(AUTOMIX_PURPLE),
-                            scaled(12.0, font_scale),
+                            scaled(11.0, font_scale),
                         );
                     }
 
@@ -3283,11 +3338,12 @@ impl eframe::App for RustDjApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
                                 ui.label(
                                     RichText::new(if mic_live {
-                                        format!("● MIC {}", pm_idx + 1)
+                                        format!("● M{}", pm_idx + 1)
                                     } else {
-                                        format!("○ MIC {}", pm_idx + 1)
+                                        format!("○ M{}", pm_idx + 1)
                                     })
                                     .size(scaled(10.0, font_scale))
                                     .strong()
@@ -3297,7 +3353,7 @@ impl eframe::App for RustDjApp {
                                         TEXT_MUTED
                                     }),
                                 )
-                                .on_hover_text("Canal principal do Mini Mix FLOW 8");
+                                .on_hover_text(format!("Canal principal MIC {} do Mini Mix FLOW 8", pm_idx + 1));
                                 if ui
                                     .add(
                                         Button::new(
@@ -3332,7 +3388,7 @@ impl eframe::App for RustDjApp {
                                                 .size(scaled(10.0, font_scale))
                                                 .strong()
                                                 .color(if duck_on {
-                                                    Color32::WHITE
+                                                    DARK_TEXT_ON_ACCENT
                                                 } else {
                                                     AUTOMIX_PURPLE
                                                 }),
@@ -3359,12 +3415,12 @@ impl eframe::App for RustDjApp {
                                 if ui
                                     .add(
                                         Button::new(
-                                            RichText::new("PANIC FX")
+                                            RichText::new(if compact_bar { "PANIC" } else { "PANIC FX" })
                                                 .size(scaled(9.8, font_scale))
                                                 .strong()
                                                 .color(Color32::WHITE),
                                         )
-                                        .fill(WARN_RED)
+                                        .fill(crate::ui::theme::WARN_RED_BTN)
                                         .min_size(Vec2::new(0.0, top_btn_h - 4.0)),
                                     )
                                     .on_hover_text(format!(
@@ -3383,7 +3439,9 @@ impl eframe::App for RustDjApp {
                         });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let fs_label = if self.is_fullscreen {
+                        let fs_label = if compact_bar {
+                            if self.is_fullscreen { "⛶" } else { "⛶" }
+                        } else if self.is_fullscreen {
                             "Sair Tela Cheia"
                         } else {
                             "Tela Cheia"
@@ -3407,7 +3465,7 @@ impl eframe::App for RustDjApp {
                                         .color(fs_col),
                                 )
                                 .fill(fs_fill)
-                                .min_size(Vec2::new(0.0, top_btn_h)),
+                                .min_size(Vec2::new(top_btn_h + 2.0, top_btn_h)),
                             )
                             .on_hover_text(format!(
                                 "Alternar Tela Cheia (atalho: {})",
@@ -3422,10 +3480,10 @@ impl eframe::App for RustDjApp {
                             .add(
                                 Button::new(
                                     RichText::new("⚙")
-                                        .size(scaled(15.0, font_scale))
+                                        .size(scaled(14.5, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(top_btn_h + 6.0, top_btn_h)),
+                                .min_size(Vec2::new(top_btn_h + 4.0, top_btn_h)),
                             )
                             .on_hover_text(format!(
                                 "Configurações — Áudio, Atalhos, Geral e Biblioteca (atalho: {})",
@@ -3436,7 +3494,7 @@ impl eframe::App for RustDjApp {
                             self.audio_modal.open_with(&self.config.audio);
                         }
 
-                        // Compact audio driver status pill so Tela Cheia & ⚙ never clip at 108–120% scale
+                        // Compact audio driver status pill
                         let st = &self.audio.status;
                         let (pill_col, pill_txt, pill_tip) = if st.active {
                             let host = if st.is_asio { "ASIO" } else { st.host_name.as_str() };
@@ -3469,7 +3527,7 @@ impl eframe::App for RustDjApp {
                         } else {
                             (
                                 WARN_RED,
-                                "Áudio Offline".to_string(),
+                                "Offline".to_string(),
                                 "Dispositivo de áudio offline — clique para configurar".to_string(),
                             )
                         };
@@ -3477,7 +3535,7 @@ impl eframe::App for RustDjApp {
                             .add(
                                 Button::new(
                                     RichText::new(pill_txt)
-                                        .size(scaled(11.5, font_scale))
+                                        .size(scaled(11.0, font_scale))
                                         .color(pill_col),
                                 )
                                 .fill(BG_ELEVATED)
@@ -3497,10 +3555,10 @@ impl eframe::App for RustDjApp {
                                 font_scale < 1.34,
                                 Button::new(
                                     RichText::new("A+")
-                                        .size(scaled(12.0, font_scale))
+                                        .size(scaled(11.0, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(28.0, top_btn_h)),
+                                .min_size(Vec2::new(24.0, top_btn_h)),
                             )
                             .on_hover_text("Aumentar tamanho das letras")
                             .clicked()
@@ -3513,12 +3571,12 @@ impl eframe::App for RustDjApp {
                             .add(
                                 Button::new(
                                     RichText::new(pct_label)
-                                        .size(scaled(11.5, font_scale))
+                                        .size(scaled(10.5, font_scale))
                                         .monospace()
                                         .color(TEXT_MUTED),
                                 )
                                 .fill(BG_ELEVATED)
-                                .min_size(Vec2::new(38.0, top_btn_h)),
+                                .min_size(Vec2::new(34.0, top_btn_h)),
                             )
                             .on_hover_text("Clique para voltar ao tamanho padrão (100%)")
                             .clicked()
@@ -3531,10 +3589,10 @@ impl eframe::App for RustDjApp {
                                 font_scale > 0.86,
                                 Button::new(
                                     RichText::new("A-")
-                                        .size(scaled(12.0, font_scale))
+                                        .size(scaled(11.0, font_scale))
                                         .strong(),
                                 )
-                                .min_size(Vec2::new(28.0, top_btn_h)),
+                                .min_size(Vec2::new(24.0, top_btn_h)),
                             )
                             .on_hover_text("Diminuir tamanho das letras")
                             .clicked()
@@ -3547,31 +3605,59 @@ impl eframe::App for RustDjApp {
                             apply_studio_theme(ctx, self.config.ui_font_scale);
                             let _ = self.config.save();
                         }
-
-                        // Status banner occupies only the remaining middle space and truncates cleanly
-                        if let Some((msg, is_err, _)) = &self.status_banner
-                            && ui.available_width() > 60.0
-                        {
-                            let col = if *is_err { WARN_RED } else { KEY_LOCK_GREEN };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(msg)
-                                        .size(scaled(12.0, font_scale))
-                                        .strong()
-                                        .color(col),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(msg);
-                        }
                     });
                 });
             });
 
+        // Dedicated slim bottom status bar so error/info messages never hide behind top bar controls
+        if let Some((msg, is_err, _)) = self.status_banner.clone() {
+            egui::TopBottomPanel::bottom("status_banner_bar")
+                .frame(
+                    Frame::new()
+                        .fill(if is_err {
+                            Color32::from_rgb(56, 20, 20)
+                        } else {
+                            Color32::from_rgb(16, 44, 28)
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_err { WARN_RED } else { KEY_LOCK_GREEN },
+                        ))
+                        .inner_margin(Vec2::new(10.0, 4.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let col = if is_err {
+                            crate::ui::theme::DECK_B_TEXT
+                        } else {
+                            KEY_LOCK_GREEN
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&msg)
+                                    .size(scaled(12.0, font_scale))
+                                    .strong()
+                                    .color(col),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&msg);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(Button::new(RichText::new("✖").size(10.5)).frame(false))
+                                .clicked()
+                            {
+                                self.status_banner = None;
+                            }
+                        });
+                    });
+                });
+        }
+
         let modal_open = self.audio_modal.open
             || self.pending_deck_confirm.is_some()
             || self.sampler_ui.editor_pad_idx.is_some();
-        let allow_drop = !modal_open;
+        let allow_drop = !modal_open && self.active_main_tab == MainTab::DjDecks;
         let mut drag_hover_target = DragHoverTarget::None;
         let mut playlist_drop_rects: Vec<(i64, egui::Rect)> = Vec::new();
         let mut pad_drop_rects: Vec<(usize, egui::Rect)> = Vec::new();

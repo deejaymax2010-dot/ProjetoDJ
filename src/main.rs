@@ -16,8 +16,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustDJ — Studio Dark • Key Lock • ASIO • HD")
-            .with_inner_size([1320.0, 800.0])
-            .with_min_inner_size([1024.0, 660.0]),
+            .with_inner_size([1240.0, 680.0])
+            .with_min_inner_size([1024.0, 640.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

@@ -555,6 +555,11 @@ pub enum MiniMixCommand {
         cfg: Box<MiniMixChannelConfig>,
     },
     SyncAll(Vec<MiniMixChannelConfig>),
+    SetAfbNotches {
+        idx: usize,
+        notches: Vec<FeedbackNotch>,
+    },
+    ClearAfbNotches(usize),
     PanicFx,
 }
 
@@ -600,13 +605,16 @@ impl MiniMixShared {
         &self,
         ch: usize,
         snapshot: [Option<FeedbackNotch>; MAX_AFB_NOTCHES],
-    ) {
+    ) -> bool {
         if ch >= MINIMIX_STRIPS {
-            return;
+            return false;
         }
         if let Ok(mut guard) = self.afb_notches.try_lock() {
             guard[ch] = snapshot;
             self.afb_rev.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
         }
     }
 
@@ -661,8 +669,8 @@ struct StripDsp {
 }
 
 impl StripDsp {
-    fn new(cfg: MiniMixChannelConfig, sample_rate: u32) -> Self {
-        let mut afb = FeedbackSuppressor::new(sample_rate);
+    fn new(cfg: MiniMixChannelConfig, sample_rate: u32, ch_idx: usize) -> Self {
+        let mut afb = FeedbackSuppressor::new_with_offset(sample_rate, ch_idx * 512);
         afb.sync_notches(&cfg.afb_notches);
         Self {
             cfg,
@@ -699,6 +707,7 @@ impl StripDsp {
         self.cfg.delay_echo_hold = false;
         self.cfg.reverb_enabled = false;
         self.cfg.delay_enabled = false;
+        self.cfg.afb_learn_enabled = false;
     }
 }
 
@@ -723,10 +732,10 @@ impl MiniMixSlot {
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| MiniMixChannelConfig::new_default(i));
-            StripDsp::new(c, sample_rate)
+            StripDsp::new(c, sample_rate, i)
         });
         for (i, s) in strips.iter().enumerate() {
-            shared.try_publish_afb_notches(i, s.afb.notches_snapshot());
+            let _ = shared.try_publish_afb_notches(i, s.afb.notches_snapshot());
         }
         Self {
             shared,
@@ -742,23 +751,50 @@ impl MiniMixSlot {
             match cmd {
                 MiniMixCommand::UpdateChannel { idx, cfg } => {
                     if idx < MINIMIX_STRIPS {
-                        self.strips[idx].afb.sync_notches(&cfg.afb_notches);
-                        self.strips[idx].cfg = *cfg;
-                        self.shared.try_publish_afb_notches(
-                            idx,
-                            self.strips[idx].afb.notches_snapshot(),
-                        );
+                        let s = &mut self.strips[idx];
+                        // Clear reverb/delay tails when engaging FX bypass so un-bypassing stays clean
+                        if !s.cfg.fx_bypass && cfg.fx_bypass {
+                            s.reverb.clear();
+                            s.delay.clear();
+                        }
+                        // Preserve live audio-thread AFB notches; UI mutates them via explicit commands
+                        let live_notches = std::mem::take(&mut s.cfg.afb_notches);
+                        s.cfg = *cfg;
+                        s.cfg.afb_notches = live_notches;
                         self.shared.panic_active.store(false, Ordering::Relaxed);
+                    }
+                }
+                MiniMixCommand::SetAfbNotches { idx, notches } => {
+                    if idx < MINIMIX_STRIPS {
+                        let s = &mut self.strips[idx];
+                        s.afb.sync_notches(&notches);
+                        s.cfg.afb_notches = s.afb.notches_snapshot().iter().flatten().copied().collect();
+                        let _ = self
+                            .shared
+                            .try_publish_afb_notches(idx, s.afb.notches_snapshot());
+                        s.afb.clear_dirty();
+                    }
+                }
+                MiniMixCommand::ClearAfbNotches(idx) => {
+                    if idx < MINIMIX_STRIPS {
+                        let s = &mut self.strips[idx];
+                        s.afb.sync_notches(&[]);
+                        s.cfg.afb_notches.clear();
+                        let _ = self
+                            .shared
+                            .try_publish_afb_notches(idx, s.afb.notches_snapshot());
+                        s.afb.clear_dirty();
                     }
                 }
                 MiniMixCommand::SyncAll(list) => {
                     for (i, c) in list.into_iter().take(MINIMIX_STRIPS).enumerate() {
                         self.strips[i].afb.sync_notches(&c.afb_notches);
                         self.strips[i].cfg = c;
-                        self.shared.try_publish_afb_notches(
+                        let _ = self.shared.try_publish_afb_notches(
                             i,
                             self.strips[i].afb.notches_snapshot(),
                         );
+                        self.strips[i].afb.clear_dirty();
                     }
                     self.shared.panic_active.store(false, Ordering::Relaxed);
                 }
@@ -867,9 +903,12 @@ impl MiniMixSlot {
                 );
                 proc_l = al;
                 proc_r = ar;
-                if s.afb.take_dirty() {
-                    self.shared
-                        .try_publish_afb_notches(i, s.afb.notches_snapshot());
+                if s.afb.is_dirty()
+                    && self
+                        .shared
+                        .try_publish_afb_notches(i, s.afb.notches_snapshot())
+                {
+                    s.afb.clear_dirty();
                 }
 
                 // 2. EQ Paramétrico 4 Bandas + HPF
@@ -958,8 +997,13 @@ impl MiniMixSlot {
             let pan_r = ((1.0 + pan) * 0.5).sqrt();
 
             // Medição pré-mute para ajudar a regular ganho na passagem de som
-            let meter_l = (xl * fader).abs().min(1.5);
-            let meter_r = (xr * fader).abs().min(1.5);
+            // Em WetOnly, reflete o sinal seco da mesa caso reverb/delay estejam desligados
+            let (meter_src_l, meter_src_r) = match s.cfg.route_mode {
+                ChannelRouteMode::Insert => (xl, xr),
+                ChannelRouteMode::WetOnly => (xl.abs().max(proc_l.abs()), xr.abs().max(proc_r.abs())),
+            };
+            let meter_l = (meter_src_l.abs() * fader).min(1.5);
+            let meter_r = (meter_src_r.abs() * fader).min(1.5);
             s.peak_l = (s.peak_l * peak_decay).max(meter_l);
             s.peak_r = (s.peak_r * peak_decay).max(meter_r);
             if s.peak_l < 1e-6 {
@@ -1047,6 +1091,17 @@ impl MiniMixHandle {
             idx,
             cfg: Box::new(cfg.clone()),
         });
+    }
+
+    pub fn set_afb_notches(&self, idx: usize, notches: &[FeedbackNotch]) {
+        let _ = self.cmd_tx.send(MiniMixCommand::SetAfbNotches {
+            idx,
+            notches: notches.to_vec(),
+        });
+    }
+
+    pub fn clear_afb_notches(&self, idx: usize) {
+        let _ = self.cmd_tx.send(MiniMixCommand::ClearAfbNotches(idx));
     }
 
     pub fn sync_all(&self, cfg: &MiniMixConfig) {

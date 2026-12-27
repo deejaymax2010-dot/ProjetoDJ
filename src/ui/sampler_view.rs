@@ -8,8 +8,8 @@ use crate::config::{ShortcutAction, ShortcutsConfig};
 use crate::ui::browser_view::{DragHoverTarget, DragTrackRef, DraggedTracksPayload};
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT,
-    DECK_A, DECK_B, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER, WARN_RED,
-    scaled, slider_reset_on_double_click,
+    DECK_A, DECK_B_TEXT, KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER,
+    WARN_RED, WARN_RED_BTN, scaled, slider_reset_on_double_click,
 };
 use egui::{
     Align, Button, Color32, DragAndDrop, Frame, Layout, Pos2, Rect, RichText, Sense, Slider,
@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 
 pub const PAD_PALETTE: [Color32; 6] = [
     DECK_A,                             // 0: Ciano
-    DECK_B,                             // 1: Vermelho
+    DECK_B_TEXT,                        // 1: Vermelho (legível em fundo escuro)
     KEY_LOCK_GREEN,                     // 2: Verde
     WARN_AMBER,                         // 3: Âmbar
     AUTOMIX_PURPLE,                     // 4: Roxo
@@ -158,7 +158,7 @@ pub fn draw_sideview_sampler_panel(
                     .display_label();
 
                 let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(pad_w, pad_h), Sense::click_and_drag());
+                    ui.allocate_exact_size(Vec2::new(pad_w, pad_h), Sense::click());
                 pad_drop_rects.push((pad_idx, rect));
 
                 let over_pad = pointer_pos.is_some_and(|p| rect.contains(p));
@@ -286,6 +286,15 @@ pub fn draw_sideview_sampler_panel(
                     }
                 }
 
+                // Libera pad HOLD se o usuário trocou de banco ou soltou o mouse fora do botão
+                if let Some(held) = ui_state.held_mouse_pad
+                    && (held / PADS_PER_BANK != cfg.active_bank
+                        || !ui.ctx().input(|i| i.pointer.primary_down()))
+                {
+                    ui_state.held_mouse_pad = None;
+                    handle.release_pad(held);
+                }
+
                 // Interação de disparo (suporta HOLD no mouse!)
                 if loaded {
                     if pad_mode == PadTriggerMode::Hold {
@@ -389,7 +398,11 @@ pub fn draw_sideview_sampler_panel(
                     RichText::new("DUCK")
                         .size(scaled(11.5, font_scale))
                         .strong()
-                        .color(if duck_on { Color32::WHITE } else { AUTOMIX_PURPLE }),
+                        .color(if duck_on {
+                            DARK_TEXT_ON_ACCENT
+                        } else {
+                            AUTOMIX_PURPLE
+                        }),
                 )
                 .fill(if duck_on {
                     AUTOMIX_PURPLE
@@ -415,7 +428,7 @@ pub fn draw_sideview_sampler_panel(
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(WARN_RED)
+                .fill(WARN_RED_BTN)
                 .min_size(Vec2::new(half_w, scaled(26.0, font_scale))),
             )
             .on_hover_text("Para todos os samples com fade suave anti-clique (atalho: F9)")
@@ -577,7 +590,19 @@ pub fn draw_pad_editor_modal(
                     handle.press_pad(pad_idx);
                 }
                 if ui.button("⏹ Parar").clicked() {
-                    handle.stop_all();
+                    handle.stop_pad(pad_idx);
+                }
+                if let Some(audio) = &wf_audio {
+                    let dur = audio.duration_secs();
+                    let trim_dur = dur * (pad.trim_end - pad.trim_start).max(0.0) as f64;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{trim_dur:.2}s / {dur:.2}s"))
+                                .monospace()
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
                 }
             });
 

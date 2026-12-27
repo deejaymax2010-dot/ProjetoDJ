@@ -117,6 +117,15 @@ pub struct AnalysisWorker {
     batch_paused: Arc<AtomicBool>,
 }
 
+fn sub_pending(counter: &AtomicUsize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(n))
+    });
+}
+
 impl AnalysisWorker {
     pub fn start(db_path: PathBuf) -> Self {
         let (result_tx, result_rx) = unbounded::<AnalysisResult>();
@@ -183,11 +192,7 @@ impl AnalysisWorker {
                             && job.predecoded.is_none()
                             && is_supported_video_ext(Path::new(&job.path))
                         {
-                            let _ = pending_bg.fetch_update(
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                                |v| Some(v.saturating_sub(1)),
-                            );
+                            sub_pending(&pending_bg, 1);
                             continue;
                         }
 
@@ -197,7 +202,7 @@ impl AnalysisWorker {
                                 .map(|mut s| s.insert(job.track_id))
                                 .unwrap_or(true);
                             if !newly_inserted {
-                                pending_bg.fetch_sub(1, Ordering::Relaxed);
+                                sub_pending(&pending_bg, 1);
                                 continue;
                             }
                             if let Ok(Some(existing)) = db.get_track(job.track_id)
@@ -205,7 +210,7 @@ impl AnalysisWorker {
                                 && !existing.waveform_peaks.is_empty()
                                 && existing.lufs_integrated.is_some()
                             {
-                                pending_bg.fetch_sub(1, Ordering::Relaxed);
+                                sub_pending(&pending_bg, 1);
                                 continue;
                             }
                         }
@@ -283,11 +288,7 @@ impl AnalysisWorker {
                             }
                         }
 
-                        let _ = pending_bg.fetch_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |v| Some(v.saturating_sub(1)),
-                        );
+                        sub_pending(&pending_bg, 1);
                     }
                 })
                 .expect("Falha ao iniciar thread de análise BPM");
@@ -364,7 +365,7 @@ impl AnalysisWorker {
                 && let Some(pos) = state.normal.iter().position(|j| j.track_id == track_id)
             {
                 state.normal.remove(pos);
-                self.pending.fetch_sub(1, Ordering::Relaxed);
+                sub_pending(&self.pending, 1);
             }
             state.urgent_ids.insert(track_id);
             state.urgent.push_back(AnalysisJob {
@@ -387,21 +388,13 @@ impl AnalysisWorker {
                 && let Some(pos) = state.normal.iter().position(|j| j.track_id == track_id)
             {
                 state.normal.remove(pos);
-                let _ = self
-                    .pending
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                        Some(v.saturating_sub(1))
-                    });
+                sub_pending(&self.pending, 1);
             }
             if state.urgent_ids.contains(&track_id)
                 && let Some(pos) = state.urgent.iter().position(|j| j.track_id == track_id)
             {
                 state.urgent.remove(pos);
-                let _ = self
-                    .pending
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                        Some(v.saturating_sub(1))
-                    });
+                sub_pending(&self.pending, 1);
             }
             state.urgent_ids.insert(track_id);
             state.urgent.push_front(AnalysisJob {
@@ -423,13 +416,13 @@ impl AnalysisWorker {
                 && let Some(pos) = state.normal.iter().position(|j| j.track_id == track_id)
             {
                 state.normal.remove(pos);
-                self.pending.fetch_sub(1, Ordering::Relaxed);
+                sub_pending(&self.pending, 1);
             }
             if state.urgent_ids.contains(&track_id)
                 && let Some(pos) = state.urgent.iter().position(|j| j.track_id == track_id)
             {
                 state.urgent.remove(pos);
-                self.pending.fetch_sub(1, Ordering::Relaxed);
+                sub_pending(&self.pending, 1);
             }
             state.urgent_ids.insert(track_id);
             state.urgent.push_front(AnalysisJob {
@@ -482,11 +475,7 @@ impl AnalysisWorker {
             state.normal.clear();
             state.urgent_ids.clear();
             state.normal_ids.clear();
-            let _ = self
-                .pending
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(dropped))
-                });
+            sub_pending(&self.pending, dropped);
         }
         if let Ok(mut seen) = self.seen_this_run.lock() {
             seen.clear();

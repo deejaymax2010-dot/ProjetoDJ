@@ -14,9 +14,11 @@ pub const BORDER_STRONG: Color32 = Color32::from_rgb(76, 76, 84);
 
 pub const DECK_A: Color32 = Color32::from_rgb(31, 168, 224);
 pub const DECK_B: Color32 = Color32::from_rgb(224, 59, 59);
+pub const DECK_B_TEXT: Color32 = Color32::from_rgb(255, 118, 118);
 pub const KEY_LOCK_GREEN: Color32 = Color32::from_rgb(46, 204, 113);
 pub const AUTOMIX_PURPLE: Color32 = Color32::from_rgb(176, 102, 238);
 pub const WARN_RED: Color32 = Color32::from_rgb(235, 77, 75);
+pub const WARN_RED_BTN: Color32 = Color32::from_rgb(192, 46, 46);
 pub const WARN_AMBER: Color32 = Color32::from_rgb(255, 195, 48);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242);
@@ -72,8 +74,8 @@ pub fn apply_studio_theme(ctx: &egui::Context, font_scale: f32) {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.open.corner_radius = CornerRadius::same(7);
 
-    visuals.selection.bg_fill = Color32::from_rgba_premultiplied(0, 210, 255, 58);
-    visuals.selection.stroke = Stroke::new(1.2_f32, DECK_A);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(31, 168, 224, 58);
+    visuals.selection.stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
 
     ctx.all_styles_mut(|style| {
         style.visuals = visuals.clone();

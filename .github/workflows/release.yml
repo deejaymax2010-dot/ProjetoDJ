@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (ex.: v0.5.2)'
+        description: 'Release tag (ex.: v0.5.3)'
         required: true
-        default: 'v0.5.2'
+        default: 'v0.5.3'
         type: string
       title:
         description: 'Release title'
         required: true
-        default: 'RustDJ v0.5.2 (Windows x64 + ASIO)'
+        default: 'RustDJ v0.5.3 (Windows x64 + ASIO)'
         type: string
       run_id:
         description: 'ID da execucao bem-sucedida do workflow Build Windows'
@@ -71,10 +71,10 @@ jobs:
           3. *(Opcional)* Se preferir a versão portátil sem instalar, baixe **\`rustdj.exe\`** ou **\`rustdj-windows-x64-asio.zip\`**.
 
           ### Novidades e correções desta versão
-          - **Controle de músicas tocadas por evento**: ao fechar e abrir o app, músicas tocadas em eventos anteriores aparecem com **bolinha amarela (`●`)** (preservando `play_count`) e só ficam com **check verde (`✔`)** quando tocadas durante o evento atual — na Biblioteca, Pastas do HD, Playlists, Sideview e Decks (`● ANTERIOR` / `✔ TOCADA`)
-          - **Anti-Microfonia (EQ Corretivo Notch)**: FFT `4096` pontos cobrindo **`80 Hz – 12 kHz`** (grave, médio e agudo) com tabelas pré-calculadas, modo **Buscar** sob demanda na passagem de som, até 6 cortes `Q=24` separados do EQ principal e preservação ao trocar **Cenas do Show**
-          - **Mini Mix FLOW 8 & Sideview `EFEITOS`**: medidor ao vivo do Auto-Ducking, aviso de `FX BYPASS`, VU pré-efeito em `WET ONLY`, seletor `CH 1..4 / 5/6 / 7/8` e controles de **BPM Sync** nos Decks A/B e Mic FLOW 8
-          - **Visual, Contraste & Estabilidade**: cor de seleção corrigida, contraste WCAG AA, janela padrão `1240×680`, barra superior responsiva, tabelas redimensionáveis centralizadas, Sampler com `Sense::click` / `stop_pad` / liberação automática de `HOLD`, proteção da FLOW 8 desconectada na aba Áudio e LUFS exclusivo dos Decks A/B
+          - **Nova identidade visual & ícone oficial**: logo Studio Dark (`assets/rustdj.ico` multi-resolução `16–256 px` com fundo transparente) embutido no `rustdj.exe` via `build.rs`, na janela/barra de tarefas, dentro da barra superior do app, no instalador/atalhos da Área de Trabalho e no `README.md`
+          - **Controle de músicas tocadas por evento**: bolinha amarela (`●`) para faixas tocadas em eventos anteriores e check verde (`✔`) apenas para as tocadas durante o evento atual
+          - **Anti-Microfonia (EQ Corretivo Notch)**: FFT `4096` pontos cobrindo **`80 Hz – 12 kHz`** com tabelas pré-calculadas, modo **Buscar** sob demanda e preservação ao trocar **Cenas do Show**
+          - **Mini Mix FLOW 8, Sideview & Estabilidade**: medidor ao vivo do Auto-Ducking, **BPM Sync** nos Decks A/B e Mic FLOW 8, contraste WCAG AA, janela padrão `1240×680`, Sampler aprimorado e LUFS exclusivo dos Decks A/B
           EOF
 
           ASSETS=(dist/rustdj.exe dist/rustdj-windows-x64-asio.zip)

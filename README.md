@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/rustdj_256.png" width="112" height="112" alt="RustDJ Logo" />
+</p>
+
 # 🎧 RustDJ
 
 Software de DJ **nativo e ultraleve em Rust**, projetado para rodar com folga em notebooks com **Intel Core i3 e 8 GB de RAM**, reunindo os principais recursos essenciais de cabine sem interfaces pesadas em Electron e com vídeo opcional em janela flutuante leve via `mpv`.

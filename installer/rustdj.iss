@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.2"
+  #define MyAppVersion "0.5.3"
 #endif
 
 [Setup]
@@ -11,6 +11,8 @@ AppPublisher=RustDJ
 DefaultDirName={autopf}\RustDJ
 DefaultGroupName=RustDJ
 DisableProgramGroupPage=yes
+SetupIconFile=..\assets\rustdj.ico
+UninstallDisplayIcon={app}\rustdj.exe
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist_installer
@@ -38,8 +40,8 @@ Source: "..\dist_mpv\mpv.exe"; DestDir: "{app}\mpv"; Flags: ignoreversion skipif
 Source: "..\dist_mpv\*.dll"; DestDir: "{app}\mpv"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\RustDJ"; Filename: "{app}\rustdj.exe"
-Name: "{autodesktop}\RustDJ"; Filename: "{app}\rustdj.exe"; Tasks: desktopicon
+Name: "{autoprograms}\RustDJ"; Filename: "{app}\rustdj.exe"; IconFilename: "{app}\rustdj.exe"
+Name: "{autodesktop}\RustDJ"; Filename: "{app}\rustdj.exe"; IconFilename: "{app}\rustdj.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rustdj.exe"; Description: "Iniciar o RustDJ"; Flags: nowait postinstall skipifsilent

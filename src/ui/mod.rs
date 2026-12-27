@@ -260,6 +260,7 @@ pub struct RustDjApp {
     status_banner: Option<(String, bool, Instant)>,
     last_frame_at: Instant,
     is_fullscreen: bool,
+    logo_tex: egui::TextureHandle,
 }
 
 impl RustDjApp {
@@ -314,6 +315,16 @@ impl RustDjApp {
             pitch_range_pct: default_pitch,
             ..DeckUiState::default()
         };
+
+        let logo_img = egui::ColorImage::from_rgba_unmultiplied(
+            [64, 64],
+            include_bytes!("../../assets/rustdj_icon_64.rgba"),
+        );
+        let logo_tex = cc.egui_ctx.load_texture(
+            "rustdj_logo",
+            logo_img,
+            egui::TextureOptions::LINEAR,
+        );
 
         let mut app = Self {
             config,
@@ -370,6 +381,7 @@ impl RustDjApp {
             status_banner: None,
             last_frame_at: Instant::now(),
             is_fullscreen: start_fs,
+            logo_tex,
         };
 
         if app.audio.status.fallback_used {
@@ -3118,14 +3130,11 @@ impl eframe::App for RustDjApp {
                 let (m_peak_l, m_peak_r) = eff_master_peaks;
 
                 ui.horizontal_centered(|ui| {
-                    draw_pill(
-                        ui,
-                        "DJ",
-                        DARK_TEXT_ON_ACCENT,
-                        DECK_A,
-                        None,
-                        scaled(11.5, font_scale),
-                    );
+                    ui.add(
+                        egui::Image::new(&self.logo_tex)
+                            .fit_to_exact_size(Vec2::splat(top_btn_h + 2.0)),
+                    )
+                    .on_hover_text(concat!("RustDJ v", env!("CARGO_PKG_VERSION")));
                     if !compact_bar {
                         ui.label(
                             RichText::new("RustDJ")

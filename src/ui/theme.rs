@@ -115,7 +115,7 @@ pub fn draw_pill(
     bg: Color32,
     border: Option<Color32>,
     font_size: f32,
-) {
+) -> egui::Response {
     let mut frame = Frame::new()
         .fill(bg)
         .corner_radius(6.0)
@@ -123,9 +123,11 @@ pub fn draw_pill(
     if let Some(b_col) = border {
         frame = frame.stroke(Stroke::new(1.0_f32, b_col));
     }
-    frame.show(ui, |ui| {
-        ui.label(RichText::new(text).size(font_size).strong().color(fg));
-    });
+    frame
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(font_size).strong().color(fg));
+        })
+        .response
 }
 
 #[derive(Clone, Copy, Default)]

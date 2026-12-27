@@ -5,13 +5,14 @@
 //! barramento Master para impedir loopback/microfonia digital infinita.
 
 use crate::audio::fx::{
-    ChannelEq4Band, DelaySyncDiv, DjFilterFx, FlangerFx, NoiseGate, ReverbType, StereoDelay,
-    StereoReverb, TelephoneFx, TelephoneMode, VocalCompressor, db_to_lin,
+    ChannelEq4Band, DelaySyncDiv, DjFilterFx, FeedbackNotch, FeedbackSuppressor, FlangerFx,
+    MAX_AFB_NOTCHES, NoiseGate, ReverbType, StereoDelay, StereoReverb, TelephoneFx, TelephoneMode,
+    VocalCompressor, db_to_lin,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub const MAX_LIVE_IN_CHANNELS: usize = 10;
 pub const MINIMIX_STRIPS: usize = 8;
@@ -237,6 +238,19 @@ pub struct MiniMixChannelConfig {
     pub duck_thresh_db: f32,
     #[serde(default = "default_duck_rel")]
     pub duck_release_ms: f32,
+
+    #[serde(default = "default_true")]
+    pub afb_eq_enabled: bool,
+    #[serde(default)]
+    pub afb_learn_enabled: bool,
+    #[serde(default = "default_afb_sens")]
+    pub afb_sensitivity: u8,
+    #[serde(default)]
+    pub afb_notches: Vec<FeedbackNotch>,
+}
+
+fn default_afb_sens() -> u8 {
+    1
 }
 
 fn default_route_mode() -> ChannelRouteMode {
@@ -307,6 +321,10 @@ impl MiniMixChannelConfig {
             duck_atten_db: 8.0,
             duck_thresh_db: -30.0,
             duck_release_ms: 450.0,
+            afb_eq_enabled: true,
+            afb_learn_enabled: false,
+            afb_sensitivity: 1,
+            afb_notches: Vec::new(),
         }
     }
 
@@ -548,6 +566,8 @@ pub struct MiniMixShared {
     pub duck_gain_bits: AtomicU32,
     pub input_channels_seen: AtomicU8,
     pub panic_active: AtomicBool,
+    pub afb_rev: AtomicU64,
+    pub afb_notches: Mutex<[[Option<FeedbackNotch>; MAX_AFB_NOTCHES]; MINIMIX_STRIPS]>,
 }
 
 impl Default for MiniMixShared {
@@ -566,7 +586,35 @@ impl MiniMixShared {
             duck_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             input_channels_seen: AtomicU8::new(0),
             panic_active: AtomicBool::new(false),
+            afb_rev: AtomicU64::new(0),
+            afb_notches: Mutex::new([[None; MAX_AFB_NOTCHES]; MINIMIX_STRIPS]),
         }
+    }
+
+    #[inline]
+    pub fn afb_revision(&self) -> u64 {
+        self.afb_rev.load(Ordering::Acquire)
+    }
+
+    pub fn try_publish_afb_notches(
+        &self,
+        ch: usize,
+        snapshot: [Option<FeedbackNotch>; MAX_AFB_NOTCHES],
+    ) {
+        if ch >= MINIMIX_STRIPS {
+            return;
+        }
+        if let Ok(mut guard) = self.afb_notches.try_lock() {
+            guard[ch] = snapshot;
+            self.afb_rev.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn read_afb_notches(&self) -> [[Option<FeedbackNotch>; MAX_AFB_NOTCHES]; MINIMIX_STRIPS] {
+        self.afb_notches
+            .lock()
+            .map(|g| *g)
+            .unwrap_or([[None; MAX_AFB_NOTCHES]; MINIMIX_STRIPS])
     }
 
     #[inline]
@@ -602,6 +650,7 @@ impl MiniMixShared {
 struct StripDsp {
     cfg: MiniMixChannelConfig,
     gate: NoiseGate,
+    afb: FeedbackSuppressor,
     eq: ChannelEq4Band,
     phone: TelephoneFx,
     comp: VocalCompressor,
@@ -613,9 +662,12 @@ struct StripDsp {
 
 impl StripDsp {
     fn new(cfg: MiniMixChannelConfig, sample_rate: u32) -> Self {
+        let mut afb = FeedbackSuppressor::new(sample_rate);
+        afb.sync_notches(&cfg.afb_notches);
         Self {
             cfg,
             gate: NoiseGate::new(sample_rate),
+            afb,
             eq: ChannelEq4Band::new(sample_rate),
             phone: TelephoneFx::new(sample_rate),
             comp: VocalCompressor::new(sample_rate),
@@ -628,6 +680,7 @@ impl StripDsp {
 
     fn set_sample_rate(&mut self, sr: u32) {
         self.gate.set_sample_rate(sr);
+        self.afb.set_sample_rate(sr);
         self.eq.set_sample_rate(sr);
         self.phone.set_sample_rate(sr);
         self.comp.set_sample_rate(sr);
@@ -637,6 +690,7 @@ impl StripDsp {
 
     fn panic_clear(&mut self) {
         self.gate.reset();
+        self.afb.reset();
         self.eq.reset_state();
         self.phone.reset_state();
         self.comp.reset();
@@ -671,6 +725,9 @@ impl MiniMixSlot {
                 .unwrap_or_else(|| MiniMixChannelConfig::new_default(i));
             StripDsp::new(c, sample_rate)
         });
+        for (i, s) in strips.iter().enumerate() {
+            shared.try_publish_afb_notches(i, s.afb.notches_snapshot());
+        }
         Self {
             shared,
             cmd_rx,
@@ -685,13 +742,23 @@ impl MiniMixSlot {
             match cmd {
                 MiniMixCommand::UpdateChannel { idx, cfg } => {
                     if idx < MINIMIX_STRIPS {
+                        self.strips[idx].afb.sync_notches(&cfg.afb_notches);
                         self.strips[idx].cfg = *cfg;
+                        self.shared.try_publish_afb_notches(
+                            idx,
+                            self.strips[idx].afb.notches_snapshot(),
+                        );
                         self.shared.panic_active.store(false, Ordering::Relaxed);
                     }
                 }
                 MiniMixCommand::SyncAll(list) => {
                     for (i, c) in list.into_iter().take(MINIMIX_STRIPS).enumerate() {
+                        self.strips[i].afb.sync_notches(&c.afb_notches);
                         self.strips[i].cfg = c;
+                        self.shared.try_publish_afb_notches(
+                            i,
+                            self.strips[i].afb.notches_snapshot(),
+                        );
                     }
                     self.shared.panic_active.store(false, Ordering::Relaxed);
                 }
@@ -789,6 +856,21 @@ impl MiniMixSlot {
                     .process_frame(proc_l, proc_r, s.cfg.gate_enabled, s.cfg.gate_thresh_db);
                 proc_l = gl;
                 proc_r = gr;
+
+                // 1.5 Anti-Microfonia (EQ Corretivo Notch separado do EQ principal)
+                let (al, ar) = s.afb.process_frame(
+                    proc_l,
+                    proc_r,
+                    s.cfg.afb_eq_enabled,
+                    s.cfg.afb_learn_enabled,
+                    s.cfg.afb_sensitivity,
+                );
+                proc_l = al;
+                proc_r = ar;
+                if s.afb.take_dirty() {
+                    self.shared
+                        .try_publish_afb_notches(i, s.afb.notches_snapshot());
+                }
 
                 // 2. EQ Paramétrico 4 Bandas + HPF
                 s.eq.update(

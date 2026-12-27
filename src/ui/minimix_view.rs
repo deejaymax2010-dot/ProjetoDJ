@@ -3,7 +3,7 @@
 
 use crate::audio::AudioEngine;
 use crate::audio::fx::{
-    DelaySyncDiv, ReverbType, TelephoneMode, compute_eq_curve_db,
+    DelaySyncDiv, MAX_AFB_NOTCHES, ReverbType, TelephoneMode, compute_eq_curve_db,
 };
 use crate::audio::minimix::{
     ChannelPreset, ChannelRouteMode, DeckFxShared, MINIMIX_STRIPS, MiniMixChannelConfig,
@@ -34,6 +34,7 @@ pub struct MiniMixUiState {
     pub new_scene_name: String,
     pub side_target: SideEffectsTarget,
     pub side_mic_channel: usize,
+    pub last_afb_rev: u64,
 }
 
 impl Default for MiniMixUiState {
@@ -44,6 +45,7 @@ impl Default for MiniMixUiState {
             new_scene_name: String::new(),
             side_target: SideEffectsTarget::DeckA,
             side_mic_channel: 0,
+            last_afb_rev: 0,
         }
     }
 }
@@ -248,19 +250,20 @@ pub fn draw_minimix_tab(
 
                 // Escudo Anti-Loopback IN 9/10
                 let p910 = audio.minimix.shared.in_9_10_peak();
-                let lock_txt = if p910 > 0.05 {
-                    "🔒 IN 9/10 BLOQUEADO (sinal detectado)"
+                let lock_tip = if p910 > 0.05 {
+                    "Proteção anti-loopback ativa: retorno USB IN 9/10 bloqueado (sinal detectado)"
                 } else {
-                    "🔒 IN 9/10 BLOQUEADO"
+                    "Proteção anti-loopback ativa: retorno USB IN 9/10 sempre bloqueado"
                 };
                 draw_pill(
                     ui,
-                    lock_txt,
+                    "🔒 IN 9/10 BLOQUEADO",
                     WARN_RED,
                     Color32::from_rgba_unmultiplied(235, 77, 75, 28),
                     Some(WARN_RED),
                     scaled(10.5, font_scale),
-                );
+                )
+                .on_hover_text(lock_tip);
 
                 // Toggle layout FLOW 8 (4 Mono + 2 Stereo vs 8 Mono)
                 let lay_lbl = if grouped {
@@ -905,6 +908,196 @@ pub fn draw_minimix_tab(
                                                 .suffix(" dB"),
                                         );
                                         changed |= slider_reset_on_double_click(ui, &r_high, &mut ch.eq_high_db, 0.0);
+                                    });
+
+                                // Anti-Microfonia (EQ Corretivo Notch separado do EQ principal)
+                                Frame::new()
+                                    .fill(BG_INPUT)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if ch.afb_learn_enabled {
+                                            WARN_RED
+                                        } else if ch.afb_eq_enabled && !ch.afb_notches.is_empty() {
+                                            KEY_LOCK_GREEN
+                                        } else {
+                                            BORDER_SUBTLE
+                                        },
+                                    ))
+                                    .corner_radius(7.0)
+                                    .inner_margin(7.0)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let learn_lbl = if ch.afb_learn_enabled {
+                                                "🔍 BUSCANDO..."
+                                            } else {
+                                                "🔍 Buscar"
+                                            };
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new(learn_lbl)
+                                                            .size(scaled(11.0, font_scale))
+                                                            .strong()
+                                                            .color(if ch.afb_learn_enabled {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                WARN_AMBER
+                                                            }),
+                                                    )
+                                                    .fill(if ch.afb_learn_enabled {
+                                                        WARN_RED
+                                                    } else {
+                                                        BG_ELEVATED
+                                                    }),
+                                                )
+                                                .on_hover_text(
+                                                    "Liga o monitoramento para identificar e atenuar apitos de microfonia. Desligue depois para parar o monitoramento mantendo o EQ Corretivo salvo.",
+                                                )
+                                                .clicked()
+                                            {
+                                                ch.afb_learn_enabled = !ch.afb_learn_enabled;
+                                                if ch.afb_learn_enabled {
+                                                    ch.afb_eq_enabled = true;
+                                                }
+                                                changed = true;
+                                            }
+
+                                            let eq_col = if ch.afb_eq_enabled {
+                                                KEY_LOCK_GREEN
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            changed |= ui
+                                                .checkbox(
+                                                    &mut ch.afb_eq_enabled,
+                                                    RichText::new("🛡 EQ Corretivo")
+                                                        .size(scaled(11.0, font_scale))
+                                                        .strong()
+                                                        .color(eq_col),
+                                                )
+                                                .on_hover_text(
+                                                    "Ativa ou desativa os cortes anti-microfonia sem alterar o EQ principal",
+                                                )
+                                                .changed();
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !ch.afb_notches.is_empty(),
+                                                            Button::new(
+                                                                RichText::new("Limpar")
+                                                                    .size(scaled(10.5, font_scale)),
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ch.afb_notches.clear();
+                                                        changed = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Sensib.:")
+                                                    .size(scaled(10.5, font_scale))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            for (sv, sl) in
+                                                [(0u8, "Suave"), (1, "Normal"), (2, "Agressivo")]
+                                            {
+                                                let act = ch.afb_sensitivity == sv;
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(sl)
+                                                                .size(scaled(10.0, font_scale))
+                                                                .color(if act {
+                                                                    DARK_TEXT_ON_ACCENT
+                                                                } else {
+                                                                    TEXT_PRIMARY
+                                                                }),
+                                                        )
+                                                        .fill(if act {
+                                                            DECK_A
+                                                        } else {
+                                                            BG_ELEVATED
+                                                        }),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ch.afb_sensitivity = sv;
+                                                    changed = true;
+                                                }
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}/{} cortes",
+                                                            ch.afb_notches.len(),
+                                                            MAX_AFB_NOTCHES
+                                                        ))
+                                                        .size(scaled(10.5, font_scale))
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                },
+                                            );
+                                        });
+
+                                        if ch.afb_notches.is_empty() {
+                                            let msg = if ch.afb_learn_enabled {
+                                                "Ouvindo microfone... aguardando apito de microfonia"
+                                            } else {
+                                                "Sem cortes salvos. Clique em 🔍 Buscar na passagem de som."
+                                            };
+                                            ui.label(
+                                                RichText::new(msg)
+                                                    .size(scaled(10.5, font_scale))
+                                                    .color(if ch.afb_learn_enabled {
+                                                        WARN_AMBER
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            );
+                                        } else {
+                                            let mut remove_idx = None;
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (ni, n) in ch.afb_notches.iter().enumerate() {
+                                                    let freq_lbl = if n.freq_hz >= 1000.0 {
+                                                        format!("{:.2}k", n.freq_hz / 1000.0)
+                                                    } else {
+                                                        format!("{:.0}Hz", n.freq_hz)
+                                                    };
+                                                    let chip = format!(
+                                                        "{freq_lbl} ({:.0}dB) ✖",
+                                                        n.depth_db
+                                                    );
+                                                    if ui
+                                                        .add(
+                                                            Button::new(
+                                                                RichText::new(chip)
+                                                                    .size(scaled(10.0, font_scale))
+                                                                    .color(KEY_LOCK_GREEN),
+                                                            )
+                                                            .fill(BG_ELEVATED),
+                                                        )
+                                                        .on_hover_text("Clique para remover este corte")
+                                                        .clicked()
+                                                    {
+                                                        remove_idx = Some(ni);
+                                                    }
+                                                }
+                                            });
+                                            if let Some(ri) = remove_idx {
+                                                ch.afb_notches.remove(ri);
+                                                changed = true;
+                                            }
+                                        }
                                     });
 
                                 // Voz de Telefone / Rádio / Megafone

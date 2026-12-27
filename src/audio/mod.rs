@@ -370,7 +370,11 @@ impl CallbackState {
             let ml = soft_limit((decks_l + mm_l + sp_l) * master_vol);
             let mr = soft_limit((decks_r + mm_r + sp_r) * master_vol);
 
-            self.lufs_meter.process_frame(ml, mr);
+            // Medidor LUFS mede apenas as músicas (Decks A/B), sem incluir voz/instrumentos do Mini Mix
+            self.lufs_meter.process_frame(
+                soft_limit(decks_l * master_vol),
+                soft_limit(decks_r * master_vol),
+            );
 
             self.master_peak_l = (self.master_peak_l * peak_decay).max(ml.abs());
             self.master_peak_r = (self.master_peak_r * peak_decay).max(mr.abs());

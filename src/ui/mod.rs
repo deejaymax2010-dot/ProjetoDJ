@@ -3024,6 +3024,25 @@ impl eframe::App for RustDjApp {
             self.audio.set_live_bpm(bpm as f32);
         }
 
+        let afb_rev = self.audio.minimix.shared.afb_revision();
+        if afb_rev != self.minimix_ui.last_afb_rev {
+            self.minimix_ui.last_afb_rev = afb_rev;
+            let snaps = self.audio.minimix.shared.read_afb_notches();
+            let mut any_saved = false;
+            for (i, ch) in self.config.minimix.channels.iter_mut().enumerate() {
+                if ch.afb_learn_enabled && i < snaps.len() {
+                    let next: Vec<_> = snaps[i].iter().flatten().copied().collect();
+                    if ch.afb_notches != next {
+                        ch.afb_notches = next;
+                        any_saved = true;
+                    }
+                }
+            }
+            if any_saved {
+                let _ = self.config.save();
+            }
+        }
+
         // Top bar
         egui::TopBottomPanel::top("top_header")
             .frame(

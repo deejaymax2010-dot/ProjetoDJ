@@ -3,6 +3,7 @@
 //! Usa apenas `std` para permanecer ultraleve em notebooks Core i3 e permitir testes unitários
 //! diretos via `rustc --edition 2024 --test`.
 
+use serde::{Deserialize, Serialize};
 use std::f64::consts::{SQRT_2, TAU};
 
 #[inline]
@@ -1532,5 +1533,424 @@ mod tests {
             g = duck.process_trigger(false, 10.0, 200.0);
         }
         assert!(g > 0.95, "expected duck recovery near 1.0, got {g}");
+    }
+
+    #[test]
+    fn test_feedback_suppressor_detects_and_attenuates_sine_feedback() {
+        let sr = 48_000u32;
+        let mut afb = FeedbackSuppressor::new(sr);
+        let freq = 2_500.0_f32;
+        let amp = 0.30_f32;
+        let mut phase = 0.0_f32;
+        let dphase = 2.0 * std::f32::consts::PI * freq / sr as f32;
+
+        // Feed 2500 Hz sine with learn enabled (~0.5s = 24,000 samples)
+        for _ in 0..24_000 {
+            let s = amp * phase.sin();
+            phase = (phase + dphase) % (2.0 * std::f32::consts::PI);
+            let _ = afb.process_frame(s, s, true, true, 1);
+        }
+
+        let snap = afb.notches_snapshot();
+        let detected = snap
+            .iter()
+            .flatten()
+            .find(|n| (n.freq_hz - freq).abs() < 40.0);
+        assert!(
+            detected.is_some(),
+            "expected feedback notch near {freq} Hz, got {:?}",
+            snap
+        );
+        let notch = detected.unwrap();
+        assert!(
+            notch.depth_db <= -6.0,
+            "expected notch attenuation <= -6 dB, got {}",
+            notch.depth_db
+        );
+
+        let count_before_stop = snap.iter().flatten().count();
+
+        // Turn learn OFF and verify corrective EQ attenuates 2500 Hz without adding notches
+        let mut sum_sq_eq_on = 0.0_f64;
+        let mut sum_sq_eq_off = 0.0_f64;
+        let mut afb_bypass = FeedbackSuppressor::new(sr);
+        afb_bypass.sync_notches(&[]);
+        let n_eval = 4096usize;
+        for _ in 0..n_eval {
+            let s = amp * phase.sin();
+            phase = (phase + dphase) % (2.0 * std::f32::consts::PI);
+            let (out_on, _) = afb.process_frame(s, s, true, false, 1);
+            let (out_off, _) = afb_bypass.process_frame(s, s, false, false, 1);
+            sum_sq_eq_on += (out_on as f64) * (out_on as f64);
+            sum_sq_eq_off += (out_off as f64) * (out_off as f64);
+        }
+        let rms_on = (sum_sq_eq_on / n_eval as f64).sqrt();
+        let rms_off = (sum_sq_eq_off / n_eval as f64).sqrt();
+        let atten_db = 20.0 * (rms_on / rms_off.max(1e-12)).log10();
+        assert!(
+            atten_db <= -4.0,
+            "expected at least 4 dB attenuation with learn OFF, got {atten_db:.2} dB"
+        );
+        let count_after_stop = afb.notches_snapshot().iter().flatten().count();
+        assert_eq!(
+            count_before_stop, count_after_stop,
+            "notch count must stay frozen when learn_enabled is false"
+        );
+    }
+}
+
+pub const MAX_AFB_NOTCHES: usize = 6;
+const AFB_FFT_N: usize = 2048;
+
+/// Corte paramétrico individual do EQ Corretivo Anti-Microfonia.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FeedbackNotch {
+    pub freq_hz: f32,
+    pub depth_db: f32,
+    pub q: f32,
+}
+
+/// Supressor de microfonia (Anti-Microfonia) `no-alloc` com banco de até 6 filtros Notch
+/// separado do EQ principal do canal.
+///
+/// Quando `learn_enabled` está ligado, analisa blocos de áudio via FFT in-place e grava/aprofunda
+/// cortes nas frequências de apito. Quando `learn_enabled` é desligado, o monitoramento para
+/// (0% de CPU de FFT) e o EQ corretivo continua atuando normalmente.
+pub struct FeedbackSuppressor {
+    notches: [Option<FeedbackNotch>; MAX_AFB_NOTCHES],
+    filters_l: [BiquadEx; MAX_AFB_NOTCHES],
+    filters_r: [BiquadEx; MAX_AFB_NOTCHES],
+    sample_rate: u32,
+    dirty: bool,
+    buf: Vec<f32>,
+    buf_pos: usize,
+    fft_re: Vec<f32>,
+    fft_im: Vec<f32>,
+    window: Vec<f32>,
+    candidate_bin: usize,
+    candidate_streak: u8,
+    cooldown_blocks: u8,
+    was_learning: bool,
+}
+
+impl FeedbackSuppressor {
+    pub fn new(sample_rate: u32) -> Self {
+        let mut window = vec![0.0f32; AFB_FFT_N];
+        let denom = (AFB_FFT_N - 1) as f64;
+        for (i, w) in window.iter_mut().enumerate() {
+            *w = (0.5 * (1.0 - (TAU * i as f64 / denom).cos())) as f32;
+        }
+        Self {
+            notches: [None; MAX_AFB_NOTCHES],
+            filters_l: [BiquadEx::identity(); MAX_AFB_NOTCHES],
+            filters_r: [BiquadEx::identity(); MAX_AFB_NOTCHES],
+            sample_rate: sample_rate.max(8_000),
+            dirty: false,
+            buf: vec![0.0; AFB_FFT_N],
+            buf_pos: 0,
+            fft_re: vec![0.0; AFB_FFT_N],
+            fft_im: vec![0.0; AFB_FFT_N],
+            window,
+            candidate_bin: 0,
+            candidate_streak: 0,
+            cooldown_blocks: 0,
+            was_learning: false,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sr: u32) {
+        let sr = sr.max(8_000);
+        if sr == self.sample_rate {
+            return;
+        }
+        self.sample_rate = sr;
+        for i in 0..MAX_AFB_NOTCHES {
+            if let Some(n) = self.notches[i] {
+                self.filters_l[i].update_peaking(sr as f64, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+                self.filters_r[i].update_peaking(sr as f64, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for i in 0..MAX_AFB_NOTCHES {
+            self.filters_l[i].reset_state();
+            self.filters_r[i].reset_state();
+        }
+        self.buf.fill(0.0);
+        self.buf_pos = 0;
+        self.candidate_bin = 0;
+        self.candidate_streak = 0;
+        self.cooldown_blocks = 0;
+    }
+
+    pub fn sync_notches(&mut self, list: &[FeedbackNotch]) {
+        let sr = self.sample_rate as f64;
+        for i in 0..MAX_AFB_NOTCHES {
+            let next = list.get(i).map(|n| FeedbackNotch {
+                freq_hz: n.freq_hz.clamp(80.0, 16_000.0),
+                depth_db: n.depth_db.clamp(-24.0, -1.0),
+                q: n.q.clamp(8.0, 40.0),
+            });
+            if self.notches[i] != next {
+                let was_none = self.notches[i].is_none();
+                self.notches[i] = next;
+                if let Some(n) = next {
+                    self.filters_l[i].update_peaking(sr, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+                    self.filters_r[i].update_peaking(sr, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+                    if was_none {
+                        self.filters_l[i].reset_state();
+                        self.filters_r[i].reset_state();
+                    }
+                } else {
+                    self.filters_l[i] = BiquadEx::identity();
+                    self.filters_r[i] = BiquadEx::identity();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn notches_snapshot(&self) -> [Option<FeedbackNotch>; MAX_AFB_NOTCHES] {
+        self.notches
+    }
+
+    #[inline]
+    pub fn take_dirty(&mut self) -> bool {
+        let d = self.dirty;
+        self.dirty = false;
+        d
+    }
+
+    #[inline]
+    pub fn process_frame(
+        &mut self,
+        l: f32,
+        r: f32,
+        eq_enabled: bool,
+        learn_enabled: bool,
+        sensitivity: u8,
+    ) -> (f32, f32) {
+        let mut out_l = l;
+        let mut out_r = r;
+
+        if eq_enabled {
+            for i in 0..MAX_AFB_NOTCHES {
+                if self.notches[i].is_some() {
+                    out_l = self.filters_l[i].process(out_l);
+                    out_r = self.filters_r[i].process(out_r);
+                }
+            }
+        }
+
+        if !learn_enabled {
+            if self.was_learning {
+                self.buf_pos = 0;
+                self.candidate_streak = 0;
+                self.cooldown_blocks = 0;
+                self.was_learning = false;
+            }
+            return (out_l, out_r);
+        }
+
+        self.was_learning = true;
+        self.buf[self.buf_pos] = 0.5 * (out_l + out_r);
+        self.buf_pos += 1;
+        if self.buf_pos >= AFB_FFT_N {
+            self.buf_pos = 0;
+            self.analyze_block(sensitivity);
+        }
+
+        (out_l, out_r)
+    }
+
+    fn analyze_block(&mut self, sensitivity: u8) {
+        if self.cooldown_blocks > 0 {
+            self.cooldown_blocks -= 1;
+            return;
+        }
+
+        let mut sum_sq = 0.0f64;
+        for &s in &self.buf {
+            let x = s as f64;
+            sum_sq += x * x;
+        }
+        let rms = (sum_sq / AFB_FFT_N as f64).sqrt() as f32;
+        let min_rms = match sensitivity {
+            0 => 0.015,
+            1 => 0.010,
+            _ => 0.007,
+        };
+        if rms < min_rms {
+            self.candidate_streak = 0;
+            return;
+        }
+
+        for i in 0..AFB_FFT_N {
+            self.fft_re[i] = self.buf[i] * self.window[i];
+            self.fft_im[i] = 0.0;
+        }
+        fft_radix2_in_place(&mut self.fft_re, &mut self.fft_im);
+
+        let sr = self.sample_rate as f32;
+        let bin_min = ((200.0 * AFB_FFT_N as f32 / sr).round() as usize).clamp(14, AFB_FFT_N / 2 - 20);
+        let bin_max = ((10_000.0 * AFB_FFT_N as f32 / sr).round() as usize).clamp(bin_min + 1, AFB_FFT_N / 2 - 14);
+
+        let mut peak_bin = bin_min;
+        let mut peak_power = 0.0f32;
+        for k in bin_min..=bin_max {
+            let re = self.fft_re[k];
+            let im = self.fft_im[k];
+            let p = re * re + im * im;
+            if p > peak_power {
+                peak_power = p;
+                peak_bin = k;
+            }
+        }
+        if peak_power <= 1e-12 {
+            self.candidate_streak = 0;
+            return;
+        }
+
+        let mut bg_sum = 0.0f32;
+        let mut bg_cnt = 0usize;
+        for k in (peak_bin - 12)..(peak_bin - 3) {
+            bg_sum += self.fft_re[k] * self.fft_re[k] + self.fft_im[k] * self.fft_im[k];
+            bg_cnt += 1;
+        }
+        for k in (peak_bin + 4)..=(peak_bin + 12) {
+            bg_sum += self.fft_re[k] * self.fft_re[k] + self.fft_im[k] * self.fft_im[k];
+            bg_cnt += 1;
+        }
+        let local_avg = (bg_sum / bg_cnt.max(1) as f32).max(1e-18);
+
+        let near_sum = (self.fft_re[peak_bin - 2] * self.fft_re[peak_bin - 2]
+            + self.fft_im[peak_bin - 2] * self.fft_im[peak_bin - 2])
+            + (self.fft_re[peak_bin - 3] * self.fft_re[peak_bin - 3]
+                + self.fft_im[peak_bin - 3] * self.fft_im[peak_bin - 3])
+            + (self.fft_re[peak_bin + 2] * self.fft_re[peak_bin + 2]
+                + self.fft_im[peak_bin + 2] * self.fft_im[peak_bin + 2])
+            + (self.fft_re[peak_bin + 3] * self.fft_re[peak_bin + 3]
+                + self.fft_im[peak_bin + 3] * self.fft_im[peak_bin + 3]);
+        let near_avg = (near_sum * 0.25).max(1e-18);
+        if peak_power <= 4.0 * near_avg {
+            self.candidate_streak = 0;
+            return;
+        }
+
+        let prominence_db = 10.0 * (peak_power / local_avg).log10();
+        let (min_prom_db, req_streak) = match sensitivity {
+            0 => (20.0f32, 5u8),
+            1 => (16.0f32, 4u8),
+            _ => (13.0f32, 3u8),
+        };
+        if prominence_db < min_prom_db {
+            self.candidate_streak = 0;
+            return;
+        }
+
+        if self.candidate_streak > 0 && peak_bin.abs_diff(self.candidate_bin) <= 1 {
+            self.candidate_streak = self.candidate_streak.saturating_add(1);
+        } else {
+            self.candidate_bin = peak_bin;
+            self.candidate_streak = 1;
+        }
+        if self.candidate_streak < req_streak {
+            return;
+        }
+
+        let m_l = (self.fft_re[peak_bin - 1].hypot(self.fft_im[peak_bin - 1])).max(1e-9).ln();
+        let m_c = (self.fft_re[peak_bin].hypot(self.fft_im[peak_bin])).max(1e-9).ln();
+        let m_r = (self.fft_re[peak_bin + 1].hypot(self.fft_im[peak_bin + 1])).max(1e-9).ln();
+        let denom = m_l - 2.0 * m_c + m_r;
+        let delta = if denom.abs() > 1e-6 {
+            (0.5 * (m_l - m_r) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let freq_hz = ((peak_bin as f32 + delta) * sr / AFB_FFT_N as f32).clamp(80.0, 16_000.0);
+
+        let mut updated = false;
+        for i in 0..MAX_AFB_NOTCHES {
+            if let Some(mut n) = self.notches[i]
+                && (n.freq_hz - freq_hz).abs() <= n.freq_hz * 0.035
+            {
+                n.depth_db = (n.depth_db - 3.0).max(-18.0);
+                self.notches[i] = Some(n);
+                self.filters_l[i].update_peaking(sr as f64, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+                self.filters_r[i].update_peaking(sr as f64, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+                updated = true;
+                break;
+            }
+        }
+        if !updated {
+            for i in 0..MAX_AFB_NOTCHES {
+                if self.notches[i].is_none() {
+                    let n = FeedbackNotch {
+                        freq_hz,
+                        depth_db: -6.0,
+                        q: 24.0,
+                    };
+                    self.notches[i] = Some(n);
+                    self.filters_l[i].update_peaking(sr as f64, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+                    self.filters_r[i].update_peaking(sr as f64, n.freq_hz as f64, n.q as f64, n.depth_db as f64);
+                    self.filters_l[i].reset_state();
+                    self.filters_r[i].reset_state();
+                    updated = true;
+                    break;
+                }
+            }
+        }
+
+        if updated {
+            self.dirty = true;
+            self.candidate_streak = 0;
+            self.cooldown_blocks = 3;
+        }
+    }
+}
+
+fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
+    let n = AFB_FFT_N;
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let ang = -std::f32::consts::TAU / len as f32;
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0f32;
+            let mut w_im = 0.0f32;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+            i += len;
+        }
+        len <<= 1;
     }
 }

@@ -147,6 +147,19 @@ pub fn draw_deck_panel(
                             Some(KEY_LOCK_GREEN),
                             scaled(11.5, font_scale),
                         );
+                    } else if track.play_count > 0 {
+                        draw_pill(
+                            ui,
+                            "● ANTERIOR",
+                            WARN_AMBER,
+                            Color32::from_rgba_unmultiplied(255, 195, 48, 28),
+                            Some(WARN_AMBER),
+                            scaled(11.0, font_scale),
+                        )
+                        .on_hover_text(format!(
+                            "Já tocada em evento anterior ({}×) — ainda não tocada hoje",
+                            track.play_count
+                        ));
                     }
 
                     let title_text = if track.artist.is_empty() {

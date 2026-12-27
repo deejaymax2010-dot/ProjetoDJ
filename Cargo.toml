@@ -1,6 +1,6 @@
 [package]
 name = "rustdj"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "Software leve de DJ em Rust com Key Lock (pitch sem alterar timbre), BPM, pesquisa rápida, marcação de tocadas, playlists com Modo Auto e suporte ASIO"
 

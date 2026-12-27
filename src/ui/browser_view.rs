@@ -10,8 +10,8 @@ use crate::library::fs_browser::{
 };
 use crate::ui::theme::{
     AUTOMIX_PURPLE, BG_ELEVATED, BG_PANEL, BORDER_SUBTLE, DARK_TEXT_ON_ACCENT, DECK_A,
-    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED, format_time, scaled,
-    slider_reset_on_double_click,
+    KEY_LOCK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER, WARN_RED, format_time,
+    scaled, slider_reset_on_double_click,
 };
 use egui::{
     Align, Button, Color32, CursorIcon, DragAndDrop, Frame, Layout, PointerButton, Rect, RichText,
@@ -1554,6 +1554,11 @@ fn draw_hd_area(
                         .db_track
                         .as_ref()
                         .is_some_and(|t| t.played_in_session);
+                    let prev_play_count = file
+                        .db_track
+                        .as_ref()
+                        .map(|t| t.play_count)
+                        .unwrap_or(0);
                     let title = file
                         .db_track
                         .as_ref()
@@ -1570,9 +1575,17 @@ fn draw_hd_area(
                                         .strong()
                                         .color(KEY_LOCK_GREEN),
                                 )
-                                .on_hover_text(
-                                    "Reconhecida automaticamente como já tocada nesta sessão",
-                                );
+                                .on_hover_text("Tocada durante o evento atual");
+                            } else if prev_play_count > 0 {
+                                ui.label(
+                                    RichText::new("●")
+                                        .size(item_sz)
+                                        .strong()
+                                        .color(WARN_AMBER),
+                                )
+                                .on_hover_text(format!(
+                                    "Já tocada em evento anterior ({prev_play_count}×) — ainda não tocada hoje"
+                                ));
                             } else if file.is_video {
                                 ui.label(RichText::new("▶").size(meta_sz).strong().color(DECK_A))
                                     .on_hover_text(
@@ -2047,11 +2060,20 @@ fn draw_library_area(
 
                 row.col(|ui| {
                     let (badge, col, tip) = if track.played_in_session {
-                        ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
+                        ("✔", KEY_LOCK_GREEN, "Tocada durante o evento atual".to_string())
+                    } else if track.play_count > 0 {
+                        (
+                            "●",
+                            WARN_AMBER,
+                            format!(
+                                "Já tocada em evento anterior ({}×) — ainda não tocada hoje",
+                                track.play_count
+                            ),
+                        )
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)")
+                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)".to_string())
                     } else {
-                        ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
+                        ("♪", TEXT_MUTED, "Ainda não tocada".to_string())
                     };
                     center_cell(ui, |ui| {
                         ui.label(RichText::new(badge).size(item_sz).strong().color(col))
@@ -2617,11 +2639,20 @@ fn draw_playlist_area(
 
                 row.col(|ui| {
                     let (badge, col, tip) = if track.played_in_session {
-                        ("✔", KEY_LOCK_GREEN, "Reconhecida automaticamente como já tocada")
+                        ("✔", KEY_LOCK_GREEN, "Tocada durante o evento atual".to_string())
+                    } else if track.play_count > 0 {
+                        (
+                            "●",
+                            WARN_AMBER,
+                            format!(
+                                "Já tocada em evento anterior ({}×) — ainda não tocada hoje",
+                                track.play_count
+                            ),
+                        )
                     } else if is_video {
-                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)")
+                        ("▶", DECK_A, "Vídeo (abre tela limpa sem cabeçalho)".to_string())
                     } else {
-                        ("♪", TEXT_MUTED, "Ainda não tocada nesta sessão")
+                        ("♪", TEXT_MUTED, "Ainda não tocada".to_string())
                     };
                     center_cell(ui, |ui| {
                         ui.label(RichText::new(badge).size(item_sz).strong().color(col))

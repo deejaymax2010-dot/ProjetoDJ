@@ -273,6 +273,9 @@ impl RustDjApp {
 
         let database_path = db_path_for(&config);
         let db = LibraryDb::open(&database_path).expect("Falha ao abrir banco SQLite da biblioteca");
+        // Cada abertura inicia um novo evento: músicas de eventos anteriores ficam com ● amarelo
+        // e só ficam ✔ verde ao serem tocadas durante o evento atual.
+        let _ = db.reset_session_played();
         let audio = AudioEngine::start(&config.audio, &config.sampler, &config.minimix);
         audio.deck_a.set_tempo(1.0, config.default_key_lock);
         audio.deck_b.set_tempo(1.0, config.default_key_lock);
@@ -1423,15 +1426,24 @@ impl RustDjApp {
                                         entry.track.title.as_str()
                                     };
                                     let title_w = (ui.available_width() - 96.0).max(50.0);
+                                    let (side_prefix, side_col) = if entry.track.played_in_session {
+                                        (format!("✔ {}. {title}", idx + 1), KEY_LOCK_GREEN)
+                                    } else if entry.track.play_count > 0 {
+                                        (format!("● {}. {title}", idx + 1), WARN_AMBER)
+                                    } else {
+                                        (format!("{}. {title}", idx + 1), TEXT_PRIMARY)
+                                    };
                                     ui.allocate_ui(Vec2::new(title_w, scaled(20.0, font_scale)), |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!("{}. {title}", idx + 1))
+                                                RichText::new(side_prefix)
                                                     .size(scaled(10.5, font_scale))
                                                     .color(if entry.track.played_in_session {
                                                         KEY_LOCK_GREEN
-                                                    } else {
+                                                    } else if entry.track.play_count > 0 {
                                                         TEXT_PRIMARY
+                                                    } else {
+                                                        side_col
                                                     }),
                                             )
                                             .truncate(),
